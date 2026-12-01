@@ -19,6 +19,18 @@
 #include <thread>
 #include <memory>
 
+#include "ComfyUILocation.h"   // where ComfyUI lives: our own copy, or a user-owned one we adopted
+
+namespace ComfyUILocation {
+// Defined in ComfyUIInstaller.cpp (they run processes / need the Windows API):
+// - ensurePip: makes `python -m pip` work in an adopted environment (ComfyUI Desktop's uv venv has none)
+bool ensurePip(const std::string& pythonExe);
+// - ensureWritable: an adopted ComfyUI's models/, custom_nodes/ and python packages folders must be
+//   writable. On Windows, if they aren't, asks for administrator rights once (UAC) to grant the current
+//   user modify access to just those folders. false (+ `problem`) if still not writable.
+bool ensureWritable(const std::string& installDir, std::string& problem);
+}
+
 /**
  * Installation component identifiers
  */
@@ -243,6 +255,15 @@ public:
      * @return true if the model is present afterwards
      */
     bool installMogeModel(const InstallConfig& config);
+
+    // Blocking download of one big file with the same parallel-chunk + resume downloader the model
+    // installers use (for other installers, e.g. SAM 3). Progress arrives via setProgressCallback
+    // (bytesDownloaded/bytesTotal); cancelInstallation() aborts it.
+    bool downloadBigFile(const InstallConfig& config, const std::string& url,
+                         const std::string& localPath, int64_t expectedSize) {
+        currentConfig = config;
+        return downloadFileWithResume(url, localPath, expectedSize);
+    }
 
     // The MoGe geometry model weights: needed by the LTX Camera Warp preset and by the SAM 3
     // install (AI Depth in projection mapping). Install through installMogeModel() or

@@ -7,6 +7,7 @@
  */
 #include "ReCoNetTrainer.h"
 #include "ReCoNetInstaller.h"
+#include "ComfyUIInstaller.h"
 #include "AIStyleTransfer.h"
 #include "program.h"
 
@@ -178,12 +179,17 @@ bool ReCoNetTrainer::initialize() {
         pythonPaths.push_back(envPythonStr);
         std::cerr << "[ReCoNetTrainer] Using Python from EWOCVJ2_PYTHON: " << envPythonStr << std::endl;
     }
-    const char* username = getenv("USERNAME");
-    std::string usernameStr = username ? username : "";
-    pythonPaths.insert(pythonPaths.end(), {
-        "C:\\Python312\\python.exe",
-        "C:\\Users\\" + usernameStr + "\\AppData\\Local\\Programs\\Python\\Python312\\python.exe"
-    });
+    {
+        // the Python 3.12 the installers found (registry, Python launcher, known places)
+        std::string detected;
+        if (ComfyUIInstaller::isPython312Installed(detected)) pythonPaths.push_back(detected);
+    }
+    pythonPaths.push_back("C:\\Python312\\python.exe");
+    // (the profile folder isn't necessarily C:\Users\<user name>)
+    const char* localAppData = getenv("LOCALAPPDATA");
+    if (localAppData && *localAppData) {
+        pythonPaths.push_back((std::filesystem::path(localAppData) / "Programs" / "Python" / "Python312" / "python.exe").string());
+    }
 #else
     std::vector<std::string> pythonPaths;
     if (!envPythonStr.empty()) {
@@ -209,7 +215,10 @@ bool ReCoNetTrainer::initialize() {
     });
 #endif
 
+    // A system with several Pythons: take the first one that has PyTorch, not just the first one that runs
+    // (the PyTorch check below then reports the problem when none has it).
     bool foundPython = false;
+    std::string firstRunnable;
     for (const auto& path : pythonPaths) {
 #ifdef _WIN32
         // Try to run python --version silently (no console window)
@@ -217,20 +226,34 @@ bool ReCoNetTrainer::initialize() {
         std::string output;
         int exitCode;
         if (runCommandSilent(cmd, output, exitCode) && exitCode == 0) {
-            pythonExecutable = path;
-            foundPython = true;
-            std::cerr << "[ReCoNetTrainer] Found Python: " << path << std::endl;
-            break;
+            std::string torchOut;
+            int torchRc = -1;
+            if (runCommandSilent("\"" + path + "\" -c \"import torch\"", torchOut, torchRc) && torchRc == 0) {
+                pythonExecutable = path;
+                foundPython = true;
+                std::cerr << "[ReCoNetTrainer] Found Python with PyTorch: " << path << std::endl;
+                break;
+            }
+            if (firstRunnable.empty()) firstRunnable = path;
         }
 #else
         std::string cmd = "\"" + path + "\" --version >/dev/null 2>&1";
         if (system(cmd.c_str()) == 0) {
-            pythonExecutable = path;
-            foundPython = true;
-            std::cerr << "[ReCoNetTrainer] Found Python: " << path << std::endl;
-            break;
+            std::string torchCmd = "\"" + path + "\" -c \"import torch\" >/dev/null 2>&1";
+            if (system(torchCmd.c_str()) == 0) {
+                pythonExecutable = path;
+                foundPython = true;
+                std::cerr << "[ReCoNetTrainer] Found Python with PyTorch: " << path << std::endl;
+                break;
+            }
+            if (firstRunnable.empty()) firstRunnable = path;
         }
 #endif
+    }
+    if (!foundPython && !firstRunnable.empty()) {
+        pythonExecutable = firstRunnable;
+        foundPython = true;
+        std::cerr << "[ReCoNetTrainer] Found Python (without PyTorch): " << firstRunnable << std::endl;
     }
 
     if (!foundPython) {

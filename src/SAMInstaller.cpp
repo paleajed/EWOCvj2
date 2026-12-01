@@ -18,6 +18,7 @@
 
 #include "SAMInstaller.h"
 #include "InstallVerification.h"
+#include "ComfyUILocation.h"
 
 #include <filesystem>
 #include <iostream>
@@ -151,25 +152,9 @@ bool SAMInstaller::isMogeModelDownloaded(const std::string& installDir) {
 bool SAMInstaller::areSAMPythonPackagesInstalled(const std::string& installDir) {
     // Check site-packages directories directly — no subprocess spawn needed.
     // This keeps status checks instant and flash-free in the UI thread.
-#ifdef WINDOWS
-    std::string sitePackages = installDir + "/ComfyUI/venv/Lib/site-packages";
-#else
-    // On Linux the path includes the Python version: lib/python3.x/site-packages
-    std::string sitePackages;
-    std::string libDir = installDir + "/ComfyUI/venv/lib";
-    if (fs::exists(libDir)) {
-        for (const auto& entry : fs::directory_iterator(libDir)) {
-            if (entry.is_directory()) {
-                std::string name = entry.path().filename().string();
-                if (name.rfind("python", 0) == 0) {
-                    sitePackages = entry.path().string() + "/site-packages";
-                    break;
-                }
-            }
-        }
-    }
-#endif
-    if (!fs::exists(sitePackages)) {
+    // Our own venv, or the python environment of an adopted user-owned ComfyUI
+    std::string sitePackages = ComfyUILocation::sitePackages(installDir);
+    if (sitePackages.empty() || !fs::exists(sitePackages)) {
         printf("[SAMInstaller] areSAMPythonPackagesInstalled: site-packages not found: %s\n", sitePackages.c_str());
         return false;
     }
@@ -190,7 +175,7 @@ bool SAMInstaller::areSAMPythonPackagesInstalled(const std::string& installDir) 
 bool SAMInstaller::isSAMModelDownloaded(const std::string& installDir) {
     // SAM 3 model is stored at models/sam3/sam3.pt relative to ComfyUI root
     std::vector<std::string> modelPaths = {
-        installDir + "/ComfyUI/models/sam3/sam3.pt",
+        ComfyUILocation::modelsDir(installDir) + "/sam3/sam3.pt",
         installDir + "/models/sam3/sam3.pt"
     };
 
@@ -310,6 +295,20 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
         return;
     }
 
+    // An adopted (user-owned) ComfyUI: we are about to write models and python packages into it
+    if (ComfyUILocation::isExternal(installDir)) {
+        std::string problem;
+        if (!ComfyUILocation::ensureWritable(installDir, problem)) {
+            ComfyUILocation::setRejection(problem);
+            prog.state = SAMInstallProgress::State::FAILED;
+            prog.errorMessage = problem + " (failed)";
+            prog.status = prog.errorMessage;
+            updateProgress(prog);
+            installing.store(false);
+            return;
+        }
+    }
+
     // Step 2: Check if SAM3 node is already installed
     if (isSAMInstalled(installDir)) {
         prog.state = SAMInstallProgress::State::COMPLETE;
@@ -325,8 +324,8 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
 
     // Find ComfyUI root directory
     std::string comfyDir;
-    if (fs::exists(installDir + "/ComfyUI")) {
-        comfyDir = installDir + "/ComfyUI";
+    if (fs::exists(ComfyUILocation::root(installDir))) {
+        comfyDir = ComfyUILocation::root(installDir);
     } else {
         comfyDir = installDir;
     }
@@ -342,7 +341,47 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
         createDirectories(modelDir);
         std::string modelPath = modelDir + "/" + SAM3_MODEL_FILENAME;
 
-        if (!downloadModel(SAM3_MODEL_URL, modelPath)) {
+        // Try the shared parallel-chunk downloader first (much faster than one stream); it resumes
+        // too. The old single-stream downloadModel() stays as fallback and as the exact-size check.
+        bool modelOk = false;
+        {
+            bool alreadyComplete = fs::exists(modelPath) &&
+                static_cast<int64_t>(fs::file_size(modelPath)) == SAM3_MODEL_SIZE;
+            if (!alreadyComplete) {
+                ComfyUIInstaller dl;
+                InstallConfig dlConfig;
+                dlConfig.installDir = installDir;
+                dlConfig.tempDir = config.tempDir;
+                dlConfig.connectionTimeout = config.connectionTimeout;
+                dlConfig.downloadTimeout = config.downloadTimeout;
+                SAMInstaller* self = this;
+                dl.setProgressCallback([self](const InstallProgress& p) {
+                    SAMInstallProgress sp;
+                    sp.state = SAMInstallProgress::State::DOWNLOADING;
+                    sp.bytesDownloaded = p.bytesDownloaded;
+                    sp.bytesTotal = p.bytesTotal;
+                    sp.percentComplete = 25.0f + (p.bytesTotal > 0 ?
+                        (float)p.bytesDownloaded / (float)p.bytesTotal * 60.0f : 0.0f);
+                    sp.status = "Downloading SAM 3 model: " + formatBytes(p.bytesDownloaded) + " / " + formatBytes(p.bytesTotal);
+                    self->updateProgress(sp);
+                });
+                bool dlOk = false;
+                std::atomic<bool> dlDone{false};
+                std::thread dlThread([&]() {
+                    dlOk = dl.downloadBigFile(dlConfig, SAM3_MODEL_URL, modelPath, SAM3_MODEL_SIZE);
+                    dlDone.store(true);
+                });
+                while (!dlDone.load()) {
+                    if (shouldCancel.load()) dl.cancelInstallation();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                }
+                dlThread.join();
+                modelOk = dlOk && fs::exists(modelPath) &&
+                          static_cast<int64_t>(fs::file_size(modelPath)) == SAM3_MODEL_SIZE;
+            }
+        }
+        if (!modelOk && !shouldCancel.load()) modelOk = downloadModel(SAM3_MODEL_URL, modelPath);
+        if (!modelOk) {
             prog.state = SAMInstallProgress::State::FAILED;
             prog.errorMessage = "Failed to download SAM 3 model: " + getLastError();
             prog.status = prog.errorMessage;
@@ -410,11 +449,7 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
     }
 
     // Step 4: Install Python dependencies for ComfyUI-SAM3
-#ifdef WINDOWS
-    std::string pythonExe = config.installDir + "/ComfyUI/venv/Scripts/python.exe";
-#else
-    std::string pythonExe = config.installDir + "/ComfyUI/venv/bin/python3";
-#endif
+    std::string pythonExe = ComfyUILocation::python(config.installDir);
     if (!fs::exists(pythonExe)) {
         prog.state = SAMInstallProgress::State::FAILED;
         prog.errorMessage = "Venv python not found: " + pythonExe;
@@ -423,6 +458,9 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
         installing.store(false);
         return;
     }
+
+    // ComfyUI Desktop's uv-created venv has no pip
+    ComfyUILocation::ensurePip(pythonExe);
 
     // pip's own --retries only covers a single invocation's connection
     // attempts; a mid-download ReadTimeoutError from PyPI (observed in
@@ -471,21 +509,8 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
     std::string missingPkg;
     bool pkgs = false;
     {
-#ifdef WINDOWS
-        std::string sp = installDir + "/ComfyUI/venv/Lib/site-packages";
-#else
-        std::string sp;
-        std::string libDir = installDir + "/ComfyUI/venv/lib";
-        if (fs::exists(libDir)) {
-            for (const auto& entry : fs::directory_iterator(libDir)) {
-                if (entry.is_directory()) {
-                    std::string name = entry.path().filename().string();
-                    if (name.rfind("python", 0) == 0) { sp = entry.path().string() + "/site-packages"; break; }
-                }
-            }
-        }
-#endif
-        if (!fs::exists(sp)) {
+        std::string sp = ComfyUILocation::sitePackages(installDir);
+        if (sp.empty() || !fs::exists(sp)) {
             missingPkg = "site-packages(" + sp + ")";
         } else {
             static const char* required[] = { "pycocotools", "timm", "einops", "skimage", "psutil", nullptr };

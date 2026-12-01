@@ -1097,7 +1097,7 @@ void worker_body(std::vector<uint8_t> snap, int W, int H, bool hasBox, int cx0, 
     // ---- 1. ComfyUI ----
     set_step(1, 1, "Starting ComfyUI server...", 5.0f);
     if (!startComfyUIServer([&](const std::string &s) { set_status(s); })) return fail(1, "Failed to start ComfyUI server");
-    P.sam->initialize("127.0.0.1", 8188);
+    P.sam->initialize("127.0.0.1", ComfyUILocation::serverPort());
     bool connected = false;
     for (int retry = 0; retry < 300 && !cancelled(); retry++) {
         if (!P.sam->testConnection().empty()) { connected = true; break; }

@@ -4914,6 +4914,20 @@ static float menu_needed_width(Menu *menu) {
     return std::min(needed, 0.65f);
 }
 
+static int menu_filtered_count(Menu *m) {
+    // the number of (non submenu) entries that are displayed: all of them, or only those that start with the
+    // character that was typed in the menu
+    auto fit = mainprogram->menufilter.find(m);
+    int cnt = 0;
+    for (const std::string &entry : m->entries) {
+        if (entry.find("submenu") == 0) continue;
+        if (fit != mainprogram->menufilter.end() &&
+            (entry.empty() || std::tolower((unsigned char) entry[0]) != fit->second)) continue;
+        cnt++;
+    }
+    return cnt;
+}
+
 int Program::handle_menu(Menu* menu, float xshift, float yshift) {
     // The shared option-picker popup (mainprogram->optionmenu) is reused by every
     // FF_TYPE_OPTION param in the app - widen it only when it's currently showing one of the
@@ -4961,11 +4975,50 @@ int Program::handle_menu(Menu* menu, float xshift, float yshift) {
             mainprogram->actmenulist.end()) {
             mainprogram->actmenulist.clear();
         }
-        int size = 0;
-        for (int k = 0; k < menu->entries.size(); k++) {
-            std::size_t sub = menu->entries[k].find("submenu");
-            if (sub != 0) size++;
+        // Typing filters the entries of the latest menu (the one without an open submenu): only the entries that start
+        // with the typed character (case insensitive) are shown, backspace shows them all again.  The event loop
+        // (start.cpp) supplies the key in menukey and keeps other key functions from reacting while a menu is displayed.
+        mainprogram->menusseen.insert(menu);
+        if (menu->currsub < 0 && mainprogram->menukey != 0) {
+            if (mainprogram->menukey < 0) {
+                mainprogram->menufilter.erase(menu);
+            }
+            else {
+                bool anymatch = false;
+                for (const std::string &entry : menu->entries) {
+                    if (entry.find("submenu") != 0 && !entry.empty() &&
+                        std::tolower((unsigned char) entry[0]) == mainprogram->menukey) {
+                        anymatch = true;
+                        break;
+                    }
+                }
+                if (anymatch) mainprogram->menufilter[menu] = mainprogram->menukey;  // (a character that nothing starts with is ignored)
+            }
+            mainprogram->menukey = 0;
         }
+        // which entries are displayed; a "submenu" entry goes with the entry that follows it
+        std::vector<char> shown(menu->entries.size(), 1);
+        {
+            auto fit = mainprogram->menufilter.find(menu);
+            if (fit != mainprogram->menufilter.end()) {
+                for (size_t k = 0; k < menu->entries.size(); k++) {
+                    const std::string &entry = menu->entries[k];
+                    if (entry.find("submenu") == 0) continue;
+                    shown[k] = (!entry.empty() && std::tolower((unsigned char) entry[0]) == fit->second);
+                }
+                for (size_t k = 0; k < menu->entries.size(); k++) {
+                    if (menu->entries[k].find("submenu") != 0) continue;
+                    size_t j = k + 1;
+                    while (j < menu->entries.size() && menu->entries[j].find("submenu") == 0) j++;
+                    shown[k] = (j < menu->entries.size()) ? shown[j] : 0;
+                }
+            }
+            // a submenu that is open from an entry that is filtered away closes
+            if (menu->currsub >= 0 && menu->currsub < (int) shown.size() && !shown[menu->currsub]) {
+                menu->currsub = -1;
+            }
+        }
+        int size = menu_filtered_count(menu);
         if (size > 24) {
             menu->menuy = mainprogram->yvtxtoscr(mainprogram->layh / 2.0f) - mainprogram->yvtxtoscr(yshift);
         }
@@ -5040,12 +5093,7 @@ int Program::handle_menu(Menu* menu, float xshift, float yshift) {
             float colScreenWidth = mainprogram->xvtxtoscr(colWidth);
 
             // Count total columns
-            int submenuEntryCount = 0;
-            for (const auto& entry : menu->entries) {
-                if (entry.find("submenu") != 0) {
-                    submenuEntryCount++;
-                }
-            }
+            int submenuEntryCount = menu_filtered_count(menu);
             int submenuTotalColumns = (submenuEntryCount + itemsPerColumn - 1) / itemsPerColumn;
             int leftColumns = menu->splitColumnsOnLeft;
             int rightColumns = submenuTotalColumns - leftColumns;
@@ -5084,12 +5132,20 @@ int Program::handle_menu(Menu* menu, float xshift, float yshift) {
             mainprogram->mousewheel = 0;
         }
 
+        int visk = 0;  // the position of the displayed entries (notsubk counts all of them, it is what is returned)
         for (int k = 0; k < entries.size(); k++) {
             float xoff = 0.0f;
 
+            if (!shown[k]) {
+                // filtered away
+                if (menu->entries[k].find("submenu") != 0) notsubk++;
+                else numsubs++;
+                continue;
+            }
+
             // Fixed column logic with scroll offset
-            int column = notsubk / itemsPerColumn;
-            int row = notsubk % itemsPerColumn;
+            int column = visk / itemsPerColumn;
+            int row = visk % itemsPerColumn;
 
             int displayColumn;
             bool skipColumn = false;
@@ -5148,6 +5204,7 @@ int Program::handle_menu(Menu* menu, float xshift, float yshift) {
                 std::size_t sub = menu->entries[k].find("submenu");
                 if (sub != 0) {
                     notsubk++;
+                    visk++;
                 } else {
                     numsubs++;
                 }
@@ -5181,6 +5238,7 @@ int Program::handle_menu(Menu* menu, float xshift, float yshift) {
             std::size_t sub = menu->entries[k].find("submenu");
             if (sub != 0) {
                 notsubk++;
+                visk++;
                 int boxw, boxh;
                 if (binsmain->inbinwin) {
                     // trick
@@ -5238,12 +5296,7 @@ int Program::handle_menu(Menu* menu, float xshift, float yshift) {
 
                                 // Calculate submenu dimensions
                                 // Count non-submenu entries in the submenu
-                                int submenuEntryCount = 0;
-                                for (const auto& entry : mainprogram->menulist[i]->entries) {
-                                    if (entry.find("submenu") != 0) {
-                                        submenuEntryCount++;
-                                    }
-                                }
+                                int submenuEntryCount = menu_filtered_count(mainprogram->menulist[i]);
 
                                 // Calculate number of columns the submenu needs
                                 int submenuColumns = (submenuEntryCount + itemsPerColumn - 1) / itemsPerColumn;
@@ -11602,6 +11655,9 @@ void Project::newp(const std::string path) {
             std::vector<Layer *> &lvec = mainmix->scenes[m][n]->scnblayers;
             Layer *lay = mainmix->add_layer(lvec, 0);
             lay->filename = "";
+            // (add_layer finds the deck by comparing the contents of the vector with the deck layer stacks, which
+            // can't recognise a scene stack: every layer of a scene would end up on deck B)
+            lay->deck = m;
         }
     }
     mainmix->reconnect_all(mainmix->layers[!mainprogram->prevmodus * 2]);

@@ -63,6 +63,36 @@ extern Program* mainprogram;
 
 namespace fs = std::filesystem;
 
+int findFreeLocalPort(int preferred) {
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    for (int port = preferred; port < preferred + 50; port++) {
+#ifdef _WIN32
+        SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s == INVALID_SOCKET) continue;
+#else
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s < 0) continue;
+#endif
+        sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<unsigned short>(port));
+        // Not SO_REUSEADDR on purpose: on Windows that would let us "bind" a port someone listens on.
+        bool ok = (bind(s, (sockaddr*)&addr, sizeof(addr)) == 0);
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close(s);
+#endif
+        if (ok) return port;
+    }
+    return preferred;
+}
+
 // ============================================================================
 // Static Members
 // ============================================================================

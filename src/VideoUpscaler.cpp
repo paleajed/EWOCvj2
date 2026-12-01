@@ -8,6 +8,7 @@
 
 #include "VideoUpscaler.h"
 #include "VideoUpscalingInstaller.h"
+#include "ComfyUIInstaller.h"
 
 // Helper to get programData without including program.h (avoids OpenGL header conflicts)
 extern std::string getProgramDataPath();
@@ -170,16 +171,23 @@ bool VideoUpscaler::initialize() {
         pythonPaths.push_back(envPythonStr);
         std::cerr << "[VideoUpscaler] EWOCVJ2_PYTHON fallback: " << envPythonStr << std::endl;
     }
-    const char* username = getenv("USERNAME");
-    std::string usernameStr = username ? username : "User";
-    pythonPaths.insert(pythonPaths.end(), {
-        "C:\\Python312\\python.exe",
-        "C:\\Users\\" + usernameStr + "\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
-        "C:\\Python313\\python.exe",
-        "C:\\Users\\" + usernameStr + "\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
-        "python",
-        "python3"
-    });
+    {
+        // the Python 3.12 the installers found (registry, Python launcher, known places)
+        std::string detected;
+        if (ComfyUIInstaller::isPython312Installed(detected)) pythonPaths.push_back(detected);
+    }
+    pythonPaths.push_back("C:\\Python312\\python.exe");
+    // (the profile folder isn't necessarily C:\Users\<user name>)
+    const char* localAppData = getenv("LOCALAPPDATA");
+    if (localAppData && *localAppData) {
+        pythonPaths.push_back((std::filesystem::path(localAppData) / "Programs" / "Python" / "Python312" / "python.exe").string());
+    }
+    pythonPaths.push_back("C:\\Python313\\python.exe");
+    if (localAppData && *localAppData) {
+        pythonPaths.push_back((std::filesystem::path(localAppData) / "Programs" / "Python" / "Python313" / "python.exe").string());
+    }
+    pythonPaths.push_back("python");
+    pythonPaths.push_back("python3");
 #else
     std::vector<std::string> pythonPaths;
     // ComfyUI venv takes priority: it has PyTorch + all AI packages at the right versions
@@ -204,27 +212,44 @@ bool VideoUpscaler::initialize() {
     });
 #endif
 
+    // A system with several Pythons: take the first one that has PyTorch, not just the first one that runs
+    // (the PyTorch check below then reports the problem when none has it).
     bool foundPython = false;
+    std::string firstRunnable;
     for (const auto& path : pythonPaths) {
 #ifdef _WIN32
         std::string cmd = "\"" + path + "\" --version";
         std::string output;
         int exitCode;
         if (runCommandSilent(cmd, output, exitCode) && exitCode == 0) {
-            pythonExecutable = path;
-            foundPython = true;
-            std::cerr << "[VideoUpscaler] Found Python: " << path << std::endl;
-            break;
+            std::string torchOut;
+            int torchRc = -1;
+            if (runCommandSilent("\"" + path + "\" -c \"import torch\"", torchOut, torchRc) && torchRc == 0) {
+                pythonExecutable = path;
+                foundPython = true;
+                std::cerr << "[VideoUpscaler] Found Python with PyTorch: " << path << std::endl;
+                break;
+            }
+            if (firstRunnable.empty()) firstRunnable = path;
         }
 #else
         std::string cmd = "\"" + path + "\" --version >/dev/null 2>&1";
         if (system(cmd.c_str()) == 0) {
-            pythonExecutable = path;
-            foundPython = true;
-            std::cerr << "[VideoUpscaler] Found Python: " << path << std::endl;
-            break;
+            std::string torchCmd = "\"" + path + "\" -c \"import torch\" >/dev/null 2>&1";
+            if (system(torchCmd.c_str()) == 0) {
+                pythonExecutable = path;
+                foundPython = true;
+                std::cerr << "[VideoUpscaler] Found Python with PyTorch: " << path << std::endl;
+                break;
+            }
+            if (firstRunnable.empty()) firstRunnable = path;
         }
 #endif
+    }
+    if (!foundPython && !firstRunnable.empty()) {
+        pythonExecutable = firstRunnable;
+        foundPython = true;
+        std::cerr << "[VideoUpscaler] Found Python (without PyTorch): " << firstRunnable << std::endl;
     }
 
     if (!foundPython) {

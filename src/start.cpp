@@ -10788,6 +10788,11 @@ void the_loop() {
         //mainprogram->recundo = false;
     }
 
+    // a ComfyUI of the user's own that an AI module install/launch refused (too old, no python env)
+    if (mainprogram->infostr == "") {
+        std::string comfyRejection = ComfyUILocation::takeRejection();
+        if (!comfyRejection.empty()) mainprogram->infostr = comfyRejection;
+    }
     if (mainprogram->infostr != "") {
         // showing an info dialog
         mainprogram->directmode = true;
@@ -12411,6 +12416,22 @@ int main(int argc, char* argv[]) {
     logtee_start();
     av_log_set_callback(ewoc_av_log_callback);   // (FFmpeg's log, without the dropped frame warnings of the webcams)
 
+    // A system with many Python installs often has variables that make every Python started from here (the AI module
+    // installers, ComfyUI, the helper scripts) load another version's standard library or packages ("Fatal Python
+    // error: init_fs_encoding", "No module named encodings", pip installing into the wrong place).  They are
+    // removed from this process only, so the Pythons we start behave the same everywhere.
+    for (const char* pyvar : {"PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONEXECUTABLE",
+                              "PIP_TARGET", "PIP_PREFIX", "PIP_USER", "PIP_REQUIRE_HASHES", "PIP_CONSTRAINT"}) {
+        if (getenv(pyvar)) {
+            std::cout << "Ignoring the environment variable " << pyvar << " for the Python helpers" << std::endl;
+#ifdef WINDOWS
+            _putenv_s(pyvar, "");
+#else
+            unsetenv(pyvar);
+#endif
+        }
+    }
+
     bool quit = false;
 
 #ifdef WINDOWS
@@ -13100,19 +13121,28 @@ int main(int argc, char* argv[]) {
     // node was otherwise removed — only runs when main.py is already
     // there, so it can never race with or interfere with a future clone.
     {
-        std::string comfyMainPy = mainprogram->programData + "/EWOCvj2/ComfyUI/ComfyUI/main.py";
+        // The user's own ComfyUI (if they have one and it is new enough) is used instead of ours -
+        // adopt it first so the nodes below land in the ComfyUI that is actually run
+        std::string comfyInstallDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
+        ComfyUILocation::adoptExistingQuietly(comfyInstallDir);
+        std::string comfyMainPy = ComfyUILocation::root(comfyInstallDir) + "/main.py";
         // Try ComfyUI-specific subdirectory first (Linux AppImage), then fall back to direct path (macOS)
         std::string bundledCustomNodesDir = mainprogram->resourcedir + "/comfyui/custom_nodes";
         if (!std::filesystem::exists(bundledCustomNodesDir)) {
             bundledCustomNodesDir = mainprogram->resourcedir + "/custom_nodes";
         }
-        std::string targetCustomNodesDir = mainprogram->programData + "/EWOCvj2/ComfyUI/ComfyUI/custom_nodes";
+        std::string targetCustomNodesDir = ComfyUILocation::customNodesDir(comfyInstallDir);
         std::error_code nodesEc;
         if (std::filesystem::exists(comfyMainPy) && std::filesystem::exists(bundledCustomNodesDir)) {
-            std::filesystem::create_directories(targetCustomNodesDir, nodesEc);
-            std::filesystem::copy(bundledCustomNodesDir, targetCustomNodesDir,
-                std::filesystem::copy_options::overwrite_existing |
-                std::filesystem::copy_options::recursive, nodesEc);
+            if (ComfyUILocation::isExternal(comfyInstallDir)) {
+                // user's own ComfyUI: our SAM3 goes in as ComfyUI-SAM3_enhanced, theirs stays untouched
+                ComfyUILocation::deployBundledCustomNodes(comfyInstallDir, bundledCustomNodesDir);
+            } else {
+                std::filesystem::create_directories(targetCustomNodesDir, nodesEc);
+                std::filesystem::copy(bundledCustomNodesDir, targetCustomNodesDir,
+                    std::filesystem::copy_options::overwrite_existing |
+                    std::filesystem::copy_options::recursive, nodesEc);
+            }
         }
     }
     std::string fdir(mainprogram->fontdir);
@@ -13275,6 +13305,8 @@ int main(int argc, char* argv[]) {
             std::vector<Layer *> &lvec = mainmix->scenes[m][n]->scnblayers;
             Layer *lay = mainmix->add_layer(lvec, 0);
             lay->filename = "";
+            // (add_layer can't recognise a scene stack: every layer of a scene would end up on deck B)
+            lay->deck = m;
         }
     }
 
@@ -13667,7 +13699,7 @@ int main(int argc, char* argv[]) {
     // so they can upgrade (even on non-first-run where displayplugins would be 0)
     {
         std::string comfyDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
-        std::string schnellModel = comfyDir + "/models/unet/flux1-schnell-Q4_K_S.gguf";
+        std::string schnellModel = ComfyUILocation::modelsDir(comfyDir) + "/unet/flux1-schnell-Q4_K_S.gguf";
         bool schnellPresent = exists(pathtoplatform(schnellModel));
         bool kleinInstalled = ComfyUIInstaller::isFluxKleinInstalled(comfyDir);
         if (schnellPresent && !kleinInstalled) {
@@ -13701,6 +13733,10 @@ int main(int argc, char* argv[]) {
     bool LTXGGUFinstalling = false;
 
     std::string installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
+    // If the user already has a ComfyUI of their own (new enough, with a usable python environment),
+    // use it from here on: the checks below then look for our models/nodes inside it. A too-old one
+    // is only reported when an AI module install is actually started.
+    ComfyUILocation::adoptExistingQuietly(installDir);
     bool isfluxinstalled = ComfyUIInstaller::isFluxKleinInstalled(installDir);
     installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
     bool isltxbf16installed = ComfyUIInstaller::isLtxBF16Installed(installDir);
@@ -14280,6 +14316,17 @@ int main(int argc, char* argv[]) {
         }
         mainprogram->mousewheel = 0;
         mainprogram->uiinput = false;
+        {
+            // typing in a menu filters its entries (handle_menu): keep the filters of the menus that were displayed
+            // in the last frame, forget the others
+            mainprogram->menuopen = !mainprogram->menusseen.empty();
+            for (auto it = mainprogram->menufilter.begin(); it != mainprogram->menufilter.end();) {
+                if (!mainprogram->menusseen.count(it->first)) it = mainprogram->menufilter.erase(it);
+                else ++it;
+            }
+            mainprogram->menusseen.clear();
+            mainprogram->menukey = 0;
+        }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             //SDL_PumpEvents();
@@ -14548,6 +14595,22 @@ int main(int argc, char* argv[]) {
                         }
                         mainprogram->mixwindows.erase(mainprogram->mixwindows.begin() + i);
                     }
+                }
+            }
+
+            // While a menu is displayed, character keys (and backspace) are for the menu: they filter its entries
+            // and don't trigger anything else (modifier keys and ctrl/cmd combinations are left alone).
+            if (mainprogram->renaming == EDIT_NONE && mainprogram->menuopen &&
+                (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
+                !(SDL_GetModState() & EWOC_KMOD_CTRL_OR_CMD)) {
+                const SDL_Keycode menukc = e.key.key;
+                const bool menuchar = (menukc > 32 && menukc < 127);
+                if (menuchar || menukc == SDLK_BACKSPACE || menukc == SDLK_DELETE || menukc == SDLK_SPACE) {
+                    if (e.type == SDL_EVENT_KEY_DOWN) {
+                        if (menuchar) mainprogram->menukey = std::tolower((int) menukc);
+                        else if (menukc == SDLK_BACKSPACE) mainprogram->menukey = -1;
+                    }
+                    continue;
                 }
             }
 
@@ -15057,6 +15120,11 @@ int main(int argc, char* argv[]) {
         
             if (mainprogram->displayplugins)
             {
+                // while the info dialog is up, clicks belong to it, not to the install boxes
+                if (mainprogram->infostr != "") {
+                    mainprogram->orderleftmouse = mainprogram->leftmouse;
+                    mainprogram->leftmouse = false;
+                }
                 {
                     BoxRoundness round(mainprogram->paramroundness * 2.0f);
                     float plugx = -0.8f;
@@ -15399,9 +15467,9 @@ int main(int argc, char* argv[]) {
                     // way, so it's entered once here and reused for whichever file is still needed.
                     installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
                     bool ltxBF16ClipPresent = std::filesystem::exists(pathtoplatform(
-                            installDir + "/ComfyUI/models/clip/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"));
+                            ComfyUILocation::modelsDir(installDir) + "/clip/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"));
                     bool ltxQuantClipPresent = std::filesystem::exists(pathtoplatform(
-                            installDir + "/ComfyUI/models/clip/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"));
+                            ComfyUILocation::modelsDir(installDir) + "/clip/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"));
 
                     render_text("LTX-2.5 (all three variants below share one HuggingFace token)", white,
                                 plugx, plugy - (0.05f * count), 0.00072f, 0.00120f);
@@ -15826,6 +15894,33 @@ int main(int argc, char* argv[]) {
                     mainprogram->leftmouse = false;
 
                     SDL_GL_SwapWindow(mainprogram->mainwindow);
+
+                    // An existing ComfyUI was found but can't be used (too old, or no python
+                    // environment): tell the user in the info dialog. The installer already stopped.
+                    if (mainprogram->infostr == "") {
+                        std::string comfyRejection = ComfyUILocation::takeRejection();
+                        if (!comfyRejection.empty()) mainprogram->infostr = comfyRejection;
+                    }
+                    if (mainprogram->infostr != "") {
+                        mainprogram->directmode = true;
+                        SDL_ShowWindow(mainprogram->requesterwindow);
+                        SDL_RaiseWindow(mainprogram->requesterwindow);
+                        SDL_GL_MakeCurrent(mainprogram->requesterwindow, glc);
+                        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                        glDrawBuffer_Back();
+                        glViewport(0, 0, glob->w / 2.0f, glob->trueH / 2.0f);
+                        glEnable(GL_BLEND);
+                        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+                        mainprogram->show_info();
+
+                        SDL_GL_SwapWindow(mainprogram->requesterwindow);
+                        SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
+                        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                        glDrawBuffer_Back();
+                        glViewport(0, 0, glob->w, glob->h);
+                        mainprogram->directmode = false;
+                    }
                 }
             }
 

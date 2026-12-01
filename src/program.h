@@ -886,6 +886,11 @@ class Program {
         bool binmenuactivation = false;
 		bool menuchosen = false;
         std::vector<int> prevmenuchoices;
+        // typing in a menu: only the entries starting with the typed character are shown (see handle_menu)
+        int menukey = 0;  // set by the event loop: a typed character (lowercase), -1 for backspace, 0 for nothing
+        bool menuopen = false;  // a menu was displayed in the last frame: key presses are for that menu then
+        std::set<Menu*> menusseen;  // the menus displayed in this frame
+        std::map<Menu*, int> menufilter;  // per displayed menu the character its entries are filtered on
 		std::vector<int> menuresults;
 		std::vector<LAYMENU_OPTION> laymenuoptions;
 		std::vector<LAYMENU_OPTION> laymenu2options;

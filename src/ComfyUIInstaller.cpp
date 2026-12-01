@@ -8,6 +8,7 @@
 
 #include "ComfyUIInstaller.h"
 #include "InstallVerification.h"
+#include "ComfyUILocation.h"
 #include "nlohmann/json.hpp"
 
 #include <filesystem>
@@ -17,6 +18,8 @@
 #include <chrono>
 #include <thread>
 #include <algorithm>
+#include <set>
+#include <map>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -91,22 +94,8 @@ static std::string getBundleResourceDir() {
 // File-scope helper: get the venv site-packages directory (no subprocess)
 // ============================================================================
 static std::string getVenvSitePackages(const std::string& installDir) {
-#ifdef _WIN32
-    return installDir + "/ComfyUI/venv/Lib/site-packages";
-#else
-    std::string libDir = installDir + "/ComfyUI/venv/lib";
-    if (fs::exists(libDir)) {
-        for (const auto& entry : fs::directory_iterator(libDir)) {
-            if (entry.is_directory()) {
-                std::string name = entry.path().filename().string();
-                if (name.rfind("python", 0) == 0) {
-                    return entry.path().string() + "/site-packages";
-                }
-            }
-        }
-    }
-    return "";
-#endif
+    // Works for our own venv and for an adopted user-owned ComfyUI (see ComfyUILocation.h)
+    return ComfyUILocation::sitePackages(installDir);
 }
 
 // Check if all listed packages exist in the venv site-packages.
@@ -186,41 +175,13 @@ static int getTorchCudaVersionNum(const std::string& installDir) {
 // Return the installed ComfyUI core version string from comfyui_version.py, e.g. "0.31.0".
 // Returns empty string if ComfyUI isn't installed or the version can't be read.
 static std::string getComfyUICoreVersion(const std::string& installDir) {
-    fs::path versionFile = fs::path(installDir) / "ComfyUI" / "comfyui_version.py";
-    if (!fs::exists(versionFile)) return "";
-    std::ifstream f(versionFile.string());
-    std::string line;
-    while (std::getline(f, line)) {
-        auto vpos = line.find("__version__");
-        if (vpos == std::string::npos) continue;
-        auto eqpos = line.find('=', vpos);
-        if (eqpos == std::string::npos) continue;
-        auto hashpos = line.find('#');
-        if (hashpos != std::string::npos && hashpos < vpos) continue;
-        auto q1 = line.find_first_of("'\"", eqpos);
-        if (q1 == std::string::npos) continue;
-        char qc = line[q1];
-        auto q2 = line.find(qc, q1 + 1);
-        if (q2 == std::string::npos) continue;
-        return line.substr(q1 + 1, q2 - q1 - 1);
-    }
-    return "";
+    return ComfyUILocation::versionOfRoot(ComfyUILocation::root(installDir));
 }
 
 // Turns "X.Y.Z" into a single comparable integer (X*1e6 + Y*1e3 + Z). Missing/unparsable
 // components default to 0, so "0.32" and "0.32.0" compare equal.
 static long parseSemverComparable(const std::string& v) {
-    int parts[3] = {0, 0, 0};
-    int part = 0;
-    size_t i = 0;
-    while (i < v.size() && part < 3) {
-        size_t j = i;
-        while (j < v.size() && isdigit((unsigned char)v[j])) j++;
-        if (j > i) parts[part] = std::stoi(v.substr(i, j - i));
-        part++;
-        i = (j < v.size()) ? j + 1 : j;
-    }
-    return static_cast<long>(parts[0]) * 1000000L + parts[1] * 1000L + parts[2];
+    return ComfyUILocation::semverComparable(v);
 }
 
 // LTX-2.5's diffusion-decoder VAE (decoder.diff_blocks/det_stages/shared_adaln keys)
@@ -233,6 +194,43 @@ static bool comfyUICoreSupportsLtx25(const std::string& installDir) {
     std::string ver = getComfyUICoreVersion(installDir);
     if (ver.empty()) return true;  // can't read the version file - don't block the install on it
     return parseSemverComparable(ver) >= parseSemverComparable(LTX25_MIN_COMFYUI_VERSION);
+}
+
+// "unet/x" <-> "diffusion_models/x", "clip/x" <-> "text_encoders/x": the other folder ComfyUI also
+// reads that model type from. Empty path when the relative path isn't in one of those folders.
+static fs::path modelsAlternatePath(const std::string& modelsDir, const std::string& relPath) {
+    static const char* pairs[][2] = {
+        {"unet/", "diffusion_models/"}, {"diffusion_models/", "unet/"},
+        {"clip/", "text_encoders/"}, {"text_encoders/", "clip/"}
+    };
+    for (const auto& p : pairs) {
+        std::string from = p[0];
+        if (relPath.compare(0, from.size(), from) == 0) {
+            return fs::path(modelsDir) / (std::string(p[1]) + relPath.substr(from.size()));
+        }
+    }
+    return fs::path();
+}
+
+// Precondition of the model installers (Flux / LTX): a ComfyUI to put the models into. Our own copy
+// must be fully installed (the base installer did that); a user-owned ComfyUI we adopt only needs to
+// exist - if it lacks our base custom nodes (Manager, VideoHelperSuite) the model install adds them
+// itself (see downloadLtxComponents()/installFluxKleinThread()). Tries adopting an existing ComfyUI
+// first; false (with the reason queued for ComfyUILocation::takeRejection()) when one was found but
+// can't be used.
+static bool comfyUIReadyForModels(const std::string& installDir) {
+    if (!ComfyUILocation::isExternal(installDir) && ComfyUIInstaller::isComfyUIInstalled(installDir)) return true;
+    if (!ComfyUILocation::adoptExistingIfAny(installDir)) return false;
+    if (ComfyUILocation::isExternal(installDir)) {
+        // we're about to write into the user's ComfyUI: make sure that's allowed (asks for elevation if not)
+        std::string problem;
+        if (!ComfyUILocation::ensureWritable(installDir, problem)) {
+            ComfyUILocation::setRejection(problem);
+            return false;
+        }
+        return true;
+    }
+    return ComfyUIInstaller::isComfyUIInstalled(installDir);
 }
 
 // ============================================================================
@@ -360,6 +358,130 @@ static int runCommandCapture(const std::string& cmd,
 }
 
 // ============================================================================
+// ComfyUILocation: parts that need to run processes (kept out of the header, which must not pull in
+// windows.h - winsock2.h has to come first, see project notes)
+// ============================================================================
+namespace ComfyUILocation {
+
+// pip is not a given in an adopted environment: ComfyUI Desktop creates its venv with uv, which
+// doesn't seed pip. Checks once per interpreter and bootstraps it with the stdlib's ensurepip.
+bool ensurePip(const std::string& pythonExe) {
+    static std::mutex m;
+    static std::set<std::string> done;
+    std::lock_guard<std::mutex> lock(m);
+    if (pythonExe.empty() || done.count(pythonExe)) return true;
+
+    auto run = [&](const std::string& args) {
+        return runCommandCapture("\"" + pythonExe + "\" " + args, [](const std::string& l) {
+            printf("[ComfyUILocation] %s\n", l.c_str());
+        });
+    };
+    bool ok = (run("-m pip --version") == 0);
+    if (!ok) {
+        printf("[ComfyUILocation] pip missing in %s - bootstrapping with ensurepip\n", pythonExe.c_str());
+        ok = (run("-m ensurepip --upgrade") == 0) && (run("-m pip --version") == 0);
+    }
+    if (ok) done.insert(pythonExe);
+    else printf("[ComfyUILocation] could not get pip into %s\n", pythonExe.c_str());
+    return ok;
+}
+
+// Can we create a file in `dir` (creating the dir if need be)?
+static bool canWriteDir(const std::string& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    std::string probe = dir + "/.ewocvj2_write_test";
+    {
+        std::ofstream f(probe, std::ios::trunc);
+        if (!f) return false;
+        f << "x";
+    }
+    fs::remove(probe, ec);
+    return true;
+}
+
+static std::string nearestExistingDir(std::string dir) {
+    std::error_code ec;
+    while (!dir.empty() && !fs::exists(dir, ec)) {
+        std::string parent = fs::path(dir).parent_path().string();
+        if (parent == dir) return "";
+        dir = parent;
+    }
+    return dir;
+}
+
+bool ensureWritable(const std::string& installDir, std::string& problem) {
+    problem.clear();
+    if (!isExternal(installDir)) return true;
+
+    // result per install dir: once the user has answered (or it worked), don't ask again this session
+    static std::mutex m;
+    static std::map<std::string, std::string> results;   // installDir -> problem ("" = fine)
+    std::lock_guard<std::mutex> lock(m);
+    auto it = results.find(installDir);
+    if (it != results.end()) { problem = it->second; return problem.empty(); }
+
+    // everything we put into / change in the user's ComfyUI
+    std::vector<std::string> dirs = { modelsDir(installDir), customNodesDir(installDir) };
+    std::string sp = sitePackages(installDir);
+    if (!sp.empty()) dirs.push_back(sp);
+
+    auto findBad = [&]() {
+        std::vector<std::string> bad;
+        for (const auto& d : dirs) {
+            if (!canWriteDir(d)) bad.push_back(nearestExistingDir(d));
+        }
+        return bad;
+    };
+
+    std::vector<std::string> bad = findBad();
+#ifdef _WIN32
+    if (!bad.empty()) {
+        // Typically ComfyUI Desktop installed for all users / into a protected folder. Ask for
+        // administrator rights ONCE (a single UAC prompt), only to grant the current user modify rights on
+        // those folders; everything else then runs unelevated.
+        const char* dom = std::getenv("USERDOMAIN");
+        const char* usr = std::getenv("USERNAME");
+        if (usr) {
+            std::string account = (dom ? std::string(dom) + "\\" : std::string()) + usr;
+            std::string cmds;
+            for (const auto& b : bad) {
+                if (b.empty()) continue;
+                std::string winPath = b;
+                for (auto& c : winPath) if (c == '/') c = '\\';
+                if (!cmds.empty()) cmds += " & ";
+                cmds += "icacls \"" + winPath + "\" /grant \"" + account + ":(OI)(CI)M\" /C /Q";
+            }
+            printf("[ComfyUILocation] no write access to the ComfyUI folders - requesting elevation: %s\n", cmds.c_str());
+            std::string params = "/S /C \"" + cmds + "\"";
+            SHELLEXECUTEINFOA sei = {};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = "runas";
+            sei.lpFile = "cmd.exe";
+            sei.lpParameters = params.c_str();
+            sei.nShow = SW_HIDE;
+            if (ShellExecuteExA(&sei) && sei.hProcess) {
+                WaitForSingleObject(sei.hProcess, 180000);
+                CloseHandle(sei.hProcess);
+            } else {
+                printf("[ComfyUILocation] elevation was declined or failed (error %lu)\n", (unsigned long)GetLastError());
+            }
+            bad = findBad();
+        }
+    }
+#endif
+    if (!bad.empty()) {
+        printf("[ComfyUILocation] still no write access to %s\n", bad.front().c_str());
+        problem = "No permission to write to your ComfyUI folders.";
+    }
+    results[installDir] = problem;
+    return problem.empty();
+}
+
+} // namespace ComfyUILocation
+
+// ============================================================================
 // Constructor / Destructor
 // ============================================================================
 
@@ -423,8 +545,9 @@ bool ComfyUIInstaller::installFluxKlein(const InstallConfig& config) {
     }
 
     // Check if ComfyUI base is installed
-    if (!isComfyUIInstalled(config.installDir)) {
-        setError("ComfyUI base must be installed first");
+    if (!comfyUIReadyForModels(config.installDir)) {
+        setError(ComfyUILocation::peekRejection().empty() ? "ComfyUI base must be installed first"
+                                                         : "The ComfyUI found on this computer cannot be used");
         return false;
     }
 
@@ -458,8 +581,9 @@ bool ComfyUIInstaller::installLtxBF16(const InstallConfig& config) {
         setError("Installation directory not specified");
         return false;
     }
-    if (!isComfyUIInstalled(config.installDir)) {
-        setError("ComfyUI base must be installed first");
+    if (!comfyUIReadyForModels(config.installDir)) {
+        setError(ComfyUILocation::peekRejection().empty() ? "ComfyUI base must be installed first"
+                                                         : "The ComfyUI found on this computer cannot be used");
         return false;
     }
     if (config.hfToken.empty() &&
@@ -499,8 +623,9 @@ bool ComfyUIInstaller::installLtxNVFP4(const InstallConfig& config) {
         setError("Installation directory not specified");
         return false;
     }
-    if (!isComfyUIInstalled(config.installDir)) {
-        setError("ComfyUI base must be installed first");
+    if (!comfyUIReadyForModels(config.installDir)) {
+        setError(ComfyUILocation::peekRejection().empty() ? "ComfyUI base must be installed first"
+                                                         : "The ComfyUI found on this computer cannot be used");
         return false;
     }
     if (config.hfToken.empty() &&
@@ -541,8 +666,9 @@ bool ComfyUIInstaller::installLtxGGUF(const InstallConfig& config) {
         setError("Installation directory not specified");
         return false;
     }
-    if (!isComfyUIInstalled(config.installDir)) {
-        setError("ComfyUI base must be installed first");
+    if (!comfyUIReadyForModels(config.installDir)) {
+        setError(ComfyUILocation::peekRejection().empty() ? "ComfyUI base must be installed first"
+                                                         : "The ComfyUI found on this computer cannot be used");
         return false;
     }
     if (config.hfToken.empty() &&
@@ -581,7 +707,7 @@ bool ComfyUIInstaller::installLocalLora(const std::string& localFilePath, const 
         return false;
     }
 
-    std::string lorasDir = installDir + "/ComfyUI/models/loras";
+    std::string lorasDir = ComfyUILocation::modelsDir(installDir) + "/loras";
     if (!createDirectories(lorasDir)) {
         setError("Failed to create loras directory: " + lorasDir);
         return false;
@@ -600,13 +726,13 @@ bool ComfyUIInstaller::installLocalLora(const std::string& localFilePath, const 
 }
 
 bool ComfyUIInstaller::isLoraInstalled(const std::string& installDir, const std::string& filename) {
-    return fs::exists(installDir + "/ComfyUI/models/loras/" + filename);
+    return fs::exists(ComfyUILocation::modelsDir(installDir) + "/loras/" + filename);
 }
 
 std::vector<std::string> ComfyUIInstaller::listInstalledLoras(const std::string& installDir) {
     std::vector<std::string> result;
 
-    std::string lorasDir = installDir + "/ComfyUI/models/loras";
+    std::string lorasDir = ComfyUILocation::modelsDir(installDir) + "/loras";
     std::error_code ec;
     if (!fs::exists(lorasDir, ec) || ec) return result;
 
@@ -661,7 +787,7 @@ void ComfyUIInstaller::installLoraFromUrlThread(std::string url, std::string fil
     prog.filesTotal = 1;
     updateProgress(prog);
 
-    std::string lorasDir = config.installDir + "/ComfyUI/models/loras";
+    std::string lorasDir = ComfyUILocation::modelsDir(config.installDir) + "/loras";
     if (!createDirectories(lorasDir)) {
         setError("Failed to create loras directory: " + lorasDir);
         prog.state = InstallProgress::State::FAILED;
@@ -770,14 +896,16 @@ bool ComfyUIInstaller::isComfyUIInstalled(const std::string& installDir) {
     // The venv Python executable is essential — without it nothing works.
     // Check it first regardless of any manifest, since the manifest may
     // pre-date the venv requirement or reflect a partial install.
-    fs::path comfyPath = fs::path(installDir) / "ComfyUI";
-#ifdef _WIN32
-    fs::path venvPython = comfyPath / "venv" / "Scripts" / "python.exe";
-#else
-    fs::path venvPython = comfyPath / "venv" / "bin" / "python3";
-#endif
+    fs::path comfyPath = ComfyUILocation::root(installDir);
+    fs::path venvPython = ComfyUILocation::python(installDir);
     if (!fs::exists(comfyPath / "main.py") || !fs::exists(venvPython)) {
         return false;
+    }
+
+    // A user-owned ComfyUI we adopted has no manifest of ours - judge it by its components
+    // (our Manager / VideoHelperSuite nodes) like the no-manifest fallback below
+    if (ComfyUILocation::isExternal(installDir)) {
+        return getMissingComponents(getComfyUIBaseComponents(), installDir).empty();
     }
 
     // Check manifest for verified installation
@@ -1166,40 +1294,68 @@ bool ComfyUIInstaller::isPython312Installed(std::string& pythonPath) {
 
 #ifdef _WIN32
     // Check Windows Registry (HKLM then HKCU)
-    auto checkReg = [&isPy312](HKEY root, const char* subKey) -> std::string {
+    auto checkReg = [&isPy312](HKEY root, const char* subKey, REGSAM view) -> std::string {
         HKEY hKey;
-        if (RegOpenKeyExA(root, subKey, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-            char installPath[MAX_PATH];
-            DWORD pathSize = sizeof(installPath);
-            DWORD type;
-            if (RegQueryValueExA(hKey, nullptr, nullptr, &type,
-                                 (LPBYTE)installPath, &pathSize) == ERROR_SUCCESS) {
-                RegCloseKey(hKey);
-                std::string exe = std::string(installPath) + "python.exe";
-                if (isPy312(exe)) return exe;
-                return "";
-            }
-            RegCloseKey(hKey);
+        if (RegOpenKeyExA(root, subKey, 0, KEY_READ | view, &hKey) != ERROR_SUCCESS) return "";
+        auto readValue = [&hKey](const char* valueName) -> std::string {
+            char buf[MAX_PATH + 1] = {};
+            DWORD size = MAX_PATH;
+            DWORD type = 0;
+            if (RegQueryValueExA(hKey, valueName, nullptr, &type, (LPBYTE)buf, &size) != ERROR_SUCCESS) return "";
+            if (type != REG_SZ && type != REG_EXPAND_SZ) return "";
+            return std::string(buf);
+        };
+        std::string exe = readValue("ExecutablePath");
+        std::string dir = readValue(nullptr);
+        RegCloseKey(hKey);
+        if (!exe.empty() && isPy312(exe)) return exe;
+        if (!dir.empty()) {
+            // (the value ends with a backslash for python.org installs, not for every installer)
+            exe = (fs::path(dir) / "python.exe").string();
+            if (isPy312(exe)) return exe;
         }
         return "";
     };
 
-    std::string reg = checkReg(HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Python\\PythonCore\\3.12\\InstallPath");
-    if (!reg.empty()) { pythonPath = reg; return true; }
+    // (a 32-bit and a 64-bit view: the 3.12 on a heavily installed system can be registered in either)
+    for (REGSAM view : {(REGSAM)KEY_WOW64_64KEY, (REGSAM)KEY_WOW64_32KEY}) {
+        std::string reg = checkReg(HKEY_LOCAL_MACHINE, "SOFTWARE\\Python\\PythonCore\\3.12\\InstallPath", view);
+        if (reg.empty()) reg = checkReg(HKEY_CURRENT_USER, "SOFTWARE\\Python\\PythonCore\\3.12\\InstallPath", view);
+        if (reg.empty()) reg = checkReg(HKEY_LOCAL_MACHINE, "SOFTWARE\\Python\\PythonCore\\3.12-32\\InstallPath", view);
+        if (reg.empty()) reg = checkReg(HKEY_CURRENT_USER, "SOFTWARE\\Python\\PythonCore\\3.12-32\\InstallPath", view);
+        if (!reg.empty()) { pythonPath = reg; return true; }
+    }
 
-    reg = checkReg(HKEY_CURRENT_USER,
-        "SOFTWARE\\Python\\PythonCore\\3.12\\InstallPath");
-    if (!reg.empty()) { pythonPath = reg; return true; }
-
-    // Check common install locations
-    const std::vector<std::string> knownPaths = {
+    // Check common install locations (the profile folder doesn't have to be C:\Users\<user name>: use the
+    // environment instead of guessing it)
+    std::vector<std::string> knownPaths = {
         "C:\\Python312\\python.exe",
         "C:\\Program Files\\Python312\\python.exe",
         "C:\\Program Files (x86)\\Python312\\python.exe"
     };
+    for (const char* var : {"LOCALAPPDATA", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"}) {
+        const char* base = getenv(var);
+        if (!base || !*base) continue;
+        if (std::string(var) == "LOCALAPPDATA") {
+            knownPaths.push_back((fs::path(base) / "Programs" / "Python" / "Python312" / "python.exe").string());
+            knownPaths.push_back((fs::path(base) / "Programs" / "Python" / "Python312-32" / "python.exe").string());
+        } else {
+            knownPaths.push_back((fs::path(base) / "Python312" / "python.exe").string());
+        }
+    }
     for (const auto& p : knownPaths) {
         if (isPy312(p)) { pythonPath = p; return true; }
+    }
+
+    // The Python launcher knows every registered 3.12, wherever it was installed
+    {
+        std::string launcherOut;
+        int rc = runCommandCapture("py -3.12 -c \"import sys; print(sys.executable)\"",
+                                   [&launcherOut](const std::string& line) { launcherOut = line; });
+        if (rc == 0 && !launcherOut.empty() && isPy312(launcherOut)) {
+            pythonPath = launcherOut;
+            return true;
+        }
     }
 
     // Last resort: check PATH
@@ -1634,7 +1790,17 @@ bool ComfyUIInstaller::installPython312(const std::string& tempDir) {
         setError("Python 3.12 installer timed out");
         return false;
     }
-    if (exitCode != 0) {
+    // 3010/1641: installed, a restart is pending - that is fine
+    // 1638: another (for instance a newer 3.12.x) version is already installed: use that one when it is found
+    if (exitCode == 1638) {
+        std::string existing;
+        if (isPython312Installed(existing)) return true;
+        setError("Python 3.12 installer reports that another version of Python 3.12 is already installed (code 1638), "
+                 "but it could not be found. Repair or uninstall that Python 3.12, or set the EWOCVJ2_PYTHON "
+                 "environment variable to its python.exe.");
+        return false;
+    }
+    if (exitCode != 0 && exitCode != 3010 && exitCode != 1641) {
         setError("Python 3.12 installer failed with exit code " + std::to_string(exitCode));
         return false;
     }
@@ -1772,8 +1938,7 @@ bool ComfyUIInstaller::installPython312(const std::string& tempDir) {
 // ============================================================================
 
 bool ComfyUIInstaller::uninstallFluxKlein(const std::string& installDir) {
-    fs::path basePath = fs::path(installDir) / "ComfyUI";
-    fs::path modelsPath = basePath / "models";
+    fs::path modelsPath = ComfyUILocation::modelsDir(installDir);
 
     std::error_code ec;
 
@@ -1793,7 +1958,7 @@ bool ComfyUIInstaller::uninstallFluxKlein(const std::string& installDir) {
 }
 
 bool ComfyUIInstaller::uninstallLtxBF16(const std::string& installDir) {
-    fs::path modelsPath = fs::path(installDir) / "ComfyUI" / "models";
+    fs::path modelsPath = ComfyUILocation::modelsDir(installDir);
     std::error_code ec;
     // Only remove files exclusive to this backend - the VAE is shared with the other two.
     fs::remove(modelsPath / "unet" / "ltx-2.5-22b-dev-transformer-bf16.safetensors", ec);
@@ -1802,7 +1967,7 @@ bool ComfyUIInstaller::uninstallLtxBF16(const std::string& installDir) {
 }
 
 bool ComfyUIInstaller::uninstallLtxNVFP4(const std::string& installDir) {
-    fs::path modelsPath = fs::path(installDir) / "ComfyUI" / "models";
+    fs::path modelsPath = ComfyUILocation::modelsDir(installDir);
     std::error_code ec;
     // Only remove the transformer - the text encoder and VAE are shared with LTX 2 Consumer.
     fs::remove(modelsPath / "unet" / "ltx-2.5-22b-distilled-transformer-nvfp4-convrot.safetensors", ec);
@@ -1813,7 +1978,7 @@ bool ComfyUIInstaller::uninstallLtxNVFP4(const std::string& installDir) {
 }
 
 bool ComfyUIInstaller::uninstallLtxGGUF(const std::string& installDir) {
-    fs::path modelsPath = fs::path(installDir) / "ComfyUI" / "models";
+    fs::path modelsPath = ComfyUILocation::modelsDir(installDir);
     std::error_code ec;
     // Only remove the transformer - the text encoder and VAE are shared with LTX 2 Fast Blackwell.
     fs::remove(modelsPath / "unet" / "LTX-2.5-Distilled-Q4_K_M.gguf", ec);
@@ -1853,6 +2018,35 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
     prog.state = InstallProgress::State::CHECKING;
     prog.status = "Checking existing installation...";
     updateProgress(prog);
+
+    // The user may already have a ComfyUI of their own: use that one (models + custom nodes then
+    // get checked for / installed inside it) instead of cloning a second copy - but only if it is
+    // new enough. If it isn't, stop here; the UI shows the reason via ComfyUILocation::takeRejection().
+    if (!ComfyUILocation::adoptExistingIfAny(config.installDir)) {
+        setError("The ComfyUI found on this computer cannot be used");
+        prog.state = InstallProgress::State::FAILED;
+        prog.errorMessage = getLastError();
+        prog.status = "FAILED: " + prog.errorMessage;
+        updateProgress(prog);
+        if (!runningInstallAll.load()) installing.store(false);
+        return;
+    }
+    if (ComfyUILocation::isExternal(config.installDir)) {
+        prog.status = "Using your existing ComfyUI at " + ComfyUILocation::root(config.installDir);
+        updateProgress(prog);
+
+        std::string problem;
+        if (!ComfyUILocation::ensureWritable(config.installDir, problem)) {
+            ComfyUILocation::setRejection(problem);
+            setError(problem);
+            prog.state = InstallProgress::State::FAILED;
+            prog.errorMessage = problem;
+            prog.status = "FAILED: " + problem;
+            updateProgress(prog);
+            if (!runningInstallAll.load()) installing.store(false);
+            return;
+        }
+    }
 
     // Use component-based approach to find what's missing
     auto allComponents = getComfyUIBaseComponents();
@@ -1956,28 +2150,33 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
             std::string python3;
             isPython312Installed(python3);
 #ifdef _WIN32
-            if (python3.empty()) python3 = "python";
-            // Use CreateProcess — avoids cmd.exe quoting and DLL path issues
+            if (python3.empty()) {
+                // (not just "python": that can be any version - 3.13/3.14 have no PyTorch wheels for this setup -
+                // or the Microsoft Store stub on a system with many Pythons)
+                setError("Python 3.12 was not found. Install Python 3.12 (python.org) or set the EWOCVJ2_PYTHON "
+                         "environment variable to its python.exe.");
+                prog.state = InstallProgress::State::FAILED;
+                prog.errorMessage = getLastError();
+                prog.status = "FAILED: " + prog.errorMessage;
+                updateProgress(prog);
+                if (!runningInstallAll.load()) installing.store(false);
+                return;
+            }
+            // Capture the output so that a Python error ends up in the message
             std::string createVenv = "\"" + python3 + "\" -m venv \"" + venvDir + "\"";
             {
-                STARTUPINFOA si = {};
-                si.cb = sizeof(si);
-                si.dwFlags = STARTF_USESHOWWINDOW;
-                si.wShowWindow = SW_HIDE;
-                PROCESS_INFORMATION pi = {};
-                std::string cmdCopy = createVenv;
-                int r = -1;
-                if (CreateProcessA(NULL, &cmdCopy[0], NULL, NULL, FALSE,
-                                   CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-                    WaitForSingleObject(pi.hProcess, 300000);  // 5 min max
-                    DWORD exitCode = 1;
-                    GetExitCodeProcess(pi.hProcess, &exitCode);
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(pi.hThread);
-                    r = static_cast<int>(exitCode);
-                }
+                std::vector<std::string> venvOutput;
+                int r = runCommandCapture(createVenv, [&venvOutput](const std::string& line) {
+                    venvOutput.push_back(line);
+                    printf("[ComfyUIInstaller] venv: %s\n", line.c_str());
+                });
                 if (r != 0) {
-                    setError("Failed to create Python 3.12 venv (python: " + python3 + ")");
+                    std::string detail;
+                    for (size_t li = venvOutput.size() > 4 ? venvOutput.size() - 4 : 0; li < venvOutput.size(); li++) {
+                        detail += "\n" + venvOutput[li];
+                    }
+                    setError("Failed to create Python 3.12 venv (python: " + python3 + ", exit code " +
+                             std::to_string(r) + ")" + detail);
                     prog.state = InstallProgress::State::FAILED;
                     prog.errorMessage = getLastError();
                     prog.status = "FAILED: " + prog.errorMessage;
@@ -2063,7 +2262,7 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
 
     auto startTime = std::chrono::steady_clock::now();
 
-    std::string nodesDir = (fs::path(config.installDir) / "ComfyUI" / "custom_nodes").string();
+    std::string nodesDir = ComfyUILocation::customNodesDir(config.installDir);
 
     // Count total files and nodes to install
     prog.filesTotal = 0;
@@ -2175,11 +2374,7 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
     }
 
     // Install Python dependencies for VideoHelperSuite (cv2, imageio-ffmpeg)
-#ifdef _WIN32
-    std::string pythonExe = config.installDir + "/ComfyUI/venv/Scripts/python.exe";
-#else
-    std::string pythonExe = config.installDir + "/ComfyUI/venv/bin/python3";
-#endif
+    std::string pythonExe = ComfyUILocation::python(config.installDir);
     if (fs::exists(pythonExe)) {
         runPipWithProgress(pythonExe,
             "opencv-python imageio-ffmpeg av numexpr pandas",
@@ -2200,19 +2395,22 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
     auto endTime = std::chrono::steady_clock::now();
     prog.elapsedTime = std::chrono::duration<float>(endTime - startTime).count();
 
-    // Write installation manifest for verification on next startup
-    InstallManifest manifest;
-    manifest.componentId = "comfyui_base";
-    manifest.componentName = "ComfyUI Base";
-    manifest.version = "0.7.0";
-    manifest.complete = true;
+    // Write installation manifest for verification on next startup (its paths are relative to our
+    // own <installDir>/ComfyUI, so none for a user-owned ComfyUI - that one is judged by its components)
+    if (!ComfyUILocation::isExternal(config.installDir)) {
+        InstallManifest manifest;
+        manifest.componentId = "comfyui_base";
+        manifest.componentName = "ComfyUI Base";
+        manifest.version = "0.7.0";
+        manifest.complete = true;
 
-    // Add key files to manifest for verification
-    manifest.addFile("ComfyUI/main.py", 0);
-    manifest.addDirectory("ComfyUI/custom_nodes/ComfyUI-Manager");
-    manifest.addDirectory("ComfyUI/custom_nodes/ComfyUI-VideoHelperSuite");
+        // Add key files to manifest for verification
+        manifest.addFile("ComfyUI/main.py", 0);
+        manifest.addDirectory("ComfyUI/custom_nodes/ComfyUI-Manager");
+        manifest.addDirectory("ComfyUI/custom_nodes/ComfyUI-VideoHelperSuite");
 
-    InstallVerification::writeManifest(config.installDir, manifest);
+        InstallVerification::writeManifest(config.installDir, manifest);
+    }
 
     prog.state = InstallProgress::State::COMPLETE;
     prog.status = "ComfyUI base installation complete";
@@ -2267,8 +2465,8 @@ void ComfyUIInstaller::installFluxKleinThread(InstallConfig config) {
     auto startTime = std::chrono::steady_clock::now();
 
     // Create model directories
-    fs::path modelsPath = fs::path(config.installDir) / "ComfyUI" / "models";
-    std::string nodesDir = (fs::path(config.installDir) / "ComfyUI" / "custom_nodes").string();
+    fs::path modelsPath = ComfyUILocation::modelsDir(config.installDir);
+    std::string nodesDir = ComfyUILocation::customNodesDir(config.installDir);
     createDirectories((modelsPath / "unet").string());
     createDirectories((modelsPath / "vae").string());
     createDirectories((modelsPath / "clip").string());
@@ -2476,11 +2674,7 @@ void ComfyUIInstaller::installFluxKleinThread(InstallConfig config) {
         }
     }
 
-#ifdef _WIN32
-    std::string pythonExe = config.installDir + "/ComfyUI/venv/Scripts/python.exe";
-#else
-    std::string pythonExe = config.installDir + "/ComfyUI/venv/bin/python3";
-#endif
+    std::string pythonExe = ComfyUILocation::python(config.installDir);
 
     if (fs::exists(pythonExe)) {
         // Ensure correct PyTorch is installed
@@ -2495,7 +2689,10 @@ void ComfyUIInstaller::installFluxKleinThread(InstallConfig config) {
 #else
         // Upgrade if torch is missing or below cu130 (Blackwell GPUs need cu130+ for
         // optimized comfy_kitchen CUDA kernels; cu128 falls back to slow eager mode).
-        if (getTorchCudaVersionNum(config.installDir) < 130) {
+        // A user-owned ComfyUI keeps the CUDA torch it already has (any cuXXX build): only a
+        // missing / CPU-only torch is replaced there.
+        int torchCuda = getTorchCudaVersionNum(config.installDir);
+        if (ComfyUILocation::isExternal(config.installDir) ? (torchCuda == 0) : (torchCuda < 130)) {
             prog.status = "Installing/upgrading PyTorch CUDA (current: " +
                           getTorchVersion(config.installDir) + ")...";
             updateProgress(prog);
@@ -2593,7 +2790,11 @@ void ComfyUIInstaller::installFluxKleinThread(InstallConfig config) {
 // are needed (every node LTX-2.5 uses ships in core ComfyUI or, for GGUF, the
 // ComfyUI-GGUF node already cloned as part of the ComfyUI base install).
 bool ComfyUIInstaller::updateComfyUICoreForLtx25(const InstallConfig& config, InstallProgress& prog) {
-    std::string comfyDir = config.installDir + "/ComfyUI";
+    // A user-owned ComfyUI is never updated behind their back - it was already checked against
+    // the minimum version when it was adopted (ComfyUILocation::adoptExistingIfAny()).
+    if (ComfyUILocation::isExternal(config.installDir)) return true;
+
+    std::string comfyDir = ComfyUILocation::root(config.installDir);
     if (!fs::exists(fs::path(comfyDir) / ".git")) {
         // Not a git checkout (unexpected for this installer) - nothing we can auto-update;
         // let the caller proceed and surface the real error if the model load still fails.
@@ -2647,6 +2848,19 @@ bool ComfyUIInstaller::downloadLtxComponents(const InstallConfig& config,
                                               const std::vector<ModelComponent>& allComponents,
                                               const std::string& backendLabel,
                                               InstallProgress& prog) {
+    // An adopted user-owned ComfyUI may lack our base custom nodes (ComfyUI-Manager, VideoHelperSuite):
+    // add them first (no clone / venv / torch work - the ComfyUI itself is already there).
+    if (ComfyUILocation::isExternal(config.installDir) && !isComfyUIInstalled(config.installDir)) {
+        bool wasRunningAll = runningInstallAll.exchange(true);   // keep the base thread from clearing `installing`
+        installComfyUIBaseThread(config);
+        runningInstallAll.store(wasRunningAll);
+        if (getProgress().state == InstallProgress::State::FAILED) {
+            prog.state = InstallProgress::State::FAILED;
+            prog.status = getProgress().status;
+            return false;
+        }
+    }
+
     if (!comfyUICoreSupportsLtx25(config.installDir) && !updateComfyUICoreForLtx25(config, prog)) {
         prog.state = InstallProgress::State::FAILED;
         prog.status = "FAILED: " + getLastError();
@@ -2662,8 +2876,8 @@ bool ComfyUIInstaller::downloadLtxComponents(const InstallConfig& config,
     prog.status = "Installing " + std::to_string(missingComponents.size()) + " missing component(s)...";
     updateProgress(prog);
 
-    fs::path modelsPath = fs::path(config.installDir) / "ComfyUI" / "models";
-    std::string nodesDir = (fs::path(config.installDir) / "ComfyUI" / "custom_nodes").string();
+    fs::path modelsPath = ComfyUILocation::modelsDir(config.installDir);
+    std::string nodesDir = ComfyUILocation::customNodesDir(config.installDir);
     createDirectories((modelsPath / "unet").string());
     createDirectories((modelsPath / "vae").string());
     createDirectories((modelsPath / "clip").string());
@@ -2794,11 +3008,7 @@ bool ComfyUIInstaller::downloadLtxComponents(const InstallConfig& config,
 
             // Install the node's own Python dependencies, if it ships a requirements.txt
             std::string nodeRequirements = (fs::path(targetDir) / "requirements.txt").string();
-#ifdef _WIN32
-            std::string nodePythonExe = config.installDir + "/ComfyUI/venv/Scripts/python.exe";
-#else
-            std::string nodePythonExe = config.installDir + "/ComfyUI/venv/bin/python3";
-#endif
+            std::string nodePythonExe = ComfyUILocation::python(config.installDir);
             if (fs::exists(nodeRequirements) && fs::exists(nodePythonExe)) {
                 prog.status = prog.statusPrefix + "Installing " + repoName + " dependencies...";
                 updateProgress(prog);
@@ -2877,11 +3087,7 @@ bool ComfyUIInstaller::downloadLtxComponents(const InstallConfig& config,
     // are presumably already installed too). Still under llmLock, so a concurrent install of a
     // different backend can't pip-install the same packages into the shared venv at once.
     if (installedLlmNode) {
-#ifdef _WIN32
-        std::string pythonExe = config.installDir + "/ComfyUI/venv/Scripts/python.exe";
-#else
-        std::string pythonExe = config.installDir + "/ComfyUI/venv/bin/python3";
-#endif
+        std::string pythonExe = ComfyUILocation::python(config.installDir);
         if (fs::exists(pythonExe)) {
             prog.status = "Installing LLM dependencies...";
             updateProgress(prog);
@@ -2975,7 +3181,7 @@ void ComfyUIInstaller::installLtxNVFP4Thread(InstallConfig config) {
     // appending onto this unrelated old one), so it would otherwise sit here unused forever.
     {
         std::error_code ec;
-        fs::remove(fs::path(config.installDir) / "ComfyUI" / "models" / "unet" /
+        fs::remove(fs::path(ComfyUILocation::modelsDir(config.installDir)) / "unet" /
                    "ltx-2.5-22b-distilled-transformer-nvfp4.safetensors", ec);
     }
 
@@ -4742,6 +4948,9 @@ bool ComfyUIInstaller::runPipWithProgress(const std::string& pythonExe,
                                            InstallProgress& prog,
                                            const std::string& label,
                                            const std::string& envPrefix) {
+    // An adopted environment (ComfyUI Desktop's uv venv) may not have pip at all
+    if (ComfyUILocation::isExternal(currentConfig.installDir)) ComfyUILocation::ensurePip(pythonExe);
+
     // -u: unbuffered Python output so progress lines arrive in real-time.
     // PYTHONUNBUFFERED=1 + FORCE_COLOR=1 convince pip/rich to emit the progress
     // bar even when stdout is a pipe rather than a real TTY.
@@ -5136,7 +5345,7 @@ std::vector<ModelComponent> ComfyUIInstaller::getFluxKleinComponents() {
                     FLUX_KLEIN_GGUF_SIZE, "", true
                 }
             },
-            {},  // ComfyUI-GGUF node already installed with Hunyuan
+            {NODE_COMFYUI_GGUF},  // UnetLoaderGGUF: used to come with the long-gone Hunyuan install, so a fresh or adopted ComfyUI lacks it
             {"unet/flux-2-klein-4b-Q4_K_S.gguf"},
             true, true
         },
@@ -5381,7 +5590,7 @@ bool ComfyUIInstaller::installMogeModel(const InstallConfig& config) {
     std::lock_guard<std::mutex> lock(sharedMogeMutex);
     if (isComponentInstalled(moge, config.installDir)) return true;
 
-    fs::path modelsPath = fs::path(config.installDir) / "ComfyUI" / "models";
+    fs::path modelsPath = ComfyUILocation::modelsDir(config.installDir);
     for (const auto& file : moge.files) {
         std::string localPath = (modelsPath / file.localPath).string();
         createDirectories(fs::path(localPath).parent_path().string());
@@ -5645,7 +5854,7 @@ std::vector<ModelComponent> ComfyUIInstaller::getLtxGGUFComponents() {
                     LTX_GGUF_UNET_SIZE, "", true
                 }
             },
-            {},
+            {NODE_COMFYUI_GGUF},
             {"unet/LTX-2.5-Distilled-Q4_K_M.gguf"},
             true, true
         },
@@ -5671,18 +5880,21 @@ bool ComfyUIInstaller::isComponentInstalled(const ModelComponent& component,
 
     // Special case: ComfyUI portable/git base - require clone AND functional venv
     if (component.id == "comfyui_portable") {
-        fs::path comfyPath = fs::path(installDir) / "ComfyUI";
-#ifdef _WIN32
-        fs::path venvPython = comfyPath / "venv" / "Scripts" / "python.exe";
-#else
-        fs::path venvPython = comfyPath / "venv" / "bin" / "python3";
-#endif
+        fs::path comfyPath = ComfyUILocation::root(installDir);
+        fs::path venvPython = ComfyUILocation::python(installDir);
         return fs::exists(comfyPath / "main.py") && fs::exists(venvPython);
     }
 
-    // Get the models directory
-    std::string modelsDir = installDir + "/ComfyUI/models";
-    std::string nodesDir = installDir + "/ComfyUI/custom_nodes";
+    // ComfyUI-Manager is only a convenience for our own copy. An adopted ComfyUI never gets the old
+    // custom-node version cloned next to it: ComfyUI Desktop ships Manager as a pip package
+    // (comfyui_manager, started with --enable-manager) and two Managers would fight each other.
+    if (component.id == "comfyui_manager" && ComfyUILocation::isExternal(installDir)) {
+        return true;
+    }
+
+    // Get the models directory (our own ComfyUI, or the user's adopted one)
+    std::string modelsDir = ComfyUILocation::modelsDir(installDir);
+    std::string nodesDir = ComfyUILocation::customNodesDir(installDir);
 
     // Helper to verify file exists with correct size (within 5% tolerance)
     auto verifyFileSize = [](const fs::path& path, int64_t expectedSize) -> bool {
@@ -5704,7 +5916,13 @@ bool ComfyUIInstaller::isComponentInstalled(const ModelComponent& component,
         for (const auto& file : component.files) {
             fs::path filePath = fs::path(modelsDir) / file.localPath;
             if (!verifyFileSize(filePath, file.expectedSize)) {
-                return false;
+                // A user-owned ComfyUI may keep the same model under the newer folder name
+                // (ComfyUI treats unet/ = diffusion_models/ and clip/ = text_encoders/ as one type)
+                fs::path alt = modelsAlternatePath(modelsDir, file.localPath);
+                if (alt.empty() || !ComfyUILocation::isExternal(installDir) ||
+                    !verifyFileSize(alt, file.expectedSize)) {
+                    return false;
+                }
             }
         }
     } else {
@@ -5712,7 +5930,10 @@ bool ComfyUIInstaller::isComponentInstalled(const ModelComponent& component,
         for (const auto& checkFile : component.checkFiles) {
             fs::path filePath = fs::path(modelsDir) / checkFile;
             if (!fs::exists(filePath)) {
-                return false;
+                fs::path alt = modelsAlternatePath(modelsDir, checkFile);
+                if (alt.empty() || !ComfyUILocation::isExternal(installDir) || !fs::exists(alt)) {
+                    return false;
+                }
             }
         }
     }
@@ -5807,8 +6028,8 @@ void ComfyUIInstaller::installMissingComponentsThread(InstallConfig config,
     }
     updateProgress(prog);
 
-    std::string modelsDir = config.installDir + "/ComfyUI/models";
-    std::string nodesDir = config.installDir + "/ComfyUI/custom_nodes";
+    std::string modelsDir = ComfyUILocation::modelsDir(config.installDir);
+    std::string nodesDir = ComfyUILocation::customNodesDir(config.installDir);
 
     // Ensure git is available before any git clone operations
     bool hasNodes = false;

@@ -454,6 +454,16 @@ if (WIN32)
         COMMENT "Deploying EWOCvj2-TextExport into ComfyUI's custom_nodes"
     )
 
+    # Staging copy of ALL bundled custom nodes, independent of where ComfyUI lives: when the user's own
+    # ComfyUI (e.g. ComfyUI Desktop) is used instead of ours, videogenroom.cpp's deployBundledCustomNodes()
+    # copies them from here into that ComfyUI's custom_nodes before launching the server.
+    add_custom_command(TARGET EWOCvj2 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/custom_nodes"
+            "$ENV{ProgramData}/EWOCvj2/ComfyUI/bundled_custom_nodes"
+        COMMENT "Staging bundled custom nodes into %ProgramData%/EWOCvj2/ComfyUI/bundled_custom_nodes"
+    )
+
     # Python scripts (src/scripts/*.py: extract_weights, upscalers, training, download_content, ...) and ComfyUI
     # workflows (src/workflows/<model>/*.json).  On macOS/Linux start.cpp copies the bundled ones at runtime from
     # resourcedir, which is empty on Windows, so nothing ever lands there - copy them straight to where the app reads

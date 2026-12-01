@@ -1662,7 +1662,7 @@ void SegmentationRoom::startSegmentation() {
 
         // Initialize backend connection if needed
         if (!samBackend->isProcessing()) {
-            samBackend->initialize("127.0.0.1", 8188);
+            samBackend->initialize("127.0.0.1", ComfyUILocation::serverPort());
         }
 
         // Wait for ComfyUI to be reachable. 60s was too tight on slower

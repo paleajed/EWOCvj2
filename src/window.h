@@ -55,13 +55,14 @@ class Menu {
 	public:
 		std::string name;
 		std::vector<std::string> entries;
-		Boxx *box;
+		Boxx *box = nullptr;   // set by Program::make_menu; a Menu that was only 'new'ed (e.g. the videogen room's
+		                       // menu, handled every frame before its first make_menu) must not hold garbage here
 		int state = 0;
-		int x, y;
-		int menux;
-		int menuy;
+		int x = 0, y = 0;
+		int menux = 0;
+		int menuy = 0;
 		float width = 0.156f;
-		int value;
+		int value = 0;
 		int currsub = -1;
 
 		// Split positioning for wide submenus

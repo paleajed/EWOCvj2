@@ -236,6 +236,10 @@ struct PresetInfo {
 /**
  * Configuration for ComfyUI connection and processing
  */
+// First free local TCP port from 'preferred' upward (so we never talk to / fight a foreign ComfyUI,
+// e.g. ComfyUI Desktop, that already listens on 8188). Defined in ComfyUIManager.cpp (winsock there).
+int findFreeLocalPort(int preferred);
+
 struct ComfyUIConfig {
     // Connection settings
     std::string host = "127.0.0.1";

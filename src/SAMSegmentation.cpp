@@ -1670,6 +1670,17 @@ std::vector<int> SAMSegmentation::getSelectedPaletteColors() const {
 // Propagation Workflow
 // ============================================================================
 
+// In a user-owned ComfyUI our SAM3 node lives next to the standard one as ComfyUI-SAM3_enhanced with
+// "_enhanced" classes (see ComfyUILocation::deploySam3Enhanced): point the workflow's SAM3 nodes there
+static void renameSam3Classes(nlohmann::json& workflow) {
+    std::string installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
+    if (ComfyUILocation::sam3Suffix(installDir).empty()) return;
+    for (auto& [key, node] : workflow.items()) {
+        if (node.is_object() && node.contains("class_type") && node["class_type"].is_string())
+            node["class_type"] = ComfyUILocation::sam3Class(installDir, node["class_type"].get<std::string>());
+    }
+}
+
 nlohmann::json SAMSegmentation::preparePropagationWorkflow(const std::string& videoName,
                                                             const std::string& prompt) {
     std::string workflowPath = mainprogram->programData + "/EWOCvj2/ComfyUI/workflows/sam/propagation.json";
@@ -1774,6 +1785,7 @@ nlohmann::json SAMSegmentation::preparePropagationWorkflow(const std::string& vi
         }
     }
 
+    renameSam3Classes(workflow);
     return workflow;
 }
 
@@ -3232,6 +3244,7 @@ nlohmann::json SAMSegmentation::prepareSegmentationWorkflow(const std::string& i
         }
     }
 
+    renameSam3Classes(workflow);
     return workflow;
 }
 

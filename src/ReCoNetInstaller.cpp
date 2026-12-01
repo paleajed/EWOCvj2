@@ -7,6 +7,7 @@
  */
 
 #include "ReCoNetInstaller.h"
+#include "ComfyUIInstaller.h"
 #include "InstallVerification.h"
 #include "VideoDatasetDownloader.h"
 
@@ -290,12 +291,13 @@ bool ReCoNetInstaller::isPythonInstalled(std::string& pythonPath) {
     auto checkRegistryPath = [&isPython312](HKEY hKeyRoot, const char* subKey) -> std::string {
         HKEY hKey;
         if (RegOpenKeyExA(hKeyRoot, subKey, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-            char installPath[MAX_PATH];
-            DWORD pathSize = sizeof(installPath);
+            char installPath[MAX_PATH + 1] = {};
+            DWORD pathSize = MAX_PATH;
             DWORD type;
             if (RegQueryValueExA(hKey, nullptr, nullptr, &type, (LPBYTE)installPath, &pathSize) == ERROR_SUCCESS) {
                 RegCloseKey(hKey);
-                std::string pythonExe = std::string(installPath) + "python.exe";
+                // (the value ends with a backslash for python.org installs, not for every installer)
+                std::string pythonExe = (fs::path(installPath) / "python.exe").string();
                 if (isPython312(pythonExe)) {
                     return pythonExe;
                 }
@@ -326,10 +328,10 @@ bool ReCoNetInstaller::isPythonInstalled(std::string& pythonPath) {
         "C:\\Python312\\python.exe"
     };
     // Add user-specific Python 3.12 path
-    const char* username = getenv("USERNAME");
-    if (username) {
-        pythonPaths.push_back(std::string("C:\\Users\\") + username +
-            "\\AppData\\Local\\Programs\\Python\\Python312\\python.exe");
+    // (the profile folder isn't necessarily C:\Users\<user name>)
+    const char* localAppData = getenv("LOCALAPPDATA");
+    if (localAppData && *localAppData) {
+        pythonPaths.push_back((fs::path(localAppData) / "Programs" / "Python" / "Python312" / "python.exe").string());
     }
 #else
     std::vector<std::string> pythonPaths = {
@@ -342,6 +344,15 @@ bool ReCoNetInstaller::isPythonInstalled(std::string& pythonPath) {
     for (const auto& path : pythonPaths) {
         if (isPython312(path)) {
             pythonPath = path;
+            return true;
+        }
+    }
+
+    // the shared detection also knows the Python launcher, other registry views and other locations
+    {
+        std::string found;
+        if (ComfyUIInstaller::isPython312Installed(found)) {
+            pythonPath = found;
             return true;
         }
     }
@@ -1911,7 +1922,15 @@ bool ReCoNetInstaller::runPythonInstaller(const std::string& installerPath, cons
     GetExitCodeProcess(sei.hProcess, &exitCode);
     CloseHandle(sei.hProcess);
 
-    if (exitCode != 0) {
+    // 3010/1641: installed, a restart is pending - that is fine
+    if (exitCode == 1638) {
+        // another (for instance a newer 3.12.x) version is already installed, the installer refuses to add this one
+        setError("Python installer reports that another version of Python 3.12 is already installed (code 1638) "
+                 "but it could not be found. Repair or uninstall that Python 3.12, or set the EWOCVJ2_PYTHON "
+                 "environment variable to its python.exe.");
+        return false;
+    }
+    if (exitCode != 0 && exitCode != 3010 && exitCode != 1641) {
         setError("Python installer failed with exit code " + std::to_string(exitCode));
         return false;
     }

@@ -360,15 +360,17 @@ void stopComfyUIServer() {
         comfyUIProcessHandle = NULL;
     }
 
-    // Kill by port as final fallback
-    runCommandHidden("cmd /c \"for /f \"tokens=5\" %a in ('netstat -aon ^| findstr :8188 ^| findstr LISTENING') do taskkill /F /PID %a\" >nul 2>&1");
+    // No kill-by-port fallback here: the port may belong to the user's own ComfyUI (Desktop). We only
+    // kill the process tree we launched (above).
 #else
     // On Linux/Mac, use pkill to find and kill the process
-    system("pkill -f 'python.*ComfyUI.*main.py' 2>/dev/null");
-    system("pkill -f 'python3.*ComfyUI.*main.py' 2>/dev/null");
+    if (!ComfyUILocation::isExternal(mainprogram->programData + "/EWOCvj2/ComfyUI")) {
+        system("pkill -f 'python.*ComfyUI.*main.py' 2>/dev/null");
+        system("pkill -f 'python3.*ComfyUI.*main.py' 2>/dev/null");
+    }
 
-    // Also try killing by port
-    system("fuser -k 8188/tcp 2>/dev/null");
+    // Kill only what listens on OUR port
+    system(("fuser -k " + std::to_string(ComfyUILocation::serverPort()) + "/tcp 2>/dev/null").c_str());
 #endif
 
     comfyUIServerStarted = false;
@@ -1697,6 +1699,7 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
 
     // Check if ComfyUI is installed
     std::string installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
+    ComfyUILocation::adoptExistingQuietly(installDir);   // the user's own ComfyUI, if usable, replaces ours
     if (!ComfyUIInstaller::isComfyUIInstalled(installDir)) {
         updateStatus("Installing ComfyUI (first-time setup)...");
 
@@ -1738,12 +1741,9 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
 
     std::string comfyBase = mainprogram->programData + "/EWOCvj2/ComfyUI";
 
-    // Use the venv Python created during installation
-#ifdef _WIN32
-    std::string pythonPath = comfyBase + "/ComfyUI/venv/Scripts/python.exe";
-#else
-    std::string pythonPath = comfyBase + "/ComfyUI/venv/bin/python3";
-#endif
+    // Use the python environment ComfyUI runs in: our own venv created during installation, or the
+    // one of the user's own ComfyUI if that was adopted instead (see ComfyUILocation.h)
+    std::string pythonPath = ComfyUILocation::python(comfyBase);
 
     // Fall back to EWOCVJ2_PYTHON if venv Python doesn't exist
     if (!std::filesystem::exists(pythonPath)) {
@@ -1760,7 +1760,7 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
 
     // ComfyUI main.py search paths (git-clone structure first, legacy fallbacks)
     std::vector<std::string> comfyPaths = {
-        comfyBase + "/ComfyUI/main.py",
+        ComfyUILocation::root(comfyBase) + "/main.py",
         comfyBase + "/main.py"
     };
 
@@ -1785,6 +1785,20 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
     // Get ComfyUI directory for working directory
     std::filesystem::path comfyDir = std::filesystem::path(comfyMainPy).parent_path();
 
+    // The user's own ComfyUI (Desktop...) doesn't have our bundled nodes (EwocSaveText for Enhance, SAM3,
+    // depth export...): copy them in from the staging dir the build leaves next to our install
+    if (ComfyUILocation::isExternal(comfyBase)) {
+        std::string staged = comfyBase + "/bundled_custom_nodes";
+        std::error_code nodesEc;
+        if (std::filesystem::exists(staged, nodesEc)) {
+            // ComfyUI-SAM3 goes in as ComfyUI-SAM3_enhanced (renamed classes) so a SAM3 node the user has stays untouched
+            if (ComfyUILocation::deployBundledCustomNodes(comfyBase, staged))
+                std::cerr << "[VideoGenRoom] Deployed bundled custom nodes into " << ComfyUILocation::customNodesDir(comfyBase) << std::endl;
+            else
+                std::cerr << "[VideoGenRoom] Could not fully deploy bundled custom nodes into " << ComfyUILocation::customNodesDir(comfyBase) << std::endl;
+        }
+    }
+
     // Install Python requirements first
     updateStatus("Checking Python dependencies...");
     installComfyUIRequirements(comfyDir.string());
@@ -1805,13 +1819,22 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
     // disabling the fast streaming path entirely. It costs real VRAM headroom though, so it's
     // opt-in per backend rather than always-on - a user on a tightly-fitting card gains nothing
     // from it and could get pushed into an OOM they wouldn't otherwise have hit.
+    // 8188 may be taken by the user's own ComfyUI (Desktop): never share or kill it, use a free port
+    ComfyUILocation::setServerPort(findFreeLocalPort(8188));
+    std::string portArg = std::to_string(ComfyUILocation::serverPort());
+    std::cerr << "[VideoGenRoom] ComfyUI server port: " << portArg << std::endl;
     std::string vramHeadroomFlag = extraVramHeadroom ? " --vram-headroom 1" : "";
+    // ComfyUI Desktop keeps models/ and custom_nodes/ in a user "base path", apart from the ComfyUI
+    // code it ships - point the server at it so the models/nodes we installed there are found
+    if (ComfyUILocation::needsBaseDirectoryArg(comfyBase)) {
+        vramHeadroomFlag += " --base-directory \"" + ComfyUILocation::baseDir(comfyBase) + "\"";
+    }
 #ifdef _WIN32
     // On Windows, use CreateProcess with CREATE_NO_WINDOW to run without console
     // Use --output-directory to ensure ComfyUI outputs to our configured directory
     std::string outputDir = mainprogram->gendir;
     std::string cmd = "\"" + pythonPath + "\" -u \"" + comfyMainPy +
-                      "\" --listen 127.0.0.1 --port 8188 --lowvram" + vramHeadroomFlag + " --output-directory \"" + outputDir + "\"";
+                      "\" --listen 127.0.0.1 --port " + portArg + " --lowvram" + vramHeadroomFlag + " --output-directory \"" + outputDir + "\"";
 
     std::cerr << "[VideoGenRoom] Starting ComfyUI server: " << cmd << std::endl;
 
@@ -1834,7 +1857,7 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
     // which isn't available on Linux, so --lowvram makes Gemma staging slower not faster.
     // Let DynamicVRAM manage sequencing in normal mode instead.
     std::string cmd = "cd \"" + comfyDir.string() + "\" && nohup \"" + pythonPath +
-                      "\" \"" + comfyMainPy + "\" --listen 127.0.0.1 --port 8188" + vramHeadroomFlag + " --output-directory \"" + outputDir + "\" >> \"" + logPath + "\" 2>&1 &";
+                      "\" \"" + comfyMainPy + "\" --listen 127.0.0.1 --port " + portArg + vramHeadroomFlag + " --output-directory \"" + outputDir + "\" >> \"" + logPath + "\" 2>&1 &";
 
     std::cerr << "[VideoGenRoom] Starting ComfyUI server: " << cmd << std::endl;
     system(cmd.c_str());
@@ -3122,7 +3145,7 @@ void VideoGenRoom::rebuildLoraOptions() {
     std::string installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
     std::vector<std::string> localNames = ComfyUIInstaller::listInstalledLoras(installDir);
     std::cerr << "[VideoGenRoom] rebuildLoraOptions: scanning " << installDir
-              << "/ComfyUI/models/loras -> found " << localNames.size() << " local file(s), "
+              << " (" << ComfyUILocation::modelsDir(installDir) << "/loras) -> found " << localNames.size() << " local file(s), "
               << this->loraCatalog.size() << " catalog entries cached" << std::endl;
     for (const auto& name : localNames) {
         const auto* override = ComfyUIInstaller::findLoraModeOverride(name);
@@ -5306,6 +5329,7 @@ bool VideoGenRoom::ensureComfyUIReady(std::function<void(const std::string&)> on
         config.workflowsDir = mainprogram->programData + "/EWOCvj2/ComfyUI/workflows";
         config.outputDir = mainprogram->gendir;
         config.inputDir = mainprogram->programData + "/EWOCvj2/ComfyUI/inputs";
+        config.port = ComfyUILocation::serverPort();
         // Create directories if they don't exist
         std::filesystem::create_directories(config.workflowsDir);
         std::filesystem::create_directories(config.outputDir);
@@ -5331,6 +5355,14 @@ bool VideoGenRoom::ensureComfyUIReady(std::function<void(const std::string&)> on
         }, needsVramHeadroom)) {
             if (onStatus) onStatus("Failed to start ComfyUI server");
             return false;
+        }
+    }
+    // the server may have picked another port than the default (8188 can be taken by ComfyUI Desktop)
+    {
+        ComfyUIConfig cfg = this->comfyManager->getConfig();
+        if (cfg.port != ComfyUILocation::serverPort()) {
+            cfg.port = ComfyUILocation::serverPort();
+            this->comfyManager->setConfig(cfg);
         }
     }
 

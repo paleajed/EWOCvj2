@@ -895,7 +895,9 @@ void LoopStationElement::mouse_handle() {
     }
 
     if (this->scritch->box->in()) {
-        if (mainprogram->leftmousedown) {
+        // (not on an empty line: there is nothing to scrub and switching the relative mouse mode on and off every
+        // frame of the click moves the pointer)
+        if (mainprogram->leftmousedown && !this->eventlist.empty()) {
             if (this->scritching != 1) {
                 // fresh scrub drag: jump to the clicked position once, then switch to SDL
                 // relative mode for the rest of the drag - see Layer::handle_loopbox()'s scrub
@@ -924,6 +926,12 @@ void LoopStationElement::mouse_handle() {
         this->speedadaptedtime = this->scritch->value;
         this->scritch->oldvalue = this->scritch->value;
         this->midiscritch = true;
+    }
+    if (this->eventlist.empty() && (this->scritching || this->midiscritch)) {
+        // an empty line has nothing to scrub through (the code below indexes the eventlist)
+        if (this->scritching) SDL_SetWindowRelativeMouseMode(mainprogram->mainwindow, false);
+        this->scritching = 0;
+        this->midiscritch = false;
     }
     if (this->scritching) mainprogram->leftmousedown = false;
     if (this->scritching == 1 || this->midiscritch) {
