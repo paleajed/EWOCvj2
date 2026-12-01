@@ -337,7 +337,9 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
         updateProgress(prog);
 
         // Determine model destination path
-        std::string modelDir = comfyDir + "/models/sam3";
+        // same folder isSAMModelDownloaded() checks (the base path, not root, for ComfyUI Desktop)
+        std::string modelDir = fs::exists(ComfyUILocation::root(installDir)) ? ComfyUILocation::modelsDir(installDir) + "/sam3"
+                                                                             : comfyDir + "/models/sam3";
         createDirectories(modelDir);
         std::string modelPath = modelDir + "/" + SAM3_MODEL_FILENAME;
 

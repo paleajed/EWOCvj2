@@ -51,6 +51,7 @@ namespace detail {
         std::string python;   // python executable that runs it
         std::string base;     // where models/ and custom_nodes/ live. Same as root for a plain ComfyUI;
                               // ComfyUI Desktop keeps them in a separate user "base path"
+        std::string extraModelPaths;   // yaml for --extra-model-paths-config (ComfyUI Desktop 2), or empty
         bool external = false;
     };
 
@@ -178,6 +179,66 @@ namespace detail {
         return norm(out);
     }
 
+    // Every value of a string key anywhere in a small JSON file (ComfyUI Desktop's installations.json)
+    inline std::vector<std::string> jsonStringValues(const std::string& file, const std::string& key) {
+        std::vector<std::string> out;
+        std::ifstream f(file);
+        if (!f) return out;
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string needle = "\"" + key + "\"";
+        for (size_t k = text.find(needle); k != std::string::npos; k = text.find(needle, k + needle.size())) {
+            size_t colon = text.find_first_not_of(" \t\r\n", k + needle.size());
+            if (colon == std::string::npos || text[colon] != ':') continue;
+            size_t q1 = text.find_first_not_of(" \t\r\n", colon + 1);
+            if (q1 == std::string::npos || text[q1] != '"') continue;
+            std::string v;
+            for (size_t i = q1 + 1; i < text.size() && text[i] != '"'; i++) {
+                if (text[i] == '\\' && i + 1 < text.size()) i++;
+                v += text[i];
+            }
+            if (!v.empty()) out.push_back(norm(v));
+        }
+        return out;
+    }
+
+    // Folders where the current ComfyUI Desktop ("comfyui-desktop-2") keeps its settings.json
+    // (config) and installations.json + instance-model-paths/ (data). Linux: XDG dirs, verified.
+    // Windows / macOS: Electron's usual locations, unverified - only used when the files exist.
+    inline std::vector<std::string> desktop2Dirs(bool data) {
+        std::vector<std::string> out;
+        const std::string app = "/comfyui-desktop-2";
+        std::string h = homeDir();
+#ifdef _WIN32
+        for (const char* v : { "APPDATA", "LOCALAPPDATA" })
+            if (const char* e = std::getenv(v)) out.push_back(norm(e) + app);
+#elif defined(__APPLE__)
+        if (!h.empty()) out.push_back(h + "/Library/Application Support" + app);
+#else
+        const char* xdg = std::getenv(data ? "XDG_DATA_HOME" : "XDG_CONFIG_HOME");
+        if (xdg && *xdg) out.push_back(norm(xdg) + app);
+        else if (!h.empty()) out.push_back(h + (data ? "/.local/share" : "/.config") + app);
+#endif
+        return out;
+    }
+
+    // ComfyUI Desktop 2 starts its ComfyUI with --extra-model-paths-config <this yaml>, which points
+    // it at the shared models folder (default ~/ComfyUI-Shared/models) where Desktop downloads models.
+    // An install <dir>/ComfyUI made by Desktop 2 has <dir>/.comfyui-desktop-2 holding its id, and the
+    // yaml is <data>/instance-model-paths/<id>.yaml. Empty when root isn't a Desktop 2 install.
+    inline std::string desktop2ModelPathsYaml(const std::string& root) {
+        std::ifstream f(norm(root) + "/../.comfyui-desktop-2");
+        std::string id;
+        if (!f || !std::getline(f, id)) return "";
+        while (!id.empty() && std::isspace((unsigned char)id.back())) id.pop_back();
+        if (id.empty() || id.find_first_of("/\\") != std::string::npos) return "";
+        std::error_code ec;
+        for (const auto& d : desktop2Dirs(true)) {
+            std::string y = d + "/instance-model-paths/" + id + ".yaml";
+            if (fs::is_regular_file(y, ec)) return y;
+        }
+        return "";
+    }
+
     // Looks like a real ComfyUI checkout (not just any folder called ComfyUI)
     inline bool looksLikeComfyUI(const std::string& root) {
         std::error_code ec;
@@ -194,10 +255,11 @@ namespace detail {
 #endif
         r.base = r.root;
         std::ifstream f(locationFile(installDir));
-        std::string root, python, base;
+        std::string root, python, base, extra;
         if (f && std::getline(f, root) && std::getline(f, python)) {
             std::getline(f, base);   // optional 3rd line: models/custom_nodes base path (ComfyUI Desktop)
-            for (std::string* s : { &root, &python, &base })
+            std::getline(f, extra);  // optional 4th line: extra model paths yaml (ComfyUI Desktop 2)
+            for (std::string* s : { &root, &python, &base, &extra })
                 while (!s->empty() && ((*s).back() == '\r' || (*s).back() == '\n')) s->pop_back();
             std::error_code ec;
             // Only honour it while the external install is still there - otherwise fall back to ours
@@ -205,6 +267,7 @@ namespace detail {
                 r.root = norm(root);
                 r.python = norm(python);
                 r.base = (!base.empty() && fs::is_directory(base, ec)) ? norm(base) : r.root;
+                if (!extra.empty() && fs::is_regular_file(extra, ec)) r.extraModelPaths = extra;
                 r.external = true;
             }
         }
@@ -264,6 +327,7 @@ inline std::vector<std::string> extraModelsDirs(const std::string& installDir) {
     std::string cfgHome = xc ? detail::norm(xc) : std::string();
     if (!cfgHome.empty()) settings.push_back(cfgHome + "/Comfy Desktop/settings.json");
     else if (!h.empty()) settings.push_back(h + "/.config/Comfy Desktop/settings.json");                   // Linux
+    for (const auto& d : detail::desktop2Dirs(false)) settings.push_back(d + "/settings.json");           // Desktop 2
     for (const auto& sf : settings) {
         std::ifstream f(sf);
         if (!f) continue;
@@ -402,6 +466,13 @@ inline bool deployBundledCustomNodes(const std::string& installDir, const std::s
     }
     return ok;
 }
+// yaml to start main.py with (--extra-model-paths-config) so the models the user keeps outside the
+// ComfyUI folder are seen - ComfyUI Desktop 2's shared models folder. Empty when there is none.
+inline std::string extraModelPathsConfig(const std::string& installDir) {
+    auto r = detail::get(installDir);
+    return r.external ? r.extraModelPaths : std::string();
+}
+
 // True when main.py has to be started with --base-directory <baseDir> to see those folders
 inline bool needsBaseDirectoryArg(const std::string& installDir) {
     auto r = detail::get(installDir);
@@ -533,7 +604,7 @@ inline std::vector<Candidate> candidates() {
         buildFolders.push_back(localAppData + "/Comfy-Desktop/ComfyUI-Installs");
     }
     buildFolders.push_back("C:/Comfy-Desktop/ComfyUI-Installs");
-#else
+#elif defined(__APPLE__)
     // macOS: Desktop is /Applications/ComfyUI.app (ComfyUI checkout bundled in Contents/Resources, also
     // checked under ~/Applications), its userData in ~/Library/Application Support/ComfyUI, where
     // config.json holds "basePath" (default ~/Documents/ComfyUI: models/, custom_nodes/ and the .venv).
@@ -553,9 +624,31 @@ inline std::vector<Candidate> candidates() {
         fallbackBase = h + "/Documents/ComfyUI";   // Desktop's default base path
     }
     legacyApps.push_back("/Applications/ComfyUI.app/Contents/Resources");
+#else
+    // Linux: Desktop 2 installs are self-contained (<installPath>/ComfyUI with its .venv, custom_nodes
+    // and models inside; shared models through its yaml) - no separate base path. Verified.
+    if (!h.empty()) legacyConfig = h + "/.config/ComfyUI/config.json";
+#endif
+    // Desktop 2 knows where its installs are: installations.json (each "installPath" is a folder
+    // holding ComfyUI/), most recently listed first; settings.json "installDir" is the parent of new
+    // ones (user-changeable). The default ~/ComfyUI-Installs stays as fallback.
+    {
+        std::vector<std::string> known;
+        for (const auto& d : detail::desktop2Dirs(true)) {
+            auto paths = detail::jsonStringValues(d + "/installations.json", "installPath");
+            known.insert(known.end(), paths.rbegin(), paths.rend());
+        }
+        for (const auto& d : detail::desktop2Dirs(false)) {
+            std::string dir = detail::jsonStringValue(d + "/settings.json", "installDir");
+            if (!dir.empty()) known.push_back(dir);
+        }
+        buildFolders.insert(buildFolders.begin(), known.begin(), known.end());
+    }
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (!h.empty()) buildFolders.push_back(h + "/ComfyUI-Installs");
 #endif
     std::string legacyBase = legacyConfig.empty() ? std::string() : detail::jsonStringValue(legacyConfig, "basePath");
-#ifndef _WIN32
+#ifdef __APPLE__
     {   // no (readable) config: fall back to the default base path if it looks like a Desktop base
         std::error_code ec;
         if ((legacyBase.empty() || !fs::is_directory(legacyBase, ec)) && !fallbackBase.empty() &&
@@ -564,8 +657,8 @@ inline std::vector<Candidate> candidates() {
     }
 #endif
     for (const auto& app : legacyApps) detail::scanForRoots(app, 3, legacyBase, out);
-#ifdef _WIN32
-    for (const auto& bf : buildFolders) detail::scanForRoots(bf, 3, "", out);   // Windows builds keep their own base
+#ifndef __APPLE__
+    for (const auto& bf : buildFolders) detail::scanForRoots(bf, 3, "", out);   // Windows / Linux builds keep their own base
 #else
     for (const auto& bf : buildFolders) detail::scanForRoots(bf, 3, legacyBase, out);
 #endif
@@ -590,6 +683,7 @@ inline std::vector<Candidate> candidates() {
 
 struct Found {
     std::string root, python, version, base;
+    std::string extraModelPaths;   // ComfyUI Desktop 2's model paths yaml, or empty
     bool valid = false;       // a ComfyUI checkout WITH a usable python environment
     bool versionOk = false;
     std::string problem;      // when !valid: why (user-facing)
@@ -611,6 +705,7 @@ inline Found findExisting(const std::string& ownRoot) {
         if (f.root == own) continue;
         f.base = (!cand.base.empty() && fs::is_directory(cand.base, ec)) ? cand.base : f.root;
         f.python = detail::findPythonFor(f.root, f.base);
+        f.extraModelPaths = detail::desktop2ModelPathsYaml(f.root);
         f.version = versionOfRoot(f.root);
         if (f.python.empty()) {
             f.problem = "Found a ComfyUI at " + f.root +
@@ -631,7 +726,8 @@ inline void adopt(const std::string& installDir, const Found& f) {
     std::error_code ec;
     std::filesystem::create_directories(installDir, ec);
     std::ofstream out(detail::locationFile(installDir), std::ios::trunc);
-    out << f.root << "\n" << f.python << "\n" << (f.base == f.root ? std::string() : f.base) << "\n";
+    out << f.root << "\n" << f.python << "\n" << (f.base == f.root ? std::string() : f.base) << "\n"
+        << f.extraModelPaths << "\n";
     out.close();
     detail::invalidate();
 }

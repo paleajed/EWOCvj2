@@ -1829,6 +1829,12 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
     if (ComfyUILocation::needsBaseDirectoryArg(comfyBase)) {
         vramHeadroomFlag += " --base-directory \"" + ComfyUILocation::baseDir(comfyBase) + "\"";
     }
+    // ComfyUI Desktop 2 keeps the models it downloads in a shared folder outside its ComfyUI and starts
+    // ComfyUI with a yaml pointing there - pass the same one so those models are seen by our server too
+    {
+        std::string extraPaths = ComfyUILocation::extraModelPathsConfig(comfyBase);
+        if (!extraPaths.empty()) vramHeadroomFlag += " --extra-model-paths-config \"" + extraPaths + "\"";
+    }
 #ifdef _WIN32
     // On Windows, use CreateProcess with CREATE_NO_WINDOW to run without console
     // Use --output-directory to ensure ComfyUI outputs to our configured directory
