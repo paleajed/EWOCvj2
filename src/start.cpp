@@ -15158,8 +15158,29 @@ int main(int argc, char* argv[]) {
                     count += 2;
 
                     installDir = ReCoNetInstaller::getDefaultPythonDir();
+                    // ReCoNet, EDVR, FlashVSR and everything running in ComfyUI (Flux, LTX, SAM 3) use the CUDA
+                    // build of PyTorch (MPS on macOS): without an NVIDIA GPU their installs download gigabytes and
+                    // then fail, or the module can't run. Those entries are refused up front instead.
+                    bool nvidiaOk = true;
+#ifndef MACOS
+                    if (!mainprogram->nvidiaChecked) {
+                        mainprogram->nvidiaDetected = ComfyUIInstaller::detectNvidiaGPU(mainprogram->nvidiaGPUName);
+                        mainprogram->nvidiaChecked = true;
+                    }
+                    nvidiaOk = mainprogram->nvidiaDetected;
+#endif
+                    // greyed-out box + reason for an entry that needs NVIDIA on a machine without one
+                    auto drawNoNvidia = [&](Boxx &b) {
+                        draw_box(white, grey, &b, -1);
+                        render_text("No NVIDIA GPU detected - this module requires one",
+                                    white, plugx + dist1, plugy - (0.05f * count), 0.00065f, 0.0011f);
+                        count += 1;
+                    };
                     if (isreconetinstalled) {
                         draw_box(white, green, &box, -1);
+                    }
+                    else if (!nvidiaOk && !RNinstalling) {
+                        drawNoNvidia(box);
                     }
                     else {
                         draw_box(white, black, &box, -1);
@@ -15286,6 +15307,9 @@ int main(int argc, char* argv[]) {
                     if (isedvrinstalled) {
                         draw_box(white, green, &box, -1);
                     }
+                    else if (!nvidiaOk && !EDVRinstalling) {
+                        drawNoNvidia(box);
+                    }
                     else {
                         draw_box(white, black, &box, -1);
                         if (box.in()) {
@@ -15349,6 +15373,9 @@ int main(int argc, char* argv[]) {
                     installDir = mainprogram->programData + "/EWOCvj2/models/upscale";
                     if (isflashvsrinstalled) {
                         draw_box(white, green, &box, -1);
+                    }
+                    else if (!nvidiaOk && !FVSRinstalling) {
+                        drawNoNvidia(box);
                     }
                     else {
                         draw_box(white, black, &box, -1);
@@ -15416,6 +15443,9 @@ int main(int argc, char* argv[]) {
                     installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
                     if (isfluxinstalled) {
                         draw_box(white, green, &box, -1);
+                    }
+                    else if (!nvidiaOk && !FSinstalling) {
+                        drawNoNvidia(box);
                     }
                     else {
                         draw_box(white, black, &box, -1);
@@ -15578,6 +15608,8 @@ int main(int argc, char* argv[]) {
                     }
                     if (isltxbf16installed) {
                         draw_box(white, green, &box, -1);
+                    } else if (!nvidiaOk && !LTXBF16installing) {
+                        drawNoNvidia(box);
                     } else if (!ltxTokenReadyBF16) {
                         draw_box(white, grey, &box, -1);
                         render_text("(enter a HuggingFace token above to enable this download)", white,
@@ -15719,6 +15751,8 @@ int main(int argc, char* argv[]) {
                     }
                     if (isltxgguf_installed) {
                         draw_box(white, green, &box, -1);
+                    } else if (!nvidiaOk && !LTXGGUFinstalling) {
+                        drawNoNvidia(box);
                     } else if (!ltxTokenReadyQuant) {
                         draw_box(white, grey, &box, -1);
                         render_text("(enter a HuggingFace token above to enable this download)", white,
@@ -15779,6 +15813,9 @@ int main(int argc, char* argv[]) {
 
                     if (issaminstalled) {
                         draw_box(white, green, &box, -1);
+                    }
+                    else if (!nvidiaOk && !SAMinstalling) {
+                        drawNoNvidia(box);
                     }
                     else {
                         draw_box(white, black, &box, -1);

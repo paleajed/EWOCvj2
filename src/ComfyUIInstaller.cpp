@@ -1052,6 +1052,27 @@ bool ComfyUIInstaller::isLtxGGUFUpdateAvailable(const std::string& installDir) {
     return ltxUpdateOnlyMissing(getLtxGGUFComponents(), installDir);
 }
 
+bool ComfyUIInstaller::detectNvidiaGPU(std::string& gpuNameOut) {
+    gpuNameOut.clear();
+#ifdef __APPLE__
+    return false;
+#else
+    std::string first;
+    int rc = InstallerLog::runLogged("ComfyUIInstaller", "nvidia-smi --query-gpu=name --format=csv,noheader", 15000,
+        [&first](const std::string& line) {
+            if (first.empty() && line.find_first_not_of(" \t") != std::string::npos) first = line;
+        });
+    if (rc != 0 || first.empty()) {
+        InstallerLog::step("ComfyUIInstaller", "no NVIDIA GPU detected");
+        return false;
+    }
+    size_t s = first.find_first_not_of(" \t"), e = first.find_last_not_of(" \t\r\n");
+    gpuNameOut = first.substr(s, e - s + 1);
+    InstallerLog::step("ComfyUIInstaller", "NVIDIA GPU detected: " + gpuNameOut);
+    return true;
+#endif
+}
+
 bool ComfyUIInstaller::detectBlackwellGPU(std::string& gpuNameOut) {
     gpuNameOut.clear();
 #ifdef __APPLE__

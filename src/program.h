@@ -1069,6 +1069,10 @@ class Program {
         // nvidia-smi), not re-checked every frame. Reset only when the install screen reopens.
         bool ltxBlackwellChecked = false;
         bool ltxBlackwellDetected = false;
+        // any NVIDIA GPU (ReCoNet training needs CUDA) - detected once and cached the same way
+        bool nvidiaChecked = false;
+        bool nvidiaDetected = false;
+        std::string nvidiaGPUName = "";
         std::string ltxBlackwellGPUName = "";
 
         // HuggingFace token entry for LTX 2 High Quality (gated Lightricks/LTX-2.5 download)

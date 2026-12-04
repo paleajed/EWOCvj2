@@ -20,6 +20,8 @@ This room uses Meta's SAM3 AI segmentation system to implement making masked ver
 
 For the segmentation room to be available you need to install the SAM3 optional AI module; optional AI install can  be accessed through the main project selection screen at startup.  Since the model runs locallyon your machine, a powerful GPU with enough VRAM is needed to do a segmentation run.
 
+On Windows and Linux that GPU must be an **NVIDIA** one: SAM3 runs in ComfyUI on the CUDA build of PyTorch, which only works with NVIDIA cards.  On a machine without one (e.g. an AMD or Intel GPU) the SAM 3 entry on the "Optional AI installs" screen is greyed out with "No NVIDIA GPU detected - this module requires one".  On macOS (Apple Silicon) it runs on the Mac's own GPU.
+
 ### Input video box
 
 Drag content here through the program's wormgates or rightclick and choose "Browse" to open a filebrowser to open a video from disk.

@@ -59,6 +59,8 @@ This way you can arrange different visually assembled file sets with very differ
   - "BALANCED": uses EDVR to do medium quality cleanup, x2, x3 or x4 upscaling
   
   - "ULTRA": uses FlashVSR to do slow high quality cleanup, x2, x3 or x4 upscaling
+  
+  On Windows and Linux, both video upscalers (EDVR and FlashVSR) need an **NVIDIA GPU**: they run on the CUDA build of PyTorch.  On a machine without one (e.g. an AMD or Intel GPU) their entries on the "Optional AI installs" screen are greyed out with "No NVIDIA GPU detected - this module requires one".  Image upscaling (RealESRGAN, above) works on any GPU.  On macOS (Apple Silicon) they run on the Mac's own GPU.
 
 - "Cancel upscaling": appears when upscaling a video; allows cancelling the upscaling operation.
 

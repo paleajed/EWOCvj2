@@ -13,6 +13,10 @@ The gen room, or AI generation room allows you to locally (on your machine; no e
 
 LTX-2.5's weights are gated on HuggingFace: before you can download them, you need to visit the model's page on huggingface.co while logged in and accept its license/consent form, then generate a HuggingFace access token (huggingface.co -> your profile -> Access Tokens) and paste it into the "HF Token" field on the "Optional AI installs" screen. All three LTX-2.5 tiers share the one token.
 
+### GPU requirements
+
+On Windows and Linux, Flux and all LTX-2.5 tiers need an **NVIDIA GPU**: they run in ComfyUI on the CUDA build of PyTorch, which only works with NVIDIA cards. On a machine without one (e.g. an AMD or Intel GPU), their entries on the "Optional AI installs" screen are greyed out with the message "No NVIDIA GPU detected - this module requires one", so you don't end up downloading many gigabytes of models that can't run. The same goes for the other GPU-heavy optional installs: ReCoNet (style training), EDVR and FlashVSR (video upscaling) and SAM 3 (segmentation / AI assisted projection mapping). Real-ESRGAN image upscaling works on any GPU (NVIDIA, AMD, Intel). On macOS (Apple Silicon) none of this applies: these modules run on the Mac's own GPU.
+
 ### Backend
 
 Depending on what you installed, you can choose here between the Flux backend (AI image generation) and the three LTX-2.5 backend tiers (AI video generation):
@@ -21,7 +25,7 @@ Depending on what you installed, you can choose here between the Flux backend (A
 
 - "LTX 2 Fast Blackwell" (NVFP4): the distilled 22B model quantized for NVIDIA's Blackwell architecture. Needs a Blackwell-generation card (RTX 50-series, B100, B200) - it won't run on older GPUs.
 
-- "LTX 2 Consumer" (GGUF): the distilled 22B model quantized to GGUF Q4_K_M. Most VRAM-efficient tier (~14Gb), and runs on any CUDA GPU that fits it - the practical choice if you don't have a Blackwell card or 44Gb+ VRAM to spare.
+- "LTX 2 Consumer" (GGUF): the distilled 22B model quantized to GGUF Q4_K_M. Most VRAM-efficient tier (~14Gb), and runs on any NVIDIA GPU that fits it - the practical choice if you don't have a Blackwell card or 44Gb+ VRAM to spare.
 
 All three tiers offer the same set of presets below - pick whichever tier fits your hardware.
 

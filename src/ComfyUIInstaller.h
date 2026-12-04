@@ -451,6 +451,12 @@ public:
     static bool detectBlackwellGPU(std::string& gpuNameOut);
 
     /**
+     * Any NVIDIA GPU with a working driver (asks nvidia-smi, which every NVIDIA driver installs).
+     * Always false on macOS. Shells out - cache the result, don't call it every frame.
+     */
+    static bool detectNvidiaGPU(std::string& gpuNameOut);
+
+    /**
      * Get required disk space for a component (bytes)
      */
     static int64_t getRequiredDiskSpace(InstallComponent component);
