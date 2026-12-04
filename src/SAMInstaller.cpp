@@ -157,7 +157,7 @@ bool SAMInstaller::areSAMPythonPackagesInstalled(const std::string& installDir) 
 bool SAMInstaller::isSAMModelDownloaded(const std::string& installDir) {
     // SAM 3 model is stored at models/sam3/sam3.pt relative to ComfyUI root
     std::vector<std::string> modelPaths = {
-        ComfyUILocation::modelsDir(installDir) + "/sam3/sam3.pt",
+        ComfyUILocation::findModelFile(installDir, "sam3/sam3.pt"),
         installDir + "/models/sam3/sam3.pt"
     };
 
@@ -319,7 +319,9 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
         updateProgress(prog);
 
         // Determine model destination path
-        std::string modelDir = comfyDir + "/models/sam3";
+        // same folder isSAMModelDownloaded() checks (the base path, not root, for ComfyUI Desktop)
+        std::string modelDir = fs::exists(ComfyUILocation::root(installDir)) ? ComfyUILocation::modelsDir(installDir) + "/sam3"
+                                                                             : comfyDir + "/models/sam3";
         createDirectories(modelDir);
         std::string modelPath = modelDir + "/" + SAM3_MODEL_FILENAME;
 

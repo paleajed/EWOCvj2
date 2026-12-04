@@ -6568,10 +6568,13 @@ void Program::handle_monitormenu(int forcek) {
         }
 #ifdef LINUX
         else if (k == 7) {
-            // start up v4l2 loopback device
-            std::string device = mainprogram->loopbackmenu->entries[mainprogram->menuresults[0]];
-            device = device.substr(2, device.size() - 2);
-            this->v4l2_start_device(device, tex);
+            // start up v4l2 loopback device (when one was picked in the submenu)
+            if (!mainprogram->menuresults.empty() && mainprogram->loopbackmenu && mainprogram->menuresults[0] >= 0 &&
+                mainprogram->menuresults[0] < (int)mainprogram->loopbackmenu->entries.size()) {
+                std::string device = mainprogram->loopbackmenu->entries[mainprogram->menuresults[0]];
+                device = device.substr(2, device.size() - 2);
+                this->v4l2_start_device(device, tex);
+            }
         }
 #endif
     }
@@ -6996,8 +6999,12 @@ void Program::handle_laymenu1(int forceopt) {
 
         tex = layerwarp_tex(mainmix->mouselayer, mainmix->mouselayer->fbotex);
 #ifdef LINUX
-        this->register_v4l2lbdevices(this->laymenu1->entries, tex);
-		this->laymenuoptions.push_back(V4L2_LOOPBACK);
+        // (only when the entry was really added: without a loopback device an option pushed every frame
+        // would pile up, and the entries and options would no longer line up - e.g. "HAP encode on-the-fly"
+        // then ran the v4l2 handler)
+        if (this->register_v4l2lbdevices(this->laymenu1->entries, tex)) {
+            this->laymenuoptions.push_back(V4L2_LOOPBACK);
+        }
 #endif
         k = this->handle_menu(this->laymenu1);
 	}
@@ -7545,10 +7552,13 @@ void Program::handle_laymenu1(int forceopt) {
         }
 #ifdef LINUX
         else if (options[k] == V4L2_LOOPBACK) {  // reminder : test
-            // start up v4l2 loopback device
-            std::string device = this->loopbackmenu->entries[this->menuresults[0]];
-            device = device.substr(2, device.size() - 2);
-            this->v4l2_start_device(device, tex);
+            // start up v4l2 loopback device (when one was picked in the submenu)
+            if (!this->menuresults.empty() && this->loopbackmenu && this->menuresults[0] >= 0 &&
+                this->menuresults[0] < (int)this->loopbackmenu->entries.size()) {
+                std::string device = this->loopbackmenu->entries[this->menuresults[0]];
+                device = device.substr(2, device.size() - 2);
+                this->v4l2_start_device(device, tex);
+            }
         }
 #endif
 	}
@@ -20198,11 +20208,13 @@ void Program::undo_redo_save() {
 
 
 #ifdef LINUX
-void Program::register_v4l2lbdevices(std::vector<std::string>& entries, GLuint tex) {
+bool Program::register_v4l2lbdevices(std::vector<std::string>& entries, GLuint tex) {
     // handle selection of active v4l2loopback devices used to stream video at
+    // Returns whether the "Send to v4l2 loopback device" entry was added (only when such a device exists),
+    // so a caller keeping a parallel option list adds its option only then.
     std::string res = exec("v4l2-ctl --list-devices 2>/dev/null");
     int pos = res.find("platform:v4l2loopback",0);
-    if (pos == std::string::npos) return;
+    if (pos == std::string::npos) return false;
     int v4lstart = entries.size();
     entries.push_back("submenu loopbackmenu");
     entries.push_back("Send to v4l2 loopback device");
@@ -20234,7 +20246,7 @@ void Program::register_v4l2lbdevices(std::vector<std::string>& entries, GLuint t
     }
     this->make_menu("loopbackmenu", this->loopbackmenu, lbentries);
 
-    return;
+    return true;
 }
 
 void Program::v4l2_start_device(std::string device, GLuint tex) {

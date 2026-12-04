@@ -1733,7 +1733,7 @@ class Program {
 		std::string currfilesdir_checked();
 		void get_dir(const char *title , std::string defaultdir);
 #ifdef LINUX
-        void register_v4l2lbdevices(std::vector<std::string>& entries, GLuint tex);
+        bool register_v4l2lbdevices(std::vector<std::string>& entries, GLuint tex);
         void v4l2_start_device(std::string device, GLuint tex);
         size_t set_v4l2format(int output, GLuint tex);
 #endif

@@ -743,28 +743,31 @@ bool ComfyUIInstaller::installLocalLora(const std::string& localFilePath, const 
 }
 
 bool ComfyUIInstaller::isLoraInstalled(const std::string& installDir, const std::string& filename) {
-    return fs::exists(ComfyUILocation::modelsDir(installDir) + "/loras/" + filename);
+    return fs::exists(ComfyUILocation::findModelFile(installDir, "loras/" + filename));
 }
 
 std::vector<std::string> ComfyUIInstaller::listInstalledLoras(const std::string& installDir) {
     std::vector<std::string> result;
 
-    std::string lorasDir = ComfyUILocation::modelsDir(installDir) + "/loras";
+    std::vector<std::string> lorasDirs = { ComfyUILocation::modelsDir(installDir) + "/loras" };
+    for (const auto& d : ComfyUILocation::extraModelsDirs(installDir)) lorasDirs.push_back(d + "/loras");
     std::error_code ec;
-    if (!fs::exists(lorasDir, ec) || ec) return result;
+    for (const auto& lorasDir : lorasDirs) {
+        if (!fs::exists(lorasDir, ec) || ec) continue;
+        for (const auto& entry : fs::directory_iterator(lorasDir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file()) continue;
 
-    for (const auto& entry : fs::directory_iterator(lorasDir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file()) continue;
-
-        std::string ext = entry.path().extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-        if (ext == ".safetensors" || ext == ".pt" || ext == ".ckpt") {
-            result.push_back(entry.path().filename().string());
+            std::string ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext == ".safetensors" || ext == ".pt" || ext == ".ckpt") {
+                result.push_back(entry.path().filename().string());
+            }
         }
     }
 
     std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
     return result;
 }
 
@@ -5915,11 +5918,12 @@ bool ComfyUIInstaller::isComponentInstalled(const ModelComponent& component,
         // Use files list which has expected sizes
         // File paths are relative to the models directory
         for (const auto& file : component.files) {
-            fs::path filePath = fs::path(modelsDir) / file.localPath;
+            fs::path filePath = ComfyUILocation::findModelFile(installDir, file.localPath);
             if (!verifyFileSize(filePath, file.expectedSize)) {
                 // A user-owned ComfyUI may keep the same model under the newer folder name
                 // (ComfyUI treats unet/ = diffusion_models/ and clip/ = text_encoders/ as one type)
                 fs::path alt = modelsAlternatePath(modelsDir, file.localPath);
+                if (!alt.empty()) alt = ComfyUILocation::findModelFile(installDir, alt.lexically_relative(modelsDir).generic_string());
                 if (alt.empty() || !ComfyUILocation::isExternal(installDir) ||
                     !verifyFileSize(alt, file.expectedSize)) {
                     return false;
@@ -5929,9 +5933,10 @@ bool ComfyUIInstaller::isComponentInstalled(const ModelComponent& component,
     } else {
         // Fall back to checkFiles (existence only) for components without file list
         for (const auto& checkFile : component.checkFiles) {
-            fs::path filePath = fs::path(modelsDir) / checkFile;
+            fs::path filePath = ComfyUILocation::findModelFile(installDir, checkFile);
             if (!fs::exists(filePath)) {
                 fs::path alt = modelsAlternatePath(modelsDir, checkFile);
+                if (!alt.empty()) alt = ComfyUILocation::findModelFile(installDir, alt.lexically_relative(modelsDir).generic_string());
                 if (alt.empty() || !ComfyUILocation::isExternal(installDir) || !fs::exists(alt)) {
                     return false;
                 }
