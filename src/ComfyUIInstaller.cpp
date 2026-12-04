@@ -7,6 +7,7 @@
  */
 
 #include "ComfyUIInstaller.h"
+#include "InstallerLog.h"
 #include "InstallVerification.h"
 #include "ComfyUILocation.h"
 #include "nlohmann/json.hpp"
@@ -278,8 +279,24 @@ static void flushLines(std::string& carry, std::function<void(const std::string&
 // causing STATUS_DLL_INIT_FAILED (0xC0000142 / -1073741502). CreateProcess
 // inherits the current process environment where the DLLs are already resolved.
 // ============================================================================
+static int runCommandCaptureRaw(const std::string& cmd,
+                                 std::function<void(const std::string&)> onLine);
+
+// Logged wrapper: the command, its output (throttled) and its exit code go to the console/log file
 static int runCommandCapture(const std::string& cmd,
                               std::function<void(const std::string&)> onLine) {
+    InstallerLog::command("ComfyUIInstaller", cmd);
+    int rc = runCommandCaptureRaw(cmd, [&](const std::string& line) {
+        InstallerLog::output("ComfyUIInstaller", line);
+        if (onLine) onLine(line);
+    });
+    if (rc == -1) InstallerLog::error("ComfyUIInstaller", "could not start: " + cmd);
+    InstallerLog::commandResult("ComfyUIInstaller", rc, rc != 0 ? cmd : "");
+    return rc;
+}
+
+static int runCommandCaptureRaw(const std::string& cmd,
+                                 std::function<void(const std::string&)> onLine) {
 #ifdef _WIN32
     // Create an anonymous pipe: child writes, parent reads
     SECURITY_ATTRIBUTES sa = {};
@@ -1177,7 +1194,11 @@ std::string ComfyUIInstaller::formatSize(int64_t bytes) {
 
 bool ComfyUIInstaller::checkPrerequisites() {
     std::string pythonPath;
-    return isGitInstalled() && isPython312Installed(pythonPath);
+    bool git = isGitInstalled();
+    bool py = isPython312Installed(pythonPath);
+    InstallerLog::step("ComfyUIInstaller", std::string("prerequisites: git ") + (git ? "found" : "NOT found") +
+                       ", python 3.12 " + (py ? "found (" + pythonPath + ")" : "NOT found"));
+    return git && py;
 }
 
 bool ComfyUIInstaller::isGitInstalled() {
@@ -1561,6 +1582,7 @@ bool ComfyUIInstaller::installGit(const std::string& tempDir) {
 
     bool launched = false;
     DWORD lastErr = 0;
+    InstallerLog::command("ComfyUIInstaller", "(elevated) " + installerPath + " " + sei.lpParameters);
     for (int attempt = 0; attempt < 60 && !launched; attempt++) {  // up to 2 minutes
         if (attempt > 0) {
             Sleep(2000);
@@ -1595,6 +1617,8 @@ bool ComfyUIInstaller::installGit(const std::string& tempDir) {
         GetExitCodeProcess(sei.hProcess, &exitCode);
         CloseHandle(sei.hProcess);
         sei.hProcess = nullptr;
+        InstallerLog::commandResult("ComfyUIInstaller", waitResult == WAIT_TIMEOUT ? -2 : (int)exitCode,
+                                    "Git installer " + installerPath);
 
         if (waitResult == WAIT_TIMEOUT) {
             setError("Git installation timed out");
@@ -1757,6 +1781,7 @@ bool ComfyUIInstaller::installPython312(const std::string& tempDir) {
 
     bool launched = false;
     DWORD lastErr = 0;
+    InstallerLog::command("ComfyUIInstaller", "(elevated) cmd.exe " + args);
     for (int attempt = 0; attempt < 5 && !launched; attempt++) {
         if (attempt > 0) Sleep(1000);
         if (ShellExecuteExA(&sei)) {
@@ -1785,6 +1810,7 @@ bool ComfyUIInstaller::installPython312(const std::string& tempDir) {
     DWORD exitCode = 1;
     GetExitCodeProcess(sei.hProcess, &exitCode);
     CloseHandle(sei.hProcess);
+    InstallerLog::commandResult("ComfyUIInstaller", waitResult == WAIT_TIMEOUT ? -2 : (int)exitCode, "Python 3.12 installer");
 
     if (waitResult == WAIT_TIMEOUT) {
         setError("Python 3.12 installer timed out");
@@ -2107,9 +2133,49 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
     if (needsPortable) {
         std::string comfyDir = (fs::path(config.installDir) / "ComfyUI").string();
         if (!fs::exists(comfyDir + "/main.py")) {
-            if (!cloneRepositoryWithProgress(
-                    "https://github.com/comfyanonymous/ComfyUI.git",
-                    comfyDir, prog, "ComfyUI")) {
+            // git refuses to clone into a non-empty directory. ComfyUI/ can already exist without the
+            // code: the Inno Setup installer creates it (and we may not delete/rename it - no delete
+            // right on an installer-made folder), the build's post-build step drops bundled nodes into
+            // ComfyUI/custom_nodes, or an earlier attempt was interrupted. Then check ComfyUI out IN
+            // PLACE (git init + fetch + checkout works in a non-empty folder); files already there that
+            // aren't part of ComfyUI (our custom nodes) stay untouched.
+            const std::string comfyUrl = "https://github.com/comfyanonymous/ComfyUI.git";
+            std::error_code dirEc;
+            fs::remove_all(comfyDir + "_clone", dirEc);   // leftover of the older clone-next-to-it approach
+            dirEc.clear();
+            bool inPlace = fs::exists(comfyDir, dirEc) && !fs::is_empty(comfyDir, dirEc);
+            bool cloned;
+            if (!inPlace) {
+                cloned = cloneRepositoryWithProgress(comfyUrl, comfyDir, prog, "ComfyUI");
+            } else {
+                InstallerLog::step("ComfyUIInstaller", "ComfyUI folder exists without ComfyUI code - checking out in place: " + comfyDir);
+                // safe.directory: the folder is owned by the installer (Administrators), which git otherwise
+                // rejects as "dubious ownership" for everything after init
+                std::string git = "\"" + findGitExecutable() + "\" -c safe.directory=* -C \"" + comfyDir + "\" ";
+                prog.state = InstallProgress::State::INSTALLING_NODES;
+                prog.status = "ComfyUI: Connecting to GitHub...";
+                prog.percentComplete = -1.0f;
+                updateProgress(prog);
+                auto showLine = [&](const std::string& line) {
+                    prog.status = "ComfyUI: " + line;
+                    updateProgress(prog);
+                };
+                cloned = runCommandCapture(git + "init", nullptr) == 0;
+                if (cloned) {
+                    runCommandCapture(git + "remote remove origin", nullptr);   // may not exist - ignored
+                    cloned = runCommandCapture(git + "remote add origin " + comfyUrl, nullptr) == 0;
+                }
+                if (cloned) cloned = runCommandCapture(git + "fetch --depth 1 --progress origin master:refs/remotes/origin/master",
+                                                       showLine) == 0;
+                if (cloned) cloned = runCommandCapture(git + "checkout -f -B master origin/master", showLine) == 0;
+                if (cloned) runCommandCapture(git + "branch --set-upstream-to=origin/master master", nullptr);
+                if (!cloned) setError("git checkout of ComfyUI into the existing folder failed: " + comfyDir);
+            }
+            if (cloned && !fs::exists(comfyDir + "/main.py")) {
+                setError("ComfyUI checkout finished but main.py is missing in " + comfyDir);
+                cloned = false;
+            }
+            if (!cloned) {
                 prog.state = InstallProgress::State::FAILED;
                 prog.errorMessage = "Failed to clone ComfyUI: " + getLastError();
                 prog.status = "FAILED: " + prog.errorMessage;
@@ -2188,7 +2254,7 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
 #else
             if (python3.empty()) python3 = "python3.12";
             std::string createVenv = "\"" + python3 + "\" -m venv \"" + venvDir + "\"";
-            if (system(createVenv.c_str()) != 0) {
+            if (runCommandCapture(createVenv + " 2>&1", nullptr) != 0) {
                 setError("Failed to create Python 3.12 venv (python: " + python3 + ")");
                 prog.state = InstallProgress::State::FAILED;
                 prog.errorMessage = getLastError();
@@ -3378,6 +3444,8 @@ bool ComfyUIInstaller::downloadFileWithResume(const std::string& url, const std:
     // the single-stream logic below, completely unchanged, whenever that path declines (small
     // file, no Range support) or fails outright (it always cleans up its own partial file first).
     bool hasPartialDownload = fs::exists(localPath) && getFileSize(localPath) > 0;
+    InstallerLog::step("ComfyUIInstaller", "download " + url + " -> " + localPath +
+                       (hasPartialDownload ? " (resuming at " + std::to_string(getFileSize(localPath)) + " bytes)" : ""));
     if (!hasPartialDownload && downloadFileParallel(url, localPath, expectedSize)) {
         return true;
     }
@@ -4027,6 +4095,8 @@ bool ComfyUIInstaller::downloadFileWithResume(const std::string& url, const std:
     // the single-stream logic below, completely unchanged, whenever that path declines (small
     // file, no Range support) or fails outright (it always cleans up its own partial file first).
     bool hasPartialDownload = fs::exists(localPath) && getFileSize(localPath) > 0;
+    InstallerLog::step("ComfyUIInstaller", "download " + url + " -> " + localPath +
+                       (hasPartialDownload ? " (resuming at " + std::to_string(getFileSize(localPath)) + " bytes)" : ""));
     if (!hasPartialDownload && downloadFileParallel(url, localPath, expectedSize)) {
         return true;
     }
@@ -4738,43 +4808,18 @@ bool ComfyUIInstaller::cloneRepository(const std::string& url, const std::string
     // Use CreateProcess with full quoted path in command line
     // lpApplicationName = NULL so Windows parses the command line for the executable
     std::string cmdStr = "\"" + gitExe + "\" clone --depth 1 " + url + " \"" + targetDir + "\"";
-
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    ZeroMemory(&pi, sizeof(pi));
-
-    // CreateProcess needs a mutable command line
-    char cmdLine[4096];
-    strncpy(cmdLine, cmdStr.c_str(), sizeof(cmdLine) - 1);
-    cmdLine[sizeof(cmdLine) - 1] = '\0';
-
-    // lpApplicationName = NULL, let Windows parse the quoted executable from cmdLine
-    if (!CreateProcessA(NULL, cmdLine, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    int exitCode = runCommandCapture(cmdStr, nullptr);   // hidden; command/output (git's fatal:...)/exit logged
+    if (exitCode == -1) {
         setError("Failed to execute git clone: " + cmdStr);
         return false;
     }
-
-    WaitForSingleObject(pi.hProcess, INFINITE);
-
-    DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
     if (exitCode != 0) {
         setError("git clone failed with exit code " + std::to_string(exitCode) + ": " + cmdStr);
     }
     return exitCode == 0;
 #else
-    std::string command = "\"" + gitExe + "\" clone --depth 1 " + url + " \"" + targetDir + "\"";
-    int result = system(command.c_str());
-    return result == 0;
+    std::string command = "\"" + gitExe + "\" clone --depth 1 " + url + " \"" + targetDir + "\" 2>&1";
+    return runCommandCapture(command, nullptr) == 0;
 #endif
 }
 
@@ -4787,43 +4832,14 @@ bool ComfyUIInstaller::pullRepository(const std::string& repoDir) {
 
 #ifdef _WIN32
     // Use CreateProcess with full quoted path in command line
-    std::string cmdStr = "\"" + gitExe + "\" -C \"" + repoDir + "\" pull";
-
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    ZeroMemory(&pi, sizeof(pi));
-
-    char cmdLine[4096];
-    strncpy(cmdLine, cmdStr.c_str(), sizeof(cmdLine) - 1);
-    cmdLine[sizeof(cmdLine) - 1] = '\0';
-
-    // lpApplicationName = NULL, let Windows parse the quoted executable from cmdLine
-    if (!CreateProcessA(NULL, cmdLine, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        return false;
-    }
-
-    // No timeout: pulling ComfyUI core (or a custom node) can take a while when several
-    // installs are running in parallel and sharing bandwidth - matches cloneRepository's
-    // INFINITE wait below rather than risking a premature timeout mid-update. A fixed
-    // cap here would also leak the git.exe process on expiry (no TerminateProcess call).
-    WaitForSingleObject(pi.hProcess, INFINITE);
-
-    DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
-    return exitCode == 0;
+    // safe.directory: our ComfyUI folder may be owned by the installer (Administrators)
+    std::string cmdStr = "\"" + gitExe + "\" -c safe.directory=* -C \"" + repoDir + "\" pull";
+    // No timeout: pulling ComfyUI core (or a custom node) can take a while when several installs
+    // share bandwidth. runCommandCapture runs it hidden and logs command, output and exit code.
+    return runCommandCapture(cmdStr, nullptr) == 0;
 #else
-    std::string command = "\"" + gitExe + "\" -C \"" + repoDir + "\" pull";
-    int result = system(command.c_str());
-    return result == 0;
+    std::string command = "\"" + gitExe + "\" -c safe.directory=* -C \"" + repoDir + "\" pull 2>&1";
+    return runCommandCapture(command, nullptr) == 0;
 #endif
 }
 
@@ -4869,8 +4885,13 @@ bool ComfyUIInstaller::cloneRepositoryWithProgress(const std::string& url,
     };
     int currentPhase = 0;
     float phaseProgress = 0.0f;
+    std::string gitMessage;   // git's own "fatal:"/"error:" text, for the failure message
 
     int exitCode = runCommandCapture(cmd, [&](const std::string& line) {
+        if (line.find("fatal:") != std::string::npos || line.find("error:") != std::string::npos) {
+            if (!gitMessage.empty()) gitMessage += " | ";
+            gitMessage += line;
+        }
         // Identify which git phase this line belongs to
         for (int p = 0; p < 5; ++p) {
             if (line.find(phaseNames[p]) != std::string::npos) {
@@ -4933,6 +4954,9 @@ bool ComfyUIInstaller::cloneRepositoryWithProgress(const std::string& url,
     });
 
     if (exitCode != 0) {
+        // details go to the log only (the UI shows its own one-line failure)
+        if (!gitMessage.empty()) InstallerLog::error("ComfyUIInstaller", "git: " + gitMessage);
+        if (exitCode == -1) InstallerLog::error("ComfyUIInstaller", "git could not be started (not installed / not found): " + cmd);
         setError("git clone failed (exit " + std::to_string(exitCode) + "): " + url);
         return false;
     }
@@ -5156,37 +5180,12 @@ bool ComfyUIInstaller::extractZip(const std::string& archivePath, const std::str
     // Use PowerShell's Expand-Archive
     std::string command = "powershell -Command \"Expand-Archive -Path '" +
                           archivePath + "' -DestinationPath '" + targetDir + "' -Force\"";
-
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    ZeroMemory(&pi, sizeof(pi));
-
-    char cmdLine[4096];
-    snprintf(cmdLine, sizeof(cmdLine), "%s", command.c_str());
-
-    if (!CreateProcessA(NULL, cmdLine, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        setError("Failed to execute zip extraction");
-        return false;
-    }
-
-    WaitForSingleObject(pi.hProcess, INFINITE);
-
-    DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
+    int exitCode = runCommandCapture(command, nullptr);   // hidden; command/output/exit logged
+    if (exitCode == -1) setError("Failed to execute zip extraction");
     return exitCode == 0;
 #else
-    std::string command = "unzip -o \"" + archivePath + "\" -d \"" + targetDir + "\"";
-    int result = system(command.c_str());
-    return result == 0;
+    std::string command = "unzip -o \"" + archivePath + "\" -d \"" + targetDir + "\" 2>&1";
+    return runCommandCapture(command, nullptr) == 0;
 #endif
 }
 
@@ -5234,6 +5233,7 @@ int64_t ComfyUIInstaller::getFreeDiskSpace(const std::string& path) {
 }
 
 void ComfyUIInstaller::updateProgress(const InstallProgress& newProgress) {
+    InstallerLog::progressWithError("ComfyUIInstaller", newProgress);
     std::lock_guard<std::mutex> lock(progressMutex);
     progress = newProgress;
     if (progressCallback) {
@@ -5242,6 +5242,7 @@ void ComfyUIInstaller::updateProgress(const InstallProgress& newProgress) {
 }
 
 void ComfyUIInstaller::setError(const std::string& error) {
+    InstallerLog::error("ComfyUIInstaller", error);
     std::lock_guard<std::mutex> lock(errorMutex);
     lastError = error;
 

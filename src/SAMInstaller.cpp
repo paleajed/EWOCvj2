@@ -17,6 +17,7 @@
 #endif
 
 #include "SAMInstaller.h"
+#include "InstallerLog.h"
 #include "InstallVerification.h"
 #include "ComfyUILocation.h"
 
@@ -42,27 +43,8 @@ namespace fs = std::filesystem;
 static bool checkPythonImports(const std::string& pythonExe, const std::string& importStatement) {
     if (!fs::exists(pythonExe)) return false;
     std::string cmd = "\"" + pythonExe + "\" -c \"" + importStatement + "\"";
-#ifdef WINDOWS
-    STARTUPINFOA si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    char cmdLine[2048];
-    strncpy(cmdLine, cmd.c_str(), sizeof(cmdLine) - 1);
-    cmdLine[sizeof(cmdLine) - 1] = '\0';
-    if (!CreateProcessA(NULL, cmdLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
-        return false;
-    WaitForSingleObject(pi.hProcess, 30000);
-    DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return exitCode == 0;
-#else
-    cmd += " >/dev/null 2>&1";
-    return system(cmd.c_str()) == 0;
-#endif
+    // logged (a failing import's traceback ends up in the log)
+    return InstallerLog::runLogged("SAMInstaller", cmd, 30000) == 0;
 }
 
 // ============================================================================
@@ -476,23 +458,7 @@ void SAMInstaller::installAllThread(SAMInstallConfig config) {
 
         std::string samDeps = "\"" + pythonExe + "\" -m pip install --timeout 120 --retries 5 "
                                "pycocotools timm ftfy regex iopath einops scikit-image psutil";
-#ifdef WINDOWS
-        STARTUPINFOA si = {};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi = {};
-        char cmdLine[2048];
-        strncpy(cmdLine, samDeps.c_str(), sizeof(cmdLine) - 1);
-        cmdLine[sizeof(cmdLine) - 1] = '\0';
-        if (CreateProcessA(NULL, cmdLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 900000);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-#else
-        system(samDeps.c_str());
-#endif
+        InstallerLog::runLogged("SAMInstaller", samDeps, 900000);   // hidden; pip output + exit code logged
     }
 
     // Step 6: Verify installation
@@ -902,6 +868,7 @@ bool SAMInstaller::fileExists(const std::string& path) {
 }
 
 void SAMInstaller::updateProgress(const SAMInstallProgress& newProgress) {
+    InstallerLog::progressWithError("SAMInstaller", newProgress);
     std::lock_guard<std::mutex> lock(progressMutex);
     progress = newProgress;
     if (progressCallback) {
@@ -912,5 +879,5 @@ void SAMInstaller::updateProgress(const SAMInstallProgress& newProgress) {
 void SAMInstaller::setError(const std::string& error) {
     std::lock_guard<std::mutex> lock(errorMutex);
     lastError = error;
-    std::cerr << "[SAMInstaller] Error: " << error << std::endl;
+    InstallerLog::error("SAMInstaller", error);
 }

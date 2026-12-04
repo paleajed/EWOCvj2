@@ -7,6 +7,7 @@
  */
 
 #include "RealESRGANInstaller.h"
+#include "InstallerLog.h"
 #include "InstallVerification.h"
 
 // Helper to get programData without including program.h (avoids OpenGL header conflicts)
@@ -1221,6 +1222,7 @@ int64_t RealESRGANInstaller::getFreeDiskSpace(const std::string& path) {
 }
 
 void RealESRGANInstaller::updateProgress(const RealESRGANInstallProgress& newProgress) {
+    InstallerLog::progressWithError("RealESRGANInstaller", newProgress);
     std::lock_guard<std::mutex> lock(progressMutex);
     progress = newProgress;
     if (progressCallback) {
@@ -1229,6 +1231,7 @@ void RealESRGANInstaller::updateProgress(const RealESRGANInstallProgress& newPro
 }
 
 void RealESRGANInstaller::setError(const std::string& error) {
+    InstallerLog::error("RealESRGANInstaller", error);
     std::lock_guard<std::mutex> lock(errorMutex);
     lastError = error;
 
@@ -1382,37 +1385,16 @@ bool RealESRGANInstaller::extractZip(const std::string& zipPath, const std::stri
     std::string psCommand = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -Path '" +
                             winZipPath + "' -DestinationPath '" + winExtractDir + "' -Force\"";
 
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    ZeroMemory(&pi, sizeof(pi));
-
-    char cmdBuf[4096];
-    strncpy(cmdBuf, psCommand.c_str(), sizeof(cmdBuf) - 1);
-    cmdBuf[sizeof(cmdBuf) - 1] = '\0';
-
-    if (!CreateProcessA(NULL, cmdBuf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    // hidden; command, output and exit code logged. Max 5 minutes.
+    int exitCode = InstallerLog::runLogged("RealESRGANInstaller", psCommand, 300000);
+    if (exitCode == -1) {
         setError("Failed to start PowerShell for extraction");
         return false;
     }
-
-    // Wait for extraction to complete (max 5 minutes)
-    DWORD waitResult = WaitForSingleObject(pi.hProcess, 300000);
-    if (waitResult == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+    if (exitCode == -2) {
         setError("Zip extraction timed out");
         return false;
     }
-
-    DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
 
     if (exitCode != 0) {
         setError("PowerShell extraction failed with exit code " + std::to_string(exitCode));
@@ -1423,7 +1405,7 @@ bool RealESRGANInstaller::extractZip(const std::string& zipPath, const std::stri
 #else
     // Use system unzip on Linux/Mac
     std::string cmd = "unzip -o \"" + zipPath + "\" -d \"" + extractDir + "\"";
-    int result = system(cmd.c_str());
+    int result = InstallerLog::runLogged("RealESRGANInstaller", cmd);
     if (result != 0) {
         setError("Failed to extract zip file");
         return false;

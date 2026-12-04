@@ -152,7 +152,14 @@ public:
     /**
      * Check if installation is in progress
      */
-    bool isInstalling() const { return installing.load(); }
+    bool isInstalling() const { return installing.load() || postStepRunning.load(); }
+
+    /**
+     * Optional last step of installAll(), run on the install thread after a successful install (e.g.
+     * initializing the ReCoNet trainer, so it works right away). Returns "" on success, else the error
+     * (shown as the install's failure status). isInstalling() stays true until it has finished.
+     */
+    void setPostInstallStep(std::function<std::string()> step) { postInstallStep = std::move(step); }
 
     /**
      * Cancel ongoing installation
@@ -260,6 +267,8 @@ private:
     mutable std::mutex progressMutex;
     ReCoNetInstallProgress progress;
     std::function<void(const ReCoNetInstallProgress&)> progressCallback;
+    std::function<std::string()> postInstallStep;
+    std::atomic<bool> postStepRunning{false};
 
     // Error
     mutable std::mutex errorMutex;

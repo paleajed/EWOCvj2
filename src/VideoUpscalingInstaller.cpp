@@ -8,6 +8,7 @@
  */
 
 #include "VideoUpscalingInstaller.h"
+#include "InstallerLog.h"
 #include "ComfyUIInstaller.h"
 #include "InstallVerification.h"
 
@@ -63,26 +64,7 @@ static std::string ensureComfyVenv(const std::string& basePython) {
     fs::create_directories(venvDir, ec);
 
     std::string cmd = "\"" + basePython + "\" -m venv \"" + venvDir + "\"";
-    int exitCode = 1;
-#ifdef _WIN32
-    STARTUPINFOA si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    std::string cmdMut = cmd;
-    if (CreateProcessA(nullptr, &cmdMut[0], nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 120000);
-        DWORD ex = 1;
-        GetExitCodeProcess(pi.hProcess, &ex);
-        exitCode = static_cast<int>(ex);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-#else
-    exitCode = system(cmd.c_str());
-#endif
+    int exitCode = InstallerLog::runLogged("VideoUpscalingInstaller", cmd, 120000);   // hidden, logged
     if (exitCode != 0) return "";
     return fs::exists(venvPython) ? venvPython : "";
 }
@@ -2704,6 +2686,7 @@ bool VideoUpscalingInstaller::downloadFromGoogleDrive(const std::string& fileId,
 
     // Run Python directly without cmd.exe wrapper to avoid quote parsing issues
     std::string cmdLine = "\"" + fixedPythonPath + "\" -m gdown " + fileId + " -O \"" + fixedPath + "\"";
+    InstallerLog::command("VideoUpscalingInstaller", cmdLine);
     char* cmdBuf = _strdup(cmdLine.c_str());
 
     BOOL success = CreateProcessA(fixedPythonPath.c_str(), cmdBuf, nullptr, nullptr, TRUE,
@@ -2751,6 +2734,7 @@ bool VideoUpscalingInstaller::downloadFromGoogleDrive(const std::string& fileId,
             // Keep last non-empty line for error reporting
             if (!line.empty()) {
                 lastOutput = line;
+                InstallerLog::output("VideoUpscalingInstaller", line);
             }
 
             // Look for percentage in the line
@@ -2804,6 +2788,7 @@ bool VideoUpscalingInstaller::downloadFromGoogleDrive(const std::string& fileId,
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     CloseHandle(hReadPipe);
+    InstallerLog::commandResult("VideoUpscalingInstaller", (int)dwExitCode, dwExitCode != 0 ? cmdLine : "");
 
     if (dwExitCode != 0) {
         std::string errMsg = "gdown failed with exit code " + std::to_string(dwExitCode);
@@ -3052,84 +3037,13 @@ bool VideoUpscalingInstaller::checkPackageInstalled(const std::string& pythonPat
 
 bool VideoUpscalingInstaller::runCommand(const std::string& command, std::string& output, int& exitCode,
                                           int timeoutMs) {
-#ifdef _WIN32
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    sa.lpSecurityDescriptor = nullptr;
-
-    HANDLE hReadPipe, hWritePipe;
-    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
-        return false;
-    }
-
-    SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOA si = {0};
-    si.cb = sizeof(si);
-    si.hStdOutput = hWritePipe;
-    si.hStdError = hWritePipe;
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-
-    PROCESS_INFORMATION pi = {0};
-
-    char* cmdBuf = _strdup(command.c_str());
-
-    BOOL success = CreateProcessA(nullptr, cmdBuf, nullptr, nullptr, TRUE,
-                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    free(cmdBuf);
-
-    if (!success) {
-        CloseHandle(hReadPipe);
-        CloseHandle(hWritePipe);
-        return false;
-    }
-
-    CloseHandle(hWritePipe);
-
-    // Read output
+    // hidden; command, output and exit code go to the log (InstallerLog)
     output.clear();
-    char buffer[4096];
-    DWORD bytesRead;
-
-    while (ReadFile(hReadPipe, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) && bytesRead > 0) {
-        buffer[bytesRead] = '\0';
-        output += buffer;
-    }
-
-    // Wait for process
-    DWORD waitResult = WaitForSingleObject(pi.hProcess, timeoutMs);
-    if (waitResult == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        CloseHandle(hReadPipe);
-        return false;
-    }
-
-    DWORD dwExitCode;
-    GetExitCodeProcess(pi.hProcess, &dwExitCode);
-    exitCode = static_cast<int>(dwExitCode);
-
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    CloseHandle(hReadPipe);
-
+    int rc = InstallerLog::runLogged("VideoUpscalingInstaller", command, timeoutMs,
+                                     [&output](const std::string& line) { output += line + "\n"; });
+    if (rc == -1 || rc == -2) return false;   // could not start / timed out (both logged)
+    exitCode = rc;
     return true;
-#else
-    FILE* pipe = popen(command.c_str(), "r");
-    if (!pipe) return false;
-
-    char buffer[128];
-    output.clear();
-    while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
-        output += buffer;
-    }
-
-    exitCode = pclose(pipe);
-    return true;
-#endif
 }
 
 // ============================================================================
@@ -3183,6 +3097,7 @@ int64_t VideoUpscalingInstaller::getFreeDiskSpace(const std::string& path) {
 // ============================================================================
 
 void VideoUpscalingInstaller::updateProgress(const VideoUpscalingInstallProgress& newProgress) {
+    InstallerLog::progressWithError("VideoUpscalingInstaller", newProgress);
     {
         std::lock_guard<std::mutex> lock(progressMutex);
         progress = newProgress;
@@ -3194,6 +3109,7 @@ void VideoUpscalingInstaller::updateProgress(const VideoUpscalingInstallProgress
 }
 
 void VideoUpscalingInstaller::setError(const std::string& error) {
+    InstallerLog::error("VideoUpscalingInstaller", error);
     std::lock_guard<std::mutex> lock(errorMutex);
     lastError = error;
 }

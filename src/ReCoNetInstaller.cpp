@@ -7,6 +7,7 @@
  */
 
 #include "ReCoNetInstaller.h"
+#include "InstallerLog.h"
 #include "ComfyUIInstaller.h"
 #include "InstallVerification.h"
 #include "VideoDatasetDownloader.h"
@@ -168,7 +169,32 @@ bool ReCoNetInstaller::installAll(const ReCoNetInstallConfig& config) {
     if (installThread && installThread->joinable()) {
         installThread->join();
     }
-    installThread = std::make_unique<std::thread>(&ReCoNetInstaller::installAllThread, this, currentConfig);
+    // postStepRunning is set before the thread starts so isInstalling() never shows a gap between the install
+    // finishing (installAllThread clears 'installing' on each of its exits) and the post-install step
+    postStepRunning.store(static_cast<bool>(postInstallStep));
+    installThread = std::make_unique<std::thread>([this](ReCoNetInstallConfig cfg) {
+        installAllThread(cfg);
+        if (postInstallStep) {
+            if (getProgress().state == ReCoNetInstallProgress::State::COMPLETE) {
+                ReCoNetInstallProgress prog = getProgress();
+                prog.status = "Initializing ReCoNet training...";
+                prog.percentComplete = -1.0f;
+                updateProgress(prog);
+                std::string err = postInstallStep();
+                prog = getProgress();
+                if (err.empty()) {
+                    prog.status = "ReCoNet installed and initialized";
+                    prog.percentComplete = 100.0f;
+                } else {
+                    prog.state = ReCoNetInstallProgress::State::FAILED;
+                    prog.errorMessage = err;
+                    prog.status = "FAILED: ReCoNet initialization: " + err;
+                }
+                updateProgress(prog);
+            }
+            postStepRunning.store(false);
+        }
+    }, currentConfig);
 
     return true;
 }
@@ -1921,6 +1947,7 @@ bool ReCoNetInstaller::runPythonInstaller(const std::string& installerPath, cons
     DWORD exitCode;
     GetExitCodeProcess(sei.hProcess, &exitCode);
     CloseHandle(sei.hProcess);
+    InstallerLog::commandResult("ReCoNetInstaller", (int)exitCode, "(elevated) Python installer");
 
     // 3010/1641: installed, a restart is pending - that is fine
     if (exitCode == 1638) {
@@ -2020,90 +2047,21 @@ bool ReCoNetInstaller::checkPackageInstalled(const std::string& pythonPath, cons
 
 bool ReCoNetInstaller::runCommand(const std::string& command, std::string& output, int& exitCode,
                                    int timeoutMs) {
-#ifdef _WIN32
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
-    sa.bInheritHandle = TRUE;
-    sa.lpSecurityDescriptor = NULL;
-
-    HANDLE hReadPipe, hWritePipe;
-    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
-        setError("Failed to create pipe");
-        return false;
-    }
-    SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.hStdOutput = hWritePipe;
-    si.hStdError = hWritePipe;
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    ZeroMemory(&pi, sizeof(pi));
-
-    std::string cmdCopy = command;
-    if (!CreateProcessA(NULL, (LPSTR)cmdCopy.c_str(), NULL, NULL, TRUE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        CloseHandle(hReadPipe);
-        CloseHandle(hWritePipe);
+    // hidden; command, output and exit code go to the log (InstallerLog)
+    output.clear();
+    int rc = InstallerLog::runLogged("ReCoNetInstaller", command, timeoutMs,
+                                     [&output](const std::string& line) { output += line + "\n"; });
+    if (rc == -1) {
         setError("Failed to create process");
         return false;
     }
-
-    CloseHandle(hWritePipe);
-
-    // Read output in a separate thread to avoid deadlock
-    output.clear();
-    std::thread readThread([&]() {
-        char buffer[4096];
-        DWORD bytesRead;
-        while (ReadFile(hReadPipe, buffer, sizeof(buffer) - 1, &bytesRead, NULL) && bytesRead > 0) {
-            buffer[bytesRead] = '\0';
-            output += buffer;
-        }
-    });
-
-    DWORD waitResult = WaitForSingleObject(pi.hProcess, timeoutMs);
-
-    if (waitResult == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        readThread.join();
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        CloseHandle(hReadPipe);
+    if (rc == -2) {
         setError("Command timed out");
         exitCode = -1;
         return false;
     }
-
-    readThread.join();
-
-    DWORD dwExitCode;
-    GetExitCodeProcess(pi.hProcess, &dwExitCode);
-    exitCode = static_cast<int>(dwExitCode);
-
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    CloseHandle(hReadPipe);
-
+    exitCode = rc;
     return true;
-#else
-    FILE* pipe = popen(command.c_str(), "r");
-    if (!pipe) {
-        setError("Failed to start process");
-        return false;
-    }
-    output.clear();
-    char buffer[4096];
-    while (fgets(buffer, sizeof(buffer), pipe)) {
-        output += buffer;
-    }
-    exitCode = pclose(pipe);
-    if (exitCode == -1) exitCode = 1;
-    return true;
-#endif
 }
 
 bool ReCoNetInstaller::runCommandElevated(const std::string& command, int timeoutMs) {
@@ -2119,14 +2077,19 @@ bool ReCoNetInstaller::runCommandElevated(const std::string& command, int timeou
     sei.lpParameters = args.c_str();
     sei.nShow = SW_HIDE;
 
+    InstallerLog::command("ReCoNetInstaller", "(elevated) cmd.exe " + args);
     if (!ShellExecuteExA(&sei)) {
+        InstallerLog::error("ReCoNetInstaller", "elevation declined or failed (error " + std::to_string(GetLastError()) + ")");
         setError("Failed to run elevated command");
         return false;
     }
 
     if (sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, timeoutMs);
+        DWORD w = WaitForSingleObject(sei.hProcess, timeoutMs);
+        DWORD ec = 1;
+        GetExitCodeProcess(sei.hProcess, &ec);
         CloseHandle(sei.hProcess);
+        InstallerLog::commandResult("ReCoNetInstaller", w == WAIT_TIMEOUT ? -2 : (int)ec, "(elevated) " + command);
     }
 
     return true;
@@ -2336,6 +2299,7 @@ int64_t ReCoNetInstaller::getFreeDiskSpace(const std::string& path) {
 }
 
 void ReCoNetInstaller::updateProgress(const ReCoNetInstallProgress& newProgress) {
+    InstallerLog::progressWithError("ReCoNetInstaller", newProgress);
     std::lock_guard<std::mutex> lock(progressMutex);
     progress = newProgress;
     if (progressCallback) {
@@ -2346,7 +2310,7 @@ void ReCoNetInstaller::updateProgress(const ReCoNetInstallProgress& newProgress)
 void ReCoNetInstaller::setError(const std::string& error) {
     std::lock_guard<std::mutex> lock(errorMutex);
     lastError = error;
-    std::cerr << "[ReCoNetInstaller] Error: " << error << std::endl;
+    InstallerLog::error("ReCoNetInstaller", error);
 
     std::lock_guard<std::mutex> plock(progressMutex);
     progress.errorMessage = error;

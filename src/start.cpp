@@ -13793,8 +13793,10 @@ int main(int argc, char* argv[]) {
     mainvideogenroom->rebuildBackendOptions();
 
 #ifdef RECONET_TRAINING_ENABLED
-    // Initialize ReCoNet trainer (needs the scripts deployed above and programData set)
-    if (mainstyleroom->reconetTrainer) {
+    // Initialize ReCoNet trainer (needs the scripts deployed above and programData set). Only when ReCoNet
+    // is installed: without its Python/PyTorch this can only fail. A first-time ReCoNet install does this
+    // init as its own last step (see the optional AI modules screen).
+    if (mainstyleroom->reconetTrainer && isreconetinstalled) {
         if (!mainstyleroom->reconetTrainer->initialize()) {
             std::cerr << "[ERROR] Failed to initialize ReCoNet trainer: "
                       << mainstyleroom->reconetTrainer->getLastError() << std::endl;
@@ -15172,6 +15174,15 @@ int main(int argc, char* argv[]) {
                                     mainprogram->RNinstallstatus = p.status + " " + (p.percentComplete < 0 ? std::string("...") : std::to_string((int)p.percentComplete) + "%");
                                 });
 
+#ifdef RECONET_TRAINING_ENABLED
+                                // last step of the install: initialize the trainer, so ReCoNet works right away
+                                // (startup skips this init while ReCoNet isn't installed)
+                                RNinstaller->setPostInstallStep([]() -> std::string {
+                                    if (!mainstyleroom->reconetTrainer) return "";
+                                    if (mainstyleroom->reconetTrainer->initialize()) return "";
+                                    return mainstyleroom->reconetTrainer->getLastError();
+                                });
+#endif
                                 // Installs: ReCoNet Python environment + models
                                 if (!RNinstaller->installAll(RNconfig)) {
                                     printf("[ReCoNetInstall] installAll failed: %s\n",
@@ -15200,16 +15211,8 @@ int main(int argc, char* argv[]) {
                         else {
                             RNinstalling = false;
                             installDir = ReCoNetInstaller::getDefaultPythonDir();
-#ifdef RECONET_TRAINING_ENABLED
-                            bool wasreconetinstalled = isreconetinstalled;
-#endif
+                            // (the trainer was already initialized as the install's last step, on its thread)
                             isreconetinstalled = ReCoNetInstaller::isFullyInstalled();
-#ifdef RECONET_TRAINING_ENABLED
-                            // Python/PyTorch only exist now: retry once, right after the install finishes
-                            if (isreconetinstalled && !wasreconetinstalled && mainstyleroom->reconetTrainer) {
-                                mainstyleroom->reconetTrainer->initialize();
-                            }
-#endif
                         }
                     }
 

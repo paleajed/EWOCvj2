@@ -7,6 +7,7 @@
  */
 
 #include "VideoDatasetDownloader.h"
+#include "InstallerLog.h"
 #include "nlohmann/json.hpp"
 
 #include <filesystem>
@@ -113,6 +114,7 @@ int VideoDatasetDownloader::countExistingSequences(const std::string& outputDir)
 }
 
 void VideoDatasetDownloader::updateProgress(const VideoDatasetProgress& newProgress) {
+    InstallerLog::progress("VideoDatasetDownloader", newProgress);
     std::lock_guard<std::mutex> lock(progressMutex);
     progress = newProgress;
     if (progressCallback) {
