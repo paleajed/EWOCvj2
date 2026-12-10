@@ -156,6 +156,211 @@ BinElement::~BinElement() {
 	if (this->oldtex != -1) glDeleteTextures(1, &this->oldtex);
 }
 
+// ---- preview layers -------------------------------------------------------------------------------------------------
+// A throw-away layer that holds a file open so its content can be walked through with the mousewheel, as done by the bins
+// preview (mainprogram->prelay in BinsMain::handle).  Shelf thumbnail walking (Shelf::walk_thumb) uses these helpers.
+
+static void decode_preview_frame(Layer *pl, bool clearnew) {
+    if (clearnew) {
+        std::lock_guard<std::mutex> lock(pl->decresult_mutex);
+        pl->decresult->newdata = false;
+    }
+    pl->ready = true;
+    while (pl->ready) {
+        // start decode frame
+        pl->startdecode.notify_all();
+    }
+    // wait for decode finished
+    std::unique_lock<std::mutex> lock(pl->enddecodelock);
+    pl->enddecodevar.wait(lock, [&] { return pl->processed; });
+    pl->processed = false;
+}
+
+static void upload_preview_video(Layer *pl, GLuint &tex) {
+    if (tex == (GLuint)-1 || tex == 0) {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (pl->vidformat == AV_CODEC_ID_HAP) {
+        if (pl->decresult->compression == 187 || pl->decresult->compression == 171) {
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, pl->decresult->width, pl->decresult->height, 0, pl->decresult->size, pl->decresult->data);
+        }
+        else if (pl->decresult->compression == 190 || pl->decresult->compression == 174) {
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, pl->decresult->width, pl->decresult->height, 0, pl->decresult->size, pl->decresult->data);
+        }
+    }
+    else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pl->decresult->width, pl->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pl->decresult->data);
+    }
+    mainprogram->texsizemap[tex] = {pl->decresult->width, pl->decresult->height};
+}
+
+// Opens a preview layer for a video (ELEM_FILE), a multi-frame image (ELEM_IMAGE) or a layer file.  Returns nullptr when
+// there is nothing to walk through (single frame, or the file can't be opened).  type is set to ELEM_IMAGE when a layer
+// file turns out to hold an image.  videotex receives the texture of a video's current frame (see step_preview_layer).
+Layer *open_preview_layer(const std::string &path, int &type, GLuint &videotex, bool allowsingle) {
+    if (type == ELEM_IMAGE) {
+        Layer *pl = new Layer(false);
+        pl->dummy = true;
+        pl->transfered = true;
+        pl->open_image(path);
+        if (!pl->loadedImage || (pl->numf <= 1 && !allowsingle)) {
+            pl->close();
+            return nullptr;
+        }
+        pl->frame = 0.0f;
+        return pl;
+    }
+    if (type == ELEM_FILE) {
+        Layer *pl = new Layer(true);
+        pl->dummy = true;
+        pl->transfered = true;
+        pl->open_video(0, path, true);
+        // wait for video open
+        std::unique_lock<std::mutex> olock(pl->endopenlock);
+        pl->endopenvar.wait(olock, [&] { return pl->opened; });
+        pl->opened = false;
+        olock.unlock();
+        if (mainprogram->openerr) {
+            mainprogram->openerr = false;
+            pl->close();
+            return nullptr;
+        }
+        if (pl->numf <= 1 && !allowsingle) {
+            pl->close();
+            return nullptr;
+        }
+        pl->frame = 0.0f;
+        pl->prevframe = -1;
+        decode_preview_frame(pl, false);
+        pl->initialize(pl->decresult->width, pl->decresult->height);
+        upload_preview_video(pl, videotex);
+        return pl;
+    }
+    if (is_layerfile_type(type)) {
+        Layer *tmp = new Layer(true);
+        tmp->dummy = true;
+        tmp->deck = 0;
+        tmp->pos = 0;
+        tmp->keepeffbut->value = 0;
+        tmp->keepmaskbut->value = 0;
+        Layer *pl = mainmix->open_layerfile(path, tmp, false, false);
+        tmp->close();
+        if (!pl) return nullptr;
+        pl->dummy = true;
+        pl->pos = 0;
+        pl->deck = 1;
+        pl->blendnode = mainprogram->nodesmain->currpage->add_blendnode(MIXING, !mainprogram->prevmodus);
+        pl->node->layer = pl;
+        if (isimage(pl->filename)) {
+            // a layer file holding an image: the image preview does that
+            std::string imgpath = pl->filename;
+            pl->close();
+            type = ELEM_IMAGE;
+            return open_preview_layer(imgpath, type, videotex, allowsingle);
+        }
+        if (pl->numf <= 1 && !allowsingle) {
+            pl->close();
+            return nullptr;
+        }
+        pl->node->calc = true;
+        pl->node->walked = false;
+        pl->playbut->value = false;
+        pl->revbut->value = false;
+        pl->bouncebut->value = false;
+        for (int k = 0; k < pl->effects[0].size(); k++) {
+            pl->effects[0][k]->node->calc = true;
+            pl->effects[0][k]->node->walked = false;
+        }
+        pl->layers = new std::vector<Layer*>{pl};   // (lives as long as the preview layer: the node graph keeps pointing at it)
+        mainmix->reconnect_all(*pl->layers);
+        // calculate effects
+        mainprogram->directmode = true;
+        iterate_masks(pl);
+        step_through_masks(pl, true);
+        onestepfrom(1, pl->node, nullptr, -1, -1);
+        mainprogram->directmode = false;
+        return pl;
+    }
+    return nullptr;
+}
+
+// Moves a preview layer (see open_preview_layer) by the mousewheel and returns the texture holding its current frame
+// (-1 if there is none).  The step is a 32nd of the content, like in the bins preview.
+GLuint step_preview_layer(Layer *pl, int type, GLuint &videotex, float wheel) {
+    if (type == ELEM_IMAGE) {
+        if (wheel) {
+            pl->frame += wheel * (pl->numf / 32.0f);
+        }
+        if (pl->frame < 0.0f) {
+            pl->frame = pl->numf - 1.0f;
+        }
+        else if (pl->frame > pl->numf - 1) {
+            pl->frame = 0.0f;
+        }
+        glBindTexture(GL_TEXTURE_2D, pl->texture);
+        if (pl->loadedImage) {
+            int w = pl->loadedImage->getFrameWidth((int)pl->frame);
+            int h = pl->loadedImage->getFrameHeight((int)pl->frame);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
+                            pl->loadedImage->getFrameData((int)pl->frame));
+        }
+        return pl->texture;
+    }
+    if (type == ELEM_FILE) {
+        if (wheel) {
+            // mousewheel leaps through video
+            pl->frame += wheel * (pl->numf / 32.0f);
+            if (pl->frame < 0.0f) {
+                pl->frame = pl->numf - 1.0f;
+            }
+            else if (pl->frame > pl->numf - 1) {
+                pl->frame = 0.0f;
+            }
+            pl->prevframe = pl->frame - 1.0f;
+            decode_preview_frame(pl, true);
+            upload_preview_video(pl, videotex);
+        }
+        return videotex;
+    }
+    // layer file
+    if (wheel) {
+        // mousewheel leaps through video
+        mainprogram->frameinc = wheel * ((pl->endframe->value - pl->startframe->value) / 32.0f);
+        pl->frame += mainprogram->frameinc;
+        mainprogram->frameinc *= pl->speed->value;
+        if (pl->frame < pl->startframe->value) {
+            pl->frame = pl->endframe->value;
+        }
+        else if (pl->frame > pl->endframe->value) {
+            pl->frame = 0.0f;
+        }
+        pl->prevframe = pl->frame - 1.0f;
+        pl->node->calc = true;
+        pl->node->walked = false;
+        for (int k = 0; k < pl->effects[0].size(); k++) {
+            pl->effects[0][k]->node->calc = true;
+            pl->effects[0][k]->node->walked = false;
+        }
+        // calculate effects
+        mainprogram->directmode = true;
+        iterate_masks(pl, false);
+        step_through_masks(pl, true);
+        onestepfrom(1, pl->node, nullptr, -1, -1);
+        mainprogram->directmode = false;
+        mainprogram->frameinc = 0.0f;
+    }
+    if (pl->effects[0].size()) {
+        return pl->effects[0][pl->effects[0].size() - 1]->fbotex;
+    }
+    return pl->fbotex;
+}
+
 void BinElement::erase(bool deletetex) {
 	this->select = false;
 	this->path = "";
@@ -857,7 +1062,7 @@ void BinsMain::handle(bool draw) {
 								binelmenuoptions.push_back(BET_DELETE);
 								bnlm.push_back("Rename element");
 								binelmenuoptions.push_back(BET_RENAME);
-								bnlm.push_back("Open file(s) from disk");
+								bnlm.push_back("Open media from disk");
 								binelmenuoptions.push_back(BET_OPENFILES);
 								if (binel->path != "") {
 									bnlm.push_back("Export element");
@@ -920,7 +1125,7 @@ void BinsMain::handle(bool draw) {
 								binelmenuoptions.push_back(BET_DELETE);
 								bnlm.push_back("Rename deck");
 								binelmenuoptions.push_back(BET_RENAME);
-								bnlm.push_back("Open file(s) from disk");
+								bnlm.push_back("Open media from disk");
 								binelmenuoptions.push_back(BET_OPENFILES);
 								if (binel->path != "") {
 									bnlm.push_back("Export element");
@@ -960,7 +1165,7 @@ void BinsMain::handle(bool draw) {
 								binelmenuoptions.push_back(BET_DELETE);
 								bnlm.push_back("Rename mix");
 								binelmenuoptions.push_back(BET_RENAME);
-								bnlm.push_back("Open file(s) from disk");
+								bnlm.push_back("Open media from disk");
 								binelmenuoptions.push_back(BET_OPENFILES);
 								if (binel->path != "") {
 									bnlm.push_back("Export element");
@@ -1298,7 +1503,7 @@ void BinsMain::handle(bool draw) {
 						// set binelmenu entries when mouse in shelf block box but not on full bin element
 						std::vector<std::string> binel;
 						this->binelmenuoptions.clear();
-						binel.push_back("Open file(s) from disk");
+						binel.push_back("Open media from disk");
 						binelmenuoptions.push_back(BET_OPENFILES);
 						binel.push_back("Insert deck A");
 						binelmenuoptions.push_back(BET_INSDECKA);
@@ -1897,10 +2102,13 @@ void BinsMain::handle(bool draw) {
 
 		// handle bin drag in binslist
 		if (this->dragbin) {
-			int pos;
+			int pos = this->dragbinpos;
 			for (int i = this->binsscroll; i < this->bins.size() + 1; i++) {
 				// calculate dragged bin temporary position pos when mouse between
 				//limits under and upper
+				// (scrcoords->y1 is the bottom edge of a box on screen: a box spans y1 - h .. y1)
+				// under1: where the dragged bin is drawn (straddling the gap above bin i)
+				// under2 .. upper: mouse range for slot i, from the centre of bin i - 1 to the centre of bin i
 				int under1, under2, upper;
 				if (i == this->binsscroll) {
 					// mouse above first bin
@@ -1909,21 +2117,23 @@ void BinsMain::handle(bool draw) {
 				}
 				else {
 					under1 = this->bins[i - 1]->box->scrcoords->y1 + this->bins[i - 1]->box->scrcoords->h * 0.5f;
-					under2 = under1;
+					under2 = this->bins[i - 1]->box->scrcoords->y1 - this->bins[i - 1]->box->scrcoords->h * 0.5f;
 				}
 				if (i == this->bins.size()) {
 					// mouse under last bin
 					upper = glob->h;
 				}
-				else upper = this->bins[i]->box->scrcoords->y1 + this->bins[i]->box->scrcoords->h * 0.5f;
-				if (mainprogram->my > under2 && mainprogram->my < upper) {
+				else upper = this->bins[i]->box->scrcoords->y1 - this->bins[i]->box->scrcoords->h * 0.5f;
+				if (mainprogram->my >= under2 && mainprogram->my < upper) {
 					// draw dragged box
+					mainprogram->frontbatch = true;
 					draw_box(white, black, this->dragbin->box->vtxcoords->x1, 1.0f - mainprogram->yscrtovtx(under1), this->dragbin->box->vtxcoords->w, this->dragbin->box->vtxcoords->h, -1);
 					std::string namedisplay = this->dragbin->name;
 					if (this->dragbin->shared) {
 						namedisplay += " (SHARED)";
 					}
 					render_text(namedisplay, white, this->dragbin->box->vtxcoords->x1 + 0.025f, 1.0f - mainprogram->yscrtovtx(under1) + 0.018f, 0.00045f, 0.00075f);
+					mainprogram->frontbatch = false;
 					pos = i;
 					break;
 				}
@@ -2094,14 +2304,14 @@ void BinsMain::handle(bool draw) {
 			else if (k == 1) {
 				if (!this->dragbin) {
 					mainprogram->pathto = "OPENBIN";
-					std::thread filereq(&Program::get_multinname, mainprogram, "Open file(s)", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
+					std::thread filereq(&Program::get_multinname, mainprogram, "Open media", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
 					filereq.detach();
 				}
 			}
 			else if (k == 2) {
 				if (!this->dragbin) {
 					mainprogram->pathto = "SAVEBIN";
-					std::thread filereq(&Program::get_outname, mainprogram, "Open file(s)", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
+					std::thread filereq(&Program::get_outname, mainprogram, "Open media", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
 					filereq.detach();
 				}
 			}
@@ -2160,14 +2370,14 @@ void BinsMain::handle(bool draw) {
 			else if (k == 1) {
 				if (!this->dragbin) {
 					mainprogram->pathto = "OPENBIN";
-					std::thread filereq(&Program::get_multinname, mainprogram, "Open file(s)", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
+					std::thread filereq(&Program::get_multinname, mainprogram, "Open media", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
 					filereq.detach();
 				}
 			}
 			else if (k == 2) {
 				if (!this->dragbin) {
 					mainprogram->pathto = "SAVEBIN";
-					std::thread filereq(&Program::get_outname, mainprogram, "Open file(s)", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
+					std::thread filereq(&Program::get_outname, mainprogram, "Open media", "application/ewocvj2-bin", std::filesystem::canonical(mainprogram->currbinsdir).generic_string());
 					filereq.detach();
 				}
 			}
@@ -2257,7 +2467,7 @@ void BinsMain::handle(bool draw) {
         } else if (binelmenuoptions[k] == BET_OPENFILES) {
             // open videos/images/layer files into bin
             mainprogram->pathto = "OPENFILESBIN";
-            std::thread filereq(&Program::get_multinname, mainprogram, "Open file(s)", "",
+            std::thread filereq(&Program::get_multinname, mainprogram, "Open media", "",
                                 mainprogram->currfilesdir_checked());
             filereq.detach();
         } else if (binelmenuoptions[k] == BET_EXPORT) {
@@ -2608,338 +2818,57 @@ void BinsMain::handle(bool draw) {
 							if (this->menubinel->encthreads) continue;
 						}
 						if (!binel->encwaiting && !binel->encoding && binel->name != "" && !this->inputtexes.size() && !lay->vidmoving && !this->insertshelf && !this->selboxing && !mainprogram->dragbinel) {
-							if (this->previewbinel != binel) {
-								// reset when new element hovered
-								this->previewimage = "";
-								this->previewbinel = nullptr;
+							if (this->binpreview && this->previewopenbinel != binel) {
+								// new element hovered: open its preview again
+								this->binpreview = false;
 							}
 							mainprogram->frontbatch = true;
 							float yfac = (mainprogram->ow[0] / mainprogram->oh[0]) / (1920.0f / 1080.0f);
-							if ((this->previewimage != "" || binel->type == ELEM_IMAGE) && !this->binpreview) {
-								// do first entry preview preperation/visualisation when image hovered
-								this->binpreview = true;  // just entering preview, or already done preparation (different if clauses)
+							if (!this->binpreview) {
+								// first entry: open the preview layer of the hovered element (also single frame content)
+								this->binpreview = true;
+								this->previewopenbinel = binel;
 								if (mainprogram->prelay) {
-                                    mainprogram->prelay->close();
 									// close old preview layer
+									mainprogram->prelay->close();
+									mainprogram->prelay = nullptr;
 								}
-								mainprogram->prelay = new Layer(false);
-								mainprogram->prelay->dummy = true;
-                                mainprogram->prelay->transfered = true;
-								if (this->previewimage != "") mainprogram->prelay->open_image(this->previewimage);
-								else mainprogram->prelay->open_image(binel->path);
-								int w = 0, h = 0;
-								if (mainprogram->prelay->loadedImage) {
-								w = mainprogram->prelay->loadedImage->getFrameWidth((int)mainprogram->prelay->frame);
-								h = mainprogram->prelay->loadedImage->getFrameHeight((int)mainprogram->prelay->frame);
-                                glBindTexture(GL_TEXTURE_2D, mainprogram->prelay->texture);
-								glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
-								    mainprogram->prelay->loadedImage->getFrameData((int)mainprogram->prelay->frame));
+								this->previewtype = binel->type;
+								bool previewable = (binel->type == ELEM_IMAGE || binel->type == ELEM_LAYER ||
+								                    (binel->type == ELEM_FILE && remove_extension(basename(binel->path)) != ""));
+								if (previewable) {
+									mainprogram->prelay = open_preview_layer(binel->path, this->previewtype, this->binelpreviewtex, true);
 								}
-								auto svec = mainprogram->prelay->get_inside_offsets();
-								draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->texture);
-                                if (mainprogram->prelay->numf > 1)
-                                {
-	                                render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
-                                }
-                                render_text("IMAGE", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-								render_text(std::to_string(w) + "x" + std::to_string(h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
 							}
-							else if (this->previewimage != "" || binel->type == ELEM_IMAGE) {
-								// do second entry preview visualisation when image hovered
-								if (mainprogram->mousewheel) {
-									// mousewheel leaps through animated gifs
-									mainprogram->prelay->frame += mainprogram->mousewheel * (mainprogram->prelay->numf / 32.0f);
-								}
-
-                                mainprogram->mousewheel = 0.0f;
-                                if (mainprogram->prelay->frame < 0.0f) {
-                                    mainprogram->prelay->frame = mainprogram->prelay->numf - 1.0f;
-                                }
-                                else if (mainprogram->prelay->frame > mainprogram->prelay->numf - 1) {
-                                    mainprogram->prelay->frame = 0.0f;
-                                }
-                                glBindTexture(GL_TEXTURE_2D, mainprogram->prelay->texture);
-                                int w = 0, h = 0;
-                                if (mainprogram->prelay->loadedImage) {
-								w = mainprogram->prelay->loadedImage->getFrameWidth((int)mainprogram->prelay->frame);
-								h = mainprogram->prelay->loadedImage->getFrameHeight((int)mainprogram->prelay->frame);
-								glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
-								    mainprogram->prelay->loadedImage->getFrameData((int)mainprogram->prelay->frame));
-								}
+							if (mainprogram->prelay) {
+								// mousewheel leaps through the content
+								GLuint previewsrc = step_preview_layer(mainprogram->prelay, this->previewtype, this->binelpreviewtex, mainprogram->mousewheel);
+								mainprogram->mousewheel = 0.0f;
 								auto svec = mainprogram->prelay->get_inside_offsets();
-								draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->texture);
-								if (mainprogram->prelay->numf > 1)
-								{
+								draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, previewsrc);
+								if (this->previewtype == ELEM_IMAGE) {
+									int w = 0, h = 0;
+									if (mainprogram->prelay->loadedImage) {
+										w = mainprogram->prelay->loadedImage->getFrameWidth((int)mainprogram->prelay->frame);
+										h = mainprogram->prelay->loadedImage->getFrameHeight((int)mainprogram->prelay->frame);
+									}
+									if (mainprogram->prelay->numf > 1) {
+										render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
+									}
+									render_text("IMAGE", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
+									render_text(std::to_string(w) + "x" + std::to_string(h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
+								}
+								else {
+									// show video format
+									int text_w, text_h;
+									{
+										std::lock_guard<std::mutex> lock(mainprogram->prelay->decresult_mutex);
+										text_w = mainprogram->prelay->decresult->width;
+										text_h = mainprogram->prelay->decresult->height;
+									}
 									render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
-								}
-								render_text("IMAGE", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-								render_text(std::to_string(w) + "x" + std::to_string(h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-							}
-							else if ((binel->type == ELEM_LAYER) && !this->binpreview) {
-								// do first entry preview preperation/visualisation when layer file hovered
-								if (binel->name != "") {
-                                    if (mainprogram->prelay) {
-                                        mainprogram->prelay->close();
-                                        // close old preview layer
-                                    }
-									this->binpreview = true;
-									Layer *prelay = new Layer(true);
-                                    prelay->dummy = true;
-                                    prelay->deck = 0;
-                                    prelay->pos = 0;
-                                    prelay->keepeffbut->value = 0;
-									prelay->keepmaskbut->value = 0;
-                                    mainprogram->prelay = mainmix->open_layerfile(binel->path, prelay, false, false);
-                                    prelay->close();
-                                    mainprogram->prelay->dummy = true;
-                                    mainprogram->prelay->pos = 0;
-                                    mainprogram->prelay->deck = 1;
-                                    mainprogram->prelay->blendnode = mainprogram->nodesmain->currpage->add_blendnode(MIXING, !mainprogram->prevmodus);
-                                    mainprogram->prelay->node->layer = mainprogram->prelay;
- 									if (isimage(mainprogram->prelay->filename)) {
-										// if layer file contains an image, relay preview to image specific code above
-										this->previewimage = mainprogram->prelay->filename;
-										this->previewbinel = binel;
-										this->binpreview = false;
-										continue;
-									}
-									mainprogram->prelay->node->calc = true;
-									mainprogram->prelay->node->walked = false;
-									mainprogram->prelay->playbut->value = false;
-									mainprogram->prelay->revbut->value = false;
-									mainprogram->prelay->bouncebut->value = false;
-									for (int k = 0; k < mainprogram->prelay->effects[0].size(); k++) {
-										mainprogram->prelay->effects[0][k]->node->calc = true;
-										mainprogram->prelay->effects[0][k]->node->walked = false;
-									}
-
-									std::vector<Layer*> layers;
-                                    layers.push_back(mainprogram->prelay);
-                                    mainprogram->prelay->layers = &layers;
-                                    mainmix->reconnect_all(layers);
-									// calculate effects
-                                    mainprogram->directmode = true;
-									iterate_masks(mainprogram->prelay);
-									step_through_masks(mainprogram->prelay, true);
-									onestepfrom(1, mainprogram->prelay->node, nullptr, -1, -1);
-                                    mainprogram->directmode = false;
-									auto svec = mainprogram->prelay->get_inside_offsets();
-									if (mainprogram->prelay->effects[0].size()) {
-										draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->effects[0][mainprogram->prelay->effects[0].size() - 1]->fbotex);
-									}
-									else {
-									    draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->fbotex);
-									}
- 									if (!binel->encoding) {
-										// show video format
-										int text_w, text_h;
-										{
-											std::lock_guard<std::mutex> lock(mainprogram->prelay->decresult_mutex);
-											text_w = mainprogram->prelay->decresult->width;
-											text_h = mainprogram->prelay->decresult->height;
-										}
-					                   render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
-                      					if (mainprogram->prelay->vidformat == AV_CODEC_ID_HAP) {
-											render_text("HAP", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-											render_text(std::to_string(text_w) + "x" + std::to_string(text_h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-										}
-										else if (mainprogram->prelay->type != ELEM_IMAGE) {
-											render_text("CPU", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-											render_text(std::to_string(text_w) + "x" + std::to_string(text_h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-										}
-									}
-								}
-							}
-							else if (binel->type == ELEM_LAYER) {
-								// do second entry preview visualisation when layer file hovered
-								auto svec = mainprogram->prelay->get_inside_offsets();
-								//draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, -1);
-								if (mainprogram->mousewheel)
-								{
-									// mousewheel leaps through video
-									mainprogram->frameinc = mainprogram->mousewheel * ((mainprogram->prelay->endframe->value - mainprogram->prelay->startframe->value) / 32.0f);
-									mainprogram->prelay->frame += mainprogram->frameinc;
-									mainprogram->frameinc *= mainprogram->prelay->speed->value;
-									mainprogram->mousewheel = 0.0f;
-									if (mainprogram->prelay->frame < mainprogram->prelay->startframe->value) {
-										mainprogram->prelay->frame = mainprogram->prelay->endframe->value;
-									}
-									else if (mainprogram->prelay->frame > mainprogram->prelay->endframe->value) {
-										mainprogram->prelay->frame = 0.0f;
-									}
-									mainprogram->prelay->prevframe = mainprogram->prelay->frame - 1.0f;
-									mainprogram->prelay->node->calc = true;
-									mainprogram->prelay->node->walked = false;
-									for (int k = 0; k < mainprogram->prelay->effects[0].size(); k++) {
-										mainprogram->prelay->effects[0][k]->node->calc = true;
-										mainprogram->prelay->effects[0][k]->node->walked = false;
-									}
-
-						            // calculate effects
-                                    mainprogram->directmode = true;
-									iterate_masks(mainprogram->prelay, false);
-									step_through_masks(mainprogram->prelay, true);
-									onestepfrom(1, mainprogram->prelay->node, nullptr, -1, -1);
-                                    mainprogram->directmode = false;
-									auto svec = mainprogram->prelay->get_inside_offsets();
-									if (mainprogram->prelay->effects[0].size()) {
-										draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->effects[0][mainprogram->prelay->effects[0].size() - 1]->fbotex);
-									}
-									else {
-										draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->fbotex);
-									}
-									mainprogram->frameinc = 0.0f;
-								}
-								else {
-									// show old image if not mousewheeled through file
-									auto svec = mainprogram->prelay->get_inside_offsets();
-									if (mainprogram->prelay->effects[0].size()) {
-										draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->effects[0][mainprogram->prelay->effects[0].size() - 1]->fbotex);
-									}
-									else {
-										draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->fbotex);
-									}
-								}
-								if (!binel->encoding && remove_extension(basename(binel->path)) != "") {
-									// show video format
-                                    render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
-									if (mainprogram->prelay->vidformat == AV_CODEC_ID_HAP) {
-										render_text("HAP", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-										render_text(std::to_string(mainprogram->prelay->decresult->width) + "x" + std::to_string(mainprogram->prelay->decresult->height), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-									}
-									else if (mainprogram->prelay->type != ELEM_IMAGE) {
-										render_text("CPU", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-										render_text(std::to_string(mainprogram->prelay->decresult->width) + "x" + std::to_string(mainprogram->prelay->decresult->height), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-									}
-								}
-							}
-							else if ((binel->type == ELEM_FILE) && !this->binpreview) {
-								// do first entry preview preparation/visualisation when video hovered
-								if (remove_extension(basename(binel->path)) != "") {
-                                    if (mainprogram->prelay) {
-                                        mainprogram->prelay->close();
-                                        // close old preview layer
-                                    }
-									this->binpreview = true;
-									mainprogram->prelay = new Layer(true);
-                                    mainprogram->prelay->dummy = true;
-                                    mainprogram->prelay->transfered = true;
-                                    mainprogram->prelay->open_video(0, binel->path, true);
-                                    // wait for video open
-									std::unique_lock<std::mutex> olock(mainprogram->prelay->endopenlock);
-									mainprogram->prelay->endopenvar.wait(olock, [&] {return mainprogram->prelay->opened; });
-									mainprogram->prelay->opened = false;
-									olock.unlock();
-                                    mainprogram->prelay->frame = 0.0f;
-									mainprogram->prelay->prevframe = -1;
-									mainprogram->prelay->ready = true;
-									while (mainprogram->prelay->ready) {
-										// start decode frame
-										mainprogram->prelay->startdecode.notify_all();
-									}
-									// wait for decode finished
-									std::unique_lock<std::mutex> lock2(mainprogram->prelay->enddecodelock);
-									mainprogram->prelay->enddecodevar.wait(lock2, [&] {return mainprogram->prelay->processed; });
-									mainprogram->prelay->processed = false;
-									lock2.unlock();
-                                    mainprogram->prelay->initialize(lay->decresult->width, lay->decresult->height);
-                                    glBindTexture(GL_TEXTURE_2D, this->binelpreviewtex);
-                                    if (mainprogram->prelay->vidformat == AV_CODEC_ID_HAP) {
-                                        if (mainprogram->prelay->decresult->compression == 187 || mainprogram->prelay->decresult->compression == 171) {
-                                            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, mainprogram->prelay->decresult->width, mainprogram->prelay->decresult->height, 0, mainprogram->prelay->decresult->size, mainprogram->prelay->decresult->data);
-                                        }
-                                        else if (mainprogram->prelay->decresult->compression == 190 || mainprogram->prelay->decresult->compression == 174) {
-                                            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, mainprogram->prelay->decresult->width, mainprogram->prelay->decresult->height, 0, mainprogram->prelay->decresult->size, mainprogram->prelay->decresult->data);
-                                        }
-                                    }
-                                    else {
-                                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mainprogram->prelay->decresult->width, mainprogram->prelay->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, mainprogram->prelay->decresult->data);
-                                    }
-									auto svec = mainprogram->prelay->get_inside_offsets();
-									draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, this->binelpreviewtex);
-									if (!binel->encoding) {
-										// show video format
-                                        render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
-                                        if (mainprogram->prelay->vidformat == AV_CODEC_ID_HAP) {
-											render_text("HAP", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-											render_text(std::to_string(mainprogram->prelay->video_dec_ctx->width) + "x" + std::to_string(mainprogram->prelay->video_dec_ctx->height), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-										}
-										else {
-											if (mainprogram->prelay->type == ELEM_FILE) {
-												render_text("CPU", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-												render_text(std::to_string(mainprogram->prelay->video_dec_ctx->width) + "x" + std::to_string(mainprogram->prelay->video_dec_ctx->height), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-											}
-										}
-									}
-								}
-							}
-							else if (binel->type == ELEM_FILE) {
-								// do second entry preview visualisation when video hovered
-								auto svec = mainprogram->prelay->get_inside_offsets();
-								draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, -1);
-								if (mainprogram->prelay->type != ELEM_IMAGE) {
-									if (mainprogram->mousewheel) {
-										// mousewheel leaps through video
-										mainprogram->prelay->frame += mainprogram->mousewheel * (mainprogram->prelay->numf / 32.0f);
-										mainprogram->mousewheel = 0.0f;
-										if (mainprogram->prelay->frame < 0.0f) {
-											mainprogram->prelay->frame = mainprogram->prelay->numf - 1.0f;
-										}
-										else if (mainprogram->prelay->frame > mainprogram->prelay->numf - 1) {
-											mainprogram->prelay->frame = 0.0f;
-										}
-										mainprogram->prelay->prevframe = mainprogram->prelay->frame - 1.0f;
-                                        {
-                                            std::lock_guard<std::mutex> lock(mainprogram->prelay->decresult_mutex);
-                                            mainprogram->prelay->decresult->newdata = false;
-                                        }
-                                        mainprogram->prelay->ready = true;
-										while (mainprogram->prelay->ready) {
-											// start decode frame
-											mainprogram->prelay->startdecode.notify_all();
-										}
-										// wait for decode finished
-										std::unique_lock<std::mutex> lock(mainprogram->prelay->enddecodelock);
-										mainprogram->prelay->enddecodevar.wait(lock, [&] {return mainprogram->prelay->processed; });
-										lock.unlock();
-                                        mainprogram->prelay->processed = false;
-										glBindTexture(GL_TEXTURE_2D, this->binelpreviewtex);
-										if (mainprogram->prelay->vidformat == AV_CODEC_ID_HAP) {
-											if (mainprogram->prelay->decresult->compression == 187 || mainprogram->prelay->decresult->compression == 171) {
-												glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, mainprogram->prelay->decresult->width, mainprogram->prelay->decresult->height, 0, mainprogram->prelay->decresult->size, mainprogram->prelay->decresult->data);
-											}
-											else if (mainprogram->prelay->decresult->compression == 190 || mainprogram->prelay->decresult->compression == 174) {
-												glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, mainprogram->prelay->decresult->width, mainprogram->prelay->decresult->height, 0, mainprogram->prelay->decresult->size, mainprogram->prelay->decresult->data);
-											}
-										}
-										else {
-											glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mainprogram->prelay->decresult->width, mainprogram->prelay->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, mainprogram->prelay->decresult->data);
-										}
-										auto svec = mainprogram->prelay->get_inside_offsets();
-										draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, this->binelpreviewtex);
-									}
-									else {
-										auto svec = mainprogram->prelay->get_inside_offsets();
-										draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, this->binelpreviewtex);
-									}
-								}
-								else {
-									auto svec = mainprogram->prelay->get_inside_offsets();
-									draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, mainprogram->prelay->texture);
-								}
-								if (!binel->encoding && remove_extension(basename(binel->path)) != "") {
-									// show video format
-                                    render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
-									if (mainprogram->prelay->vidformat == AV_CODEC_ID_HAP) {
-										render_text("HAP", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-										render_text(std::to_string(mainprogram->prelay->video_dec_ctx->width) + "x" + std::to_string(mainprogram->prelay->video_dec_ctx->height), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
-									}
-									else {
-										if (mainprogram->prelay->type == ELEM_FILE) {
-											render_text("CPU", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
-											render_text(std::to_string(mainprogram->prelay->video_dec_ctx->width) + "x" + std::to_string(mainprogram->prelay->video_dec_ctx->height), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008);
-										}
-									}
+									render_text(mainprogram->prelay->vidformat == AV_CODEC_ID_HAP ? "HAP" : "CPU", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
+									render_text(std::to_string(text_w) + "x" + std::to_string(text_h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
 								}
 							}
 							mainprogram->frontbatch = false;

@@ -457,6 +457,30 @@ public:
     static bool detectNvidiaGPU(std::string& gpuNameOut);
 
     /**
+     * The CUDA builds of PyTorch this machine can run, best first, as numbers (130 = cu130 =
+     * CUDA 13.0, 128, 126). Shared by every installer that installs torch (ComfyUI, ReCoNet,
+     * video upscaling) so all environments get the same build. Picked from nvidia-smi:
+     *  - cu130 needs driver 580+ and compute capability 7.5+ (CUDA 13 dropped Maxwell/Pascal/Volta)
+     *  - cu128 needs driver 570+ and compute capability 7.5+ (torch 2.8+ cu128 dropped them too)
+     *  - cu126 still runs Maxwell/Pascal/Volta, but not Blackwell (compute capability 10+)
+     * With several GPUs the newest card (highest compute capability) decides.
+     * The later entries are fallbacks for when pip can't get the first one. Detected once, then cached.
+     */
+    static const std::vector<int>& torchCudaBuilds();
+    static std::string torchIndexUrl(int cuda);    // 130 -> https://download.pytorch.org/whl/cu130
+    static std::string torchCudaLabel(int cuda);   // 130 -> "CUDA 13.0"
+
+    /**
+     * Asks pythonExe which CUDA build its torch is (130, 128, ...; 0 = no torch or a CPU-only build) and
+     * whether it actually runs a kernel on the GPU (works) - torch.cuda.is_available() is also true for a
+     * build that doesn't support the card's architecture.
+     */
+    static int torchCudaOf(const std::string& pythonExe, bool& works);
+
+    // The torch in pythonExe runs on the GPU and is at least torchCudaBuilds().front() (logs what it found).
+    static bool torchCudaCurrent(const std::string& pythonExe);
+
+    /**
      * Get required disk space for a component (bytes)
      */
     static int64_t getRequiredDiskSpace(InstallComponent component);

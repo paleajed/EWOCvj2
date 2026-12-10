@@ -108,6 +108,9 @@
 
 #include "ImageLoader.h"
 #include "logtee.h"
+#include "Updater.h"
+#include "CrashReporter.h"
+#include <csignal>
 extern "C" {
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -1885,7 +1888,7 @@ static bool midi_cc_is_button(int midi0, int midi1, const std::string &midiport)
     // controllers send press/release (127/0) within one frame, or the same value on every press
     for (bool comp : {false, true}) {
         registered_midi *rm = mainmix->find_midi_registration(comp, midi0, midi1, midiport);
-        if (rm && rm->but) return true;
+        if (rm && !rm->buts.empty()) return true;
     }
     for (LayMidi *lm : {laymidiA, laymidiB, laymidiC, laymidiD}) {
         if (!lm) continue;
@@ -2278,10 +2281,38 @@ reminder: IMPLEMENT someday in node view */
         // learnMIDI controls for loopstation buttons
         // find() instead of operator[]: don't grow the registrations map with every incoming message
         registered_midi *rm = mainmix->find_midi_registration(!mainprogram->prevmodus, midi0, midi1, midiport);
-        Button *but = rm ? rm->but : nullptr;
+        // copies: a control can drive several buttons and params
+        std::vector<Button*> buts;
+        std::vector<Param*> pars;
+        if (rm) {
+            buts = rm->buts;
+            pars = rm->pars;
+        }
         int nsame = std::min(8, (int)loopstation->elements.size() - loopstation->scrpos);
-        if (but) {
-            if (midi2 != 0) {
+
+        // learn MIDI controls for sending shelf elements to the mix
+        std::vector<Button*> launched;
+        for (int m = 0; m < 2; m++) {
+            for (int i = 0; i < 16; i++) {
+                Button *but = mainprogram->shelves[m][0]->buttons[i];
+                if (midi0 == but->midi[0] && midi1 == but->midi[1] && midi2 != 0 && midiport == but->midiport) {
+                    if (mainprogram->shelves[m][mainmix->currbank[m]]->elements[i]->path != "") {
+                        launched.push_back(but);
+                        if (std::find(mainmix->midishelfbuttons.begin(), mainmix->midishelfbuttons.end(), but) == mainmix->midishelfbuttons.end()) {
+                            mainmix->midishelfbuttons.push_back(but);
+                        }
+                        but->midistarttime = std::chrono::system_clock::now();
+                    }
+                }
+            }
+        }
+        if (!launched.empty()) {
+            mainmix->midi2 = midi2;
+        }
+
+        std::vector<Button*> butsdone;
+        for (Button *but : buts) {
+            if (midi2 != 0 && std::find(launched.begin(), launched.end(), but) == launched.end()) {
                 if (mainprogram->sameeight) {
                     for (int i = 0; i < nsame; i++) {
                         if (but == loopstation->elements[i]->recbut) {
@@ -2298,29 +2329,18 @@ reminder: IMPLEMENT someday in node view */
                         }
                     }
                 }
+                // (two assignments can lead to the same loopstation button: don't toggle it twice)
+                if (std::find(butsdone.begin(), butsdone.end(), but) != butsdone.end()) continue;
+                butsdone.push_back(but);
                 mainmix->midi2 = midi2;
                 mainmix->midibutton = but;
                 but->midistarttime = std::chrono::system_clock::now();
+                midi_set();
             }
         }
-        // learn MIDI controls for sending shelf elements to the mix
-		for (int m = 0; m < 2; m++) {
-			for (int i = 0; i < 16; i++) {
-				Button *but = mainprogram->shelves[m][0]->buttons[i];
-				if (midi0 == but->midi[0] && midi1 == but->midi[1] && midi2 != 0 && midiport == but->midiport) {
-                    if (mainprogram->shelves[m][mainmix->currbank[m]]->elements[i]->path != "") {
-                        mainmix->midi2 = midi2;
-                        mainmix->midibutton = nullptr;
-                        mainmix->midishelfbutton = but;
-                        but->midistarttime = std::chrono::system_clock::now();
-                        mainmix->midibutton = nullptr;
-                    }
-				}
-			}
-		}
 
-        Param *par = rm ? rm->par : nullptr;
-        if (par) {
+        std::vector<Param*> parsdone;
+        for (Param *par : pars) {
             // set loopstation speed parameter
             if (mainprogram->sameeight) {
                 for (int i = 0; i < nsame; i++) {
@@ -2330,11 +2350,14 @@ reminder: IMPLEMENT someday in node view */
                     }
                 }
             }
+            if (std::find(parsdone.begin(), parsdone.end(), par) != parsdone.end()) continue;
+            parsdone.push_back(par);
             // set midiparam, handled in midi_set()
             mainmix->midi2 = midi2;
             mainmix->midiparam = par;
             par->midistarttime = std::chrono::system_clock::now();
             par->midistarted = true;
+            midi_set();
         }
 	}
 
@@ -2393,7 +2416,7 @@ ShelfElement::ShelfElement(bool side, int pos, Button *but) {
 	box->vtxcoords->w = boxwidth;
 	box->upvtxtoscr();
 	box->tooltiptitle = "Video launch shelf";
-	box->tooltip = "Shelf containing up to 16 videos/layerfiles/decks/mixes for quick and easy video launching.  Left drag'n'drop to/from other areas.  Doubleclick left loads the shelf element contents into all selected layers/decks. Rightclick launches shelf menu. ";
+	box->tooltip = "Shelf containing up to 16 videos/layerfiles/decks/mixes for quick and easy video launching.  Left drag'n'drop to/from other areas.  Doubleclick left loads the shelf element contents into all selected layers/decks. Mousewheel allows walking through the file to allow previewing it. Rightclick launches shelf menu. ";
 
     this->sbox = new Boxx;
 	this->sbox->vtxcoords->x1 = box->vtxcoords->x1;
@@ -3794,11 +3817,13 @@ void do_blur(bool stage, GLuint prevfbotex, int iter, bool notedgedetect) {
 void midi_set() {
     // applies the pending MIDI shelf/button/param change
     // a shelf launch waits while the previous one (midishelfelem) is still being handled
-    if (mainmix->midishelfbutton && !mainprogram->midishelfelem) {
+    if (!mainmix->midishelfbuttons.empty() && !mainprogram->midishelfelem) {
+        Button *shelfbut = mainmix->midishelfbuttons.front();
+        mainmix->midishelfbuttons.erase(mainmix->midishelfbuttons.begin());
         bool shelf = 0;
-        int pos = std::find(mainprogram->shelves[0][0]->buttons.begin(), mainprogram->shelves[0][0]->buttons.end(), mainmix->midishelfbutton) - mainprogram->shelves[0][0]->buttons.begin();
+        int pos = std::find(mainprogram->shelves[0][0]->buttons.begin(), mainprogram->shelves[0][0]->buttons.end(), shelfbut) - mainprogram->shelves[0][0]->buttons.begin();
         if (pos == 16) {
-            pos = std::find(mainprogram->shelves[1][0]->buttons.begin(), mainprogram->shelves[1][0]->buttons.end(), mainmix->midishelfbutton) - mainprogram->shelves[1][0]->buttons.begin();
+            pos = std::find(mainprogram->shelves[1][0]->buttons.begin(), mainprogram->shelves[1][0]->buttons.end(), shelfbut) - mainprogram->shelves[1][0]->buttons.begin();
             shelf = 1;
         }
         if (pos < 16) {
@@ -3807,12 +3832,10 @@ void midi_set() {
 
             for (int i = 0; i < loopstation->elements.size(); i++) {
                 if (loopstation->elements[i]->recbut->value) {
-                    loopstation->elements[i]->add_button_automationentry(mainmix->midishelfbutton);
+                    loopstation->elements[i]->add_button_automationentry(shelfbut);
                 }
             }
         }
-
-        mainmix->midishelfbutton = nullptr;
     }
 
 	if (mainmix->midibutton) {
@@ -4444,11 +4467,11 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
             float sc = 1.0f;
             float op = 1.0f;
             if (lasteffect) {
-                sx = lay->shiftx->value;
-                sy = lay->shifty->value;
-                sc = lay->scale->value;
+                sx = lay->render_shiftx();
+                sy = lay->render_shifty();
+                sc = lay->render_scale();
                 op = lay->opacity->value;
-                if (lay->warp.active) {
+                if (lay->warp.active && !layerwarp_screenspace(lay)) {
                     // layer warp: shift and scale are applied after the warp (to the warped shape)
                     sx = 0.0f;
                     sy = 0.0f;
@@ -4803,10 +4826,10 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
                         float xss_safe = (lay->xss > 0.001f) ? lay->xss : 1.0f;
                         float yss_safe = (lay->yss > 0.001f) ? lay->yss : 1.0f;
                         float lsx = 0.0f, lsy = 0.0f, lsc = 1.0f;
-                        if (!lay->warp.active) {
-                            lsx = lay->shiftx->value;
-                            lsy = lay->shifty->value;
-                            lsc = lay->scale->value;
+                        if (!lay->warp.active || layerwarp_screenspace(lay)) {
+                            lsx = lay->render_shiftx();
+                            lsy = lay->render_shifty();
+                            lsc = lay->render_scale();
                         }
                         mirA[0] = 1.0f / (xss_safe * lsc);
                         mirA[1] = 1.0f / (yss_safe * lsc);
@@ -5051,9 +5074,9 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
         const bool prefin = prewarp && !effectspresent;
         float finop = 1.0f;
         if (!effectspresent) {
-            sx = lay->shiftx->value;
-            sy = lay->shifty->value;
-            sc = lay->scale->value;
+            sx = lay->render_shiftx();
+            sy = lay->render_shifty();
+            sc = lay->render_scale();
             if (lay->node == lay->lasteffnode[0]) {
                 op = lay->opacity->value;
             } else {
@@ -5082,6 +5105,7 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
         const bool genfullres = lay->isfsourcenr != -1 || lay->compsourcenr != -1;
         lay->xss = genfullres ? 1.0f : xs;
         lay->yss = genfullres ? 1.0f : ys;
+        layerwarp_note_render(lay);   // (the layer warp editor shows this render: it needs the transform it was made with)
         float swidth = scw * sc;
         float sheight = sch * sc;
         mainprogram->uniformCache->setFloat("swidth", sw);
@@ -6740,7 +6764,7 @@ void iterate_masks(Layer *lay, bool open)
             else
             {
                 {
-                    std::lock_guard<std::mutex> lock(mainprogram->prelay->decresult_mutex);
+                    std::lock_guard<std::mutex> lock(lay->decresult_mutex);
                     lay->decresult->newdata = false;
                 }
             }
@@ -7312,12 +7336,32 @@ static void cursor_to_line_pos(int cursorPos, const std::vector<TextLine>& lines
 
 // Static scroll offset for multi-line text input (persists between frames)
 static int multilineScrollOffset = 0;
+// cursor and text as of the last frame: the view only follows the cursor when one of them changed, so that it stays
+// where the mousewheel put it
+static int multilineLastCursor = -1;
+static std::string multilineLastText;
+static float multilineWheel = 0.0f;     // not yet scrolled part of fractional (touchpad) wheel steps
 
-std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item) {
-    return do_text_input_multiple_lines(x, y, sx, sy, mx, my, width, lineHeight, maxLines, smflag, item, false);
+void render_scrolled_lines(const std::vector<std::string> &lines, Boxx *box, int &scroll, int maxLines, float x, float y, float sx, float sy, float lineHeight) {
+    const int maxscroll = std::max(0, (int)lines.size() - maxLines);
+    if (maxscroll > 0 && mainprogram->mousewheel && box->in()) {
+        multilineWheel += mainprogram->mousewheel;
+        int steps = (int)multilineWheel;
+        multilineWheel -= steps;
+        scroll = std::clamp(scroll - steps, 0, maxscroll);
+        mainprogram->mousewheel = 0.0f;
+    }
+    const int first = std::clamp(scroll, 0, maxscroll);
+    for (int i = 0; i < maxLines && first + i < (int)lines.size(); i++) {
+        render_text(lines[first + i], white, x, y - lineHeight * i, sx, sy);
+    }
 }
 
-std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item, bool directdraw) {
+std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item, int *scroll) {
+    return do_text_input_multiple_lines(x, y, sx, sy, mx, my, width, lineHeight, maxLines, smflag, item, false, scroll);
+}
+
+std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item, bool directdraw, int *scroll) {
     // Multi-line text input with word wrapping and vertical scrolling
     bool budm = mainprogram->directmode;
 
@@ -7332,7 +7376,11 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
         mainprogram->cursorpixels = 0;
         mainprogram->startcursor = 0;
         mainprogram->startpos = 0;
-        multilineScrollOffset = 0;
+        // continue at the box's remembered scroll position: the view only moves once the cursor or the text changes
+        multilineScrollOffset = scroll ? *scroll : 0;
+        multilineLastCursor = scroll ? mainprogram->cursorpos0 : -1;
+        multilineLastText = mainprogram->inputtext;
+        multilineWheel = 0.0f;
     }
 
     // Calculate line height in GL coordinates
@@ -7373,14 +7421,35 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
         mainprogram->arrowdown = false;
     }
 
+    auto cursor_moved = [&]() {
+        return mainprogram->cursorpos0 != multilineLastCursor || mainprogram->inputtext != multilineLastText;
+    };
+
+    // Mousewheel over the text area scrolls the lines (one line per notch)
+    if (maxLines > 0 && totalLines > maxLines && mainprogram->mousewheel) {
+        float left = mainprogram->xvtxtoscr(x + 1.0f);
+        // screen y grows downwards: from the top of the first line to the bottom of the last visible one
+        float top = mainprogram->yvtxtoscr(1.0f - (y + (mainprogram->texth / 2.6f) / (2070.0f / glob->h)));
+        float bottom = mainprogram->yvtxtoscr(1.0f - (y - (maxLines - 1) * glLineHeight - 0.005f));
+        if (mx >= left && mx <= left + width && my >= top && my <= bottom) {
+            multilineWheel += mainprogram->mousewheel;
+            int steps = (int)multilineWheel;
+            multilineWheel -= steps;
+            multilineScrollOffset = std::clamp(multilineScrollOffset - steps, 0, totalLines - maxLines);
+            mainprogram->mousewheel = 0.0f;
+        }
+    }
+
     // Auto-scroll to keep cursor visible
     if (maxLines > 0 && totalLines > maxLines) {
-        if (cursorLine < multilineScrollOffset) {
-            // Cursor above visible area - scroll up
-            multilineScrollOffset = cursorLine;
-        } else if (cursorLine >= multilineScrollOffset + maxLines) {
-            // Cursor below visible area - scroll down
-            multilineScrollOffset = cursorLine - maxLines + 1;
+        if (cursor_moved()) {
+            if (cursorLine < multilineScrollOffset) {
+                // Cursor above visible area - scroll up
+                multilineScrollOffset = cursorLine;
+            } else if (cursorLine >= multilineScrollOffset + maxLines) {
+                // Cursor below visible area - scroll down
+                multilineScrollOffset = cursorLine - maxLines + 1;
+            }
         }
         // Clamp scroll offset
         multilineScrollOffset = std::clamp(multilineScrollOffset, 0, totalLines - maxLines);
@@ -7504,15 +7573,20 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
 
         // Re-apply auto-scroll after re-wrap
         if (maxLines > 0 && totalLines > maxLines) {
-            if (cursorLine < multilineScrollOffset) {
-                multilineScrollOffset = cursorLine;
-            } else if (cursorLine >= multilineScrollOffset + maxLines) {
-                multilineScrollOffset = cursorLine - maxLines + 1;
+            if (cursor_moved()) {
+                if (cursorLine < multilineScrollOffset) {
+                    multilineScrollOffset = cursorLine;
+                } else if (cursorLine >= multilineScrollOffset + maxLines) {
+                    multilineScrollOffset = cursorLine - maxLines + 1;
+                }
             }
             multilineScrollOffset = std::clamp(multilineScrollOffset, 0, std::max(0, totalLines - maxLines));
         } else {
             multilineScrollOffset = 0;
         }
+        multilineLastCursor = mainprogram->cursorpos0;
+        multilineLastText = mainprogram->inputtext;
+        if (scroll) *scroll = multilineScrollOffset;
 
         firstVisibleLine = multilineScrollOffset;
         lastVisibleLine = std::min(firstVisibleLine + (maxLines > 0 ? maxLines : totalLines), totalLines);
@@ -9446,6 +9520,19 @@ void the_loop() {
 
     else if (mainprogram->genroom && !binsmain->floating) {
         // Video generation room for ComfyUI integration
+        if (mainprogram->fullscreen == FULLSCREEN_GENPREVIEW) {
+            // the preview is shown fullscreen (drawn at the end of the frame): a click leaves it, and the room
+            // underneath keeps running (video playback) without getting any mouse input
+            if (mainprogram->leftmouse || mainprogram->rightmouse) {
+                mainprogram->fullscreen = -1;
+            }
+            mainprogram->leftmouse = false;
+            mainprogram->leftmousedown = false;
+            mainprogram->rightmouse = false;
+            mainprogram->menuactivation = false;
+            mainprogram->mousewheel = 0.0f;
+            mainprogram->tooltipmilli = 0.0f;
+        }
         mainvideogenroom->handle();
         // Handle parameter adaptation
         if (mainmix->adaptparam) {
@@ -9808,7 +9895,15 @@ void the_loop() {
 	    {
 	        if (mainmix->editedmask[!mainprogram->prevmodus][m]) {
 	            render_text("Mask edit", white, -1.0f + m, 1.0f - 4.2f * mainprogram->numh, 0.00045f, 0.001f, 0, 1);
-	            draw_box(mainprogram->masksback[m], -1);
+	            // right beneath and touching the EM box of the first layer of this deck (same x and width)
+		            const float emw = 0.0375f;
+		            const float emx1 = -1.0f + mainprogram->numw + m * (1.0f - 0.2f) - emw;
+		            const float emy1 = 1.0f - mainprogram->layh * 1.5f - 0.425f;
+		            mainprogram->masksback[m]->vtxcoords->x1 = emx1;
+		            mainprogram->masksback[m]->vtxcoords->w = emw;
+		            mainprogram->masksback[m]->vtxcoords->y1 = emy1 - mainprogram->masksback[m]->vtxcoords->h;
+		            mainprogram->masksback[m]->upvtxtoscr();
+		            draw_box(mainprogram->masksback[m], -1);
 	            if (mainprogram->masksback[m]->in())
 	            {
 	                draw_box(white, lightblue, mainprogram->masksback[m], -1);
@@ -10173,8 +10268,8 @@ void the_loop() {
                         resetbox->upvtxtoscr();
                         resetbox->tooltiptitle = "Reset bar phase ";
                         resetbox->tooltip = src == 1
-                            ? "Leftclick on the first beat of a bar to set it as the start of the bar (MIDI clock only knows where the bar starts when the sender sends a Start message). Beat switching and loop beatmatching follow it. "
-                            : "Leftclick on the first beat of a bar to set it as the start of the bar (the beat detection finds the tempo, but cannot know where the bar starts). Beat switching and loop beatmatching follow it. ";
+                            ? "Leftclick on the first beat of a bar to set it as the start of the bar (MIDI clock only knows where the bar starts when the sender sends a Start message). The beat nearest to the click is taken, so a click just after the beat still counts. Beat switching and loop beatmatching follow it. "
+                            : "Leftclick on the first beat of a bar to set it as the start of the bar (the beat detection finds the tempo, but cannot know where the bar starts). The beat nearest to the click is taken, so a click just after the beat still counts. Beat switching and loop beatmatching follow it. ";
                         inreset = resetbox->in();  // (after the status box, so this tooltip wins)
                         draw_box(white, inreset ? lightblue : red, resetbox->vtxcoords->x1, resetbox->vtxcoords->y1,
                                  resetbox->vtxcoords->w, resetbox->vtxcoords->h, -1);
@@ -10183,8 +10278,13 @@ void the_loop() {
                     if (inreset) {
                         if (mainprogram->leftmouse && bi.valid) {
                             // (beatpos is raw - origin + the baseline, see get_beat_info())
-                            if (src == 1) mainprogram->midibarorigin += bi.beatpos - 1024.0 * 4.0;
-                            else mainprogram->audiobarorigin += bi.beatpos - 1024.0 * 4.0;
+                            // The bar starts at the beat nearest to the click, not the next one, so a click that
+                            // just misses the beat still picks it.  The synced things jump to where they are with
+                            // that bar start: clicked after the beat, a little past their start; clicked before it,
+                            // just before their end (they restart when the beat comes).
+                            double &origin = (src == 1) ? mainprogram->midibarorigin : mainprogram->audiobarorigin;
+                            double raw = bi.beatpos - 1024.0 * 4.0 + origin;
+                            origin = std::round(raw);
                             mainprogram->beatsyncreset = true;
                         }
                         if (mainprogram->leftmouse) mainprogram->leftmouse = false;
@@ -11318,6 +11418,14 @@ void the_loop() {
 
     if (lay && !mainprogram->selectingparcol) {
         // Handle colorbox
+        // the key colour lives in the blendnode (it is what gets saved, loaded and copied); lay->rgb is only the
+        // working value of a running colour pick
+        bool picking = lay->cwon;
+        if (!picking) {
+            lay->rgb[0] = lay->blendnode->chred;
+            lay->rgb[1] = lay->blendnode->chgreen;
+            lay->rgb[2] = lay->blendnode->chblue;
+        }
         std::vector<float> colvec = {lay->rgb[0], lay->rgb[1], lay->rgb[2], lay->rgb[3]};
         mainprogram->pick_color(lay, lay->colorbox, colvec);
         lay->rgb[0] = colvec[0];
@@ -11355,7 +11463,8 @@ void the_loop() {
         box->acolor[1] = lay->rgb[1];
         box->acolor[2] = lay->rgb[2];
         box->acolor[3] = 1.0f;
-        if (lay->cwon) {
+        // (also on the frame the pick ends: a cancel puts the old colour back)
+        if (picking || lay->cwon) {
             lay->blendnode->chred = lay->rgb[0];
             lay->blendnode->chgreen = lay->rgb[1];
             lay->blendnode->chblue = lay->rgb[2];
@@ -12334,7 +12443,18 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
         crashlog_write(buf);
     }
     crashlog_stack(*ep->ContextRecord);
+    CrashReporter::launch();
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// abort() (failed assert, a library giving up) ends the program without an exception for crash_filter
+static void crash_abort(int) {
+    logtee_flush(200, false);
+    crashlog_write("\n=== CRASH: abort() ===\n");
+    CONTEXT ctx;
+    RtlCaptureContext(&ctx);
+    crashlog_stack(ctx);
+    CrashReporter::launch();
 }
 
 static void crash_terminate() {
@@ -12357,6 +12477,8 @@ static void crash_terminate() {
     CONTEXT ctx;
     RtlCaptureContext(&ctx);
     crashlog_stack(ctx);
+    CrashReporter::launch();
+    signal(SIGABRT, SIG_DFL);   // already logged
     abort();
 }
 
@@ -12398,11 +12520,15 @@ static void install_crash_handlers() {
         snprintf(buf, sizeof(buf), "onnxruntime.dll loaded from: %s\n", ortpath);
         crashlog_write(buf);
     }
+    CrashReporter::install();
     SetUnhandledExceptionFilter(crash_filter);
     std::set_terminate(crash_terminate);
+    signal(SIGABRT, crash_abort);
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine, int nCmdShow) {
+    // started by a crashed instance to report it? (before anything that writes to the log files)
+    if (CrashReporter::runIfRequested(pCmdLine ? pCmdLine : "")) return 0;
     install_crash_handlers();
     char exePath[MAX_PATH];
     GetModuleFileNameA(NULL, exePath, MAX_PATH);
@@ -12411,6 +12537,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
 #endif
 #ifdef POSIX
 int main(int argc, char* argv[]) {
+    // started by a crashed instance to report it? (before anything that writes to the log files)
+    if (CrashReporter::runIfRequested(argc > 2 ? std::string(argv[1]) + " " + argv[2] : std::string())) return 0;
+    CrashReporter::install();
 #endif
     // all program output to console + log file (EWOCvj2.log)
     logtee_start();
@@ -12530,6 +12659,12 @@ int main(int argc, char* argv[]) {
     //atexit(SDL_Quit);
     if (SDL_Init(SDL_INIT_AUDIO) < 0) {
         std::cerr << "SDL could not initialize! SDL_Error: " << SDL_GetError() << std::endl;
+    }
+
+    // newer version on the website? asked here, before any of our windows is in the way of the requester
+    if (Updater::checkAtStartup()) {
+        SDL_Quit();   // the update waits for us to be gone
+        return 0;
     }
 #ifdef USE_GLES
     /* Request OpenGL ES 3.1 context via ANGLE.
@@ -15099,6 +15234,8 @@ int main(int argc, char* argv[]) {
 #endif
             } else if (e.type == SDL_EVENT_MOUSE_WHEEL) {
                 mainprogram->mousewheel = e.wheel.y;
+                // no tooltip popup while (or right after) scrolling with the mousewheel
+                mainprogram->tooltipmilli = 0.0f;
             }
 
             if (e.type == SDL_EVENT_DROP_FILE) {

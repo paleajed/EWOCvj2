@@ -3160,6 +3160,7 @@ void VideoGenRoom::rebuildLoraOptions() {
         this->loraOptionCatalogIndex.push_back(-1);
     }
 
+
     // Online catalog entries - only listed if ComfyUI doesn't already see a local file of the
     // same name (once downloaded, an entry shows up via the local pass above instead)
     for (size_t i = 0; i < this->loraCatalog.size(); i++) {
@@ -3524,7 +3525,7 @@ void VideoGenRoom::handle() {
         }
         else if (mainprogram->renaming == EDIT_PROMPT) {
             // prompt renaming with keyboard
-            this->promptlines = do_text_input_multiple_lines(this->promptBox->vtxcoords->x1 + 0.025f, this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f, 0.00072f, 0.00120f, mainprogram->mx, mainprogram->my, mainprogram->xvtxtoscr(this->promptBox->vtxcoords->w - 0.05f), 0.05f, 10, 0, nullptr);
+            this->promptlines = do_text_input_multiple_lines(this->promptBox->vtxcoords->x1 + 0.025f, this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f, 0.00072f, 0.00120f, mainprogram->mx, mainprogram->my, mainprogram->xvtxtoscr(this->promptBox->vtxcoords->w - 0.05f), 0.05f, 10, 0, nullptr, &this->promptScroll);
             this->promptstr = "";
             for (auto line : this->promptlines) {
                 if (!this->promptstr.empty()) this->promptstr += " ";
@@ -3532,12 +3533,7 @@ void VideoGenRoom::handle() {
             }
         }
         else {
-            int count = 0;
-            for (auto line : this->promptlines) {
-                if (count == 10) break;
-                render_text(line, white, this->promptBox->vtxcoords->x1 + 0.025f, this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f - (0.05f * count), 0.00072f, 0.00120f);
-                count++;
-            }
+            render_scrolled_lines(this->promptlines, this->promptBox, this->promptScroll, 10, this->promptBox->vtxcoords->x1 + 0.025f, this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f, 0.00072f, 0.00120f, 0.05f);
         }
 
     }
@@ -3574,6 +3570,18 @@ void VideoGenRoom::handle() {
     render_text("PREVIEW", white, this->previewBox->vtxcoords->x1,
                 this->previewBox->vtxcoords->y1 + this->previewBox->vtxcoords->h + 0.01f,
                 0.0006f, 0.001f);
+    if (tex != (GLuint)-1 && this->previewBox->in() && mainprogram->menuactivation) {
+        // right-click menu of the preview box (only when it has content)
+        this->menuoptions.clear();
+        std::vector<std::string> opts;
+        opts.push_back("View fullscreen");
+        this->menuoptions.push_back(VGEN_FULLSCREEN);
+        mainprogram->make_menu("videogenmenu", this->videogenmenu, opts);
+        this->videogenmenu->state = 2;
+        this->videogenmenu->menux = mainprogram->mx;
+        this->videogenmenu->menuy = mainprogram->my;
+        mainprogram->menuactivation = false;
+    }
 
     // =====================
     // Draw History Videos
@@ -3767,6 +3775,10 @@ void VideoGenRoom::handle() {
                 this->historyItems.erase(it);
             }
             this->menuitem = nullptr;
+        }
+        else if (this->menuoptions[k] == VGEN_FULLSCREEN) {
+            // drawn by Program::handle_fullscreen(), left by clicking, doubleclicking or ESC
+            mainprogram->fullscreen = FULLSCREEN_GENPREVIEW;
         }
         else if (this->menuoptions[k] == VGEN_CLEARIMAGE) {
             switch (this->menuboxnr) {
@@ -5915,22 +5927,19 @@ void VideoGenRoom::handleMsrPromptBoxes(bool enhanceBusy) {
         std::vector<std::string>& lines = scene ? this->promptlines : this->msrDescLines[k - 1];
         std::string& str = scene ? this->promptstr : this->msrDescStr[k - 1];
 
+        int &scroll = scene ? this->promptScroll : this->msrDescScroll[k - 1];
+
         if (k == editing && mainprogram->renaming != EDIT_NONE) {
             lines = do_text_input_multiple_lines(tx, ty, sx, sy, mainprogram->mx, mainprogram->my,
                                                   mainprogram->xvtxtoscr(b->vtxcoords->w - 0.03f),
-                                                  lineH, maxLines, 0, nullptr);
+                                                  lineH, maxLines, 0, nullptr, &scroll);
             str = "";
             for (const auto& line : lines) {
                 if (!str.empty()) str += " ";
                 str += line;
             }
         } else {
-            int count = 0;
-            for (const auto& line : lines) {
-                if (count == maxLines) break;
-                render_text(line, white, tx, ty - lineH * count, sx, sy);
-                count++;
-            }
+            render_scrolled_lines(lines, b, scroll, maxLines, tx, ty, sx, sy, lineH);
         }
     }
 }

@@ -301,16 +301,26 @@ void LayerWarpData::set_steps(int newnx, int newny) {
     touch();
 }
 
-void LayerWarpData::build_mesh(float sc, float ox, float oy) {
+void LayerWarpData::build_mesh(float sc, float ox, float oy, float ax, float ay, bool screen) {
     resolve();
+    tscreen = screen;
     tsc = sc;
     tox = ox;
     toy = oy;
+    tax = ax;
+    tay = ay;
     int T = std::clamp(128 / std::max(nx, ny), 3, 12);
     int gw = nx * T + 1;
     int gh = ny * T + 1;
     verts.resize((size_t) gw * gh * 4);
     float *vp = verts.data();
+    std::vector<float> pts((size_t) gw * gh * 2);   // the network positions of the vertices
+    // screen: the source is the finished frame, with shift and scale already applied: it is sampled where the layer shows
+    // the point (s, t) of the unwarped image, so an unmoved network changes nothing
+    auto srcuv = [&](float s, float t, float &u_, float &v_) {
+        u_ = 0.5f + 0.5f * (sc * ax * (2.0f * s - 1.0f) + ox);
+        v_ = 0.5f - 0.5f * (sc * ay * (2.0f * t - 1.0f) + oy);
+    };
     for (int b = 0; b < gh; b++) {
         int j = std::min(b / T, ny - 1);
         float v = (float) (b - j * T) / (float) T;
@@ -322,14 +332,64 @@ void LayerWarpData::build_mesh(float sc, float ox, float oy) {
             float p[2];
             eval_cell(i, j, u, v, p);
             // world (y up on screen) -> layer fbo space (y flipped), source texture is stored flipped as well
-            *vp++ = sc * p[0] + ox;
-            *vp++ = -(sc * p[1] + oy);
-            *vp++ = s;
-            *vp++ = 1.0f - t;
+            // (the network spans the image, which fills ax, ay of the frame: letterbox bars are not part of it)
+            *vp++ = sc * ax * p[0] + ox;
+            *vp++ = -(sc * ay * p[1] + oy);
+            if (screen) {
+                srcuv(s, t, vp[0], vp[1]);
+                vp += 2;
+            }
+            else {
+                *vp++ = 0.5f + ax * (s - 0.5f);
+                *vp++ = 0.5f + ay * ((1.0f - t) - 0.5f);
+            }
+            pts[((size_t) b * gw + a) * 2] = p[0];
+            pts[((size_t) b * gw + a) * 2 + 1] = p[1];
         }
     }
     idx.clear();
-    idx.reserve((size_t) (gw - 1) * (gh - 1) * 6);
+    idx.reserve((size_t) (gw + 1) * (gh + 1) * 6);
+    if (screen) {
+        // a MIRROR can put content outside the image's rectangle: a ring around the network, reaching to the edges of the
+        // frame, carries it along with the nearest point of the network's edge (drawn first, under the network itself)
+        const float isx = 1.0f / std::max(sc * ax, 0.001f), isy = 1.0f / std::max(sc * ay, 0.001f);
+        const float slo = std::min(0.0f, ((-1.0f - ox) * isx + 1.0f) * 0.5f);
+        const float shi = std::max(1.0f, ((1.0f - ox) * isx + 1.0f) * 0.5f);
+        const float tlo = std::min(0.0f, ((-1.0f - oy) * isy + 1.0f) * 0.5f);
+        const float thi = std::max(1.0f, ((1.0f - oy) * isy + 1.0f) * 0.5f);
+        const int lw = gw + 2, lh = gh + 2;   // the lattice including the ring
+        std::vector<unsigned int> lat((size_t) lw * lh);
+        for (int b = 0; b < lh; b++) {
+            for (int a = 0; a < lw; a++) {
+                const int ca = std::clamp(a - 1, 0, gw - 1), cb = std::clamp(b - 1, 0, gh - 1);
+                const size_t core = (size_t) cb * gw + ca;
+                if (a > 0 && a < lw - 1 && b > 0 && b < lh - 1) {
+                    lat[(size_t) b * lw + a] = (unsigned int) core;
+                    continue;
+                }
+                const float cs = (float) ca / (float) (nx * T), ct = (float) cb / (float) (ny * T);
+                const float s = a == 0 ? slo : (a == lw - 1 ? shi : cs);
+                const float t = b == 0 ? tlo : (b == lh - 1 ? thi : ct);
+                const float px = pts[core * 2] + 2.0f * (s - cs), py = pts[core * 2 + 1] + 2.0f * (t - ct);
+                float uu, vv;
+                srcuv(s, t, uu, vv);
+                lat[(size_t) b * lw + a] = (unsigned int) (verts.size() / 4);
+                verts.push_back(sc * ax * px + ox);
+                verts.push_back(-(sc * ay * py + oy));
+                verts.push_back(uu);
+                verts.push_back(vv);
+            }
+        }
+        for (int b = 0; b < lh - 1; b++) {
+            for (int a = 0; a < lw - 1; a++) {
+                if (a > 0 && a < lw - 2 && b > 0 && b < lh - 2) continue;   // (a cell of the network itself)
+                const unsigned int i0 = lat[(size_t) b * lw + a], i1 = lat[(size_t) b * lw + a + 1];
+                const unsigned int i2 = lat[(size_t) (b + 1) * lw + a], i3 = lat[(size_t) (b + 1) * lw + a + 1];
+                idx.push_back(i0); idx.push_back(i1); idx.push_back(i2);
+                idx.push_back(i1); idx.push_back(i3); idx.push_back(i2);
+            }
+        }
+    }
     for (int b = 0; b < gh - 1; b++) {
         for (int a = 0; a < gw - 1; a++) {
             unsigned int i0 = b * gw + a, i1 = i0 + 1, i2 = i0 + gw, i3 = i2 + 1;
@@ -560,6 +620,14 @@ void LayerWarpData::read_knots(std::istream &r) {
 // The shift/scale of a layer as a transform of warp space (the layer, aspect corrected, filling the frame at
 // [-1,1]) to world space.  Derived from the texture coordinate mapping of the layer's last pass (see onestepfrom()):
 // shift 'sx' moves the content by 24 * sx * xs, scale scales it about the frame centre.
+bool layerwarp_screenspace(Layer *lay) {
+    if (lay->warp.pre) return false;
+    for (auto eff : lay->effects[0]) {
+        if (eff->type == MIRROR && eff->onoffbutton->value) return true;
+    }
+    return false;
+}
+
 WarpXf layerwarp_xf(Layer *lay) {
     WarpXf xf;
     bool effectspresent = false;
@@ -572,12 +640,32 @@ WarpXf layerwarp_xf(Layer *lay) {
     bool isf = lay->isfsourcenr != -1 || lay->compsourcenr != -1;
     float xs = (isf || lay->xss <= 0.001f) ? 1.0f : lay->xss;
     float ys = (isf || lay->yss <= 0.001f) ? 1.0f : lay->yss;
-    float sy = lay->shifty->value;
+    float sy = lay->render_shifty();
     if (isf && !effectspresent) sy = -sy;
-    xf.sc = lay->scale->value;
-    xf.ox = 24.0f * lay->shiftx->value * xs;
+    xf.sc = lay->render_scale();
+    xf.ox = 24.0f * lay->render_shiftx() * xs;
     xf.oy = -24.0f * sy * ys;   // (world y is up on screen, the shift is in texture space)
+    xf.ax = xs;
+    xf.ay = ys;
     return xf;
+}
+
+// the transform the editor shows a layer's network with: only the image's extents in the frame, no shift or scale
+static WarpXf editor_xf(Layer *lay) {
+    WarpXf xf = layerwarp_xf(lay);
+    xf.sc = 1.0f;
+    xf.ox = xf.oy = 0.0f;
+    return xf;
+}
+
+void layerwarp_note_render(Layer *lay) {
+    WarpXf xf = layerwarp_xf(lay);
+    LayerWarpData &w = lay->warp;
+    w.rsc = xf.sc;
+    w.rox = xf.ox;
+    w.roy = xf.oy;
+    w.rax = xf.ax;
+    w.ray = xf.ay;
 }
 
 bool layerwarp_pass(Layer *lay, unsigned int src, bool stage, unsigned int &outtex, unsigned int &outfbo, bool noxf) {
@@ -622,10 +710,26 @@ bool layerwarp_pass(Layer *lay, unsigned int src, bool stage, unsigned int &outt
     }
     const bool feathered = w.feather > 0.0f;
     if (feathered && (w.tex2 == (unsigned int) -1 || w.fbo2 == (unsigned int) -1)) make_target(w.tex2, w.fbo2);
-    WarpXf xf;
-    if (!noxf) xf = layerwarp_xf(lay);
-    if (w.dirty || w.vao == 0 || xf.sc != w.tsc || xf.ox != w.tox || xf.oy != w.toy) {
-        w.build_mesh(xf.sc, xf.ox, xf.oy);
+    WarpXf xf = layerwarp_xf(lay);
+    if (noxf) {
+        xf.sc = 1.0f;
+        xf.ox = xf.oy = 0.0f;
+    }
+    if (w.pre) {
+        for (auto eff : lay->effects[0]) {
+            if (!eff->onoffbutton->value) continue;
+            // PRE with effects: the source still fills the whole frame (the last effect applies the aspect ratio, to the
+            // shift as well), so the mesh must not
+            xf.ox /= xf.ax;
+            xf.oy /= xf.ay;
+            xf.ax = xf.ay = 1.0f;
+            break;
+        }
+    }
+    const bool screen = layerwarp_screenspace(lay);
+    if (w.dirty || w.vao == 0 || xf.sc != w.tsc || xf.ox != w.tox || xf.oy != w.toy || xf.ax != w.tax || xf.ay != w.tay ||
+        screen != w.tscreen) {
+        w.build_mesh(xf.sc, xf.ox, xf.oy, xf.ax, xf.ay, screen);
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, w.fbo);
@@ -714,12 +818,13 @@ struct WarpUI {
     Boxx *pastebox = nullptr;
     Boxx *prebox = nullptr;                // PRE / POST: warp before or after the layer's effects and masks
     Boxx *postbox = nullptr;
-    Param *scale = nullptr;                // stand-in for Layer::scale (its own range is far too wide for a slider)
-    float lastscale = 1.0f;
     Param *feather = nullptr;
     float lastfeather = 0.0f;
     float zoom = 1.0f;
     float panx = 0.0f, pany = 0.0f;        // world point shown at the centre of the canvas
+    bool panning = false;                  // middle mouse drag
+    bool prevmid = false;
+    float panlastx = 0.0f, panlasty = 0.0f;
     std::vector<Layer *> order;           // back ... front (front = current layer)
     std::vector<WarpSnap> snaps;
     std::set<int> sel;
@@ -882,10 +987,6 @@ void init_ui() {
     wui.kty->box->tooltiptitle = "Knot type Y ";
     wui.kty->box->tooltip = "Type of the selected knot(s) in the vertical direction: Smooth (no handles), Constant, Fluid (mirrored handles) or Broken (independent handles). ";
 
-    wui.scale = mk("Scale", 1.0f, 0.05f, 4.0f);
-    wui.scale->sliding = true;
-    wui.scale->box->tooltiptitle = "Scale ";
-    wui.scale->box->tooltip = "Scale of the current layer. ";
     wui.feather = mk("Feather", 0.0f, 0.0f, 100.0f);
     wui.feather->sliding = true;
     wui.feather->box->tooltiptitle = "Feather ";
@@ -964,23 +1065,18 @@ Outline layer_outline(Layer *l) {
     if (l->warp.active) {
         o.warped = true;
         l->warp.resolve();
-        WarpXf xf = layerwarp_xf(l);
+        const WarpXf xf = editor_xf(l);   // (the editor ignores the layer's shift and scale: the network sits on the image)
         const WarpKnot *ks[4] = {&l->warp.K(0, 0), &l->warp.K(l->warp.nx, 0),
                                  &l->warp.K(l->warp.nx, l->warp.ny), &l->warp.K(0, l->warp.ny)};
         for (int c = 0; c < 4; c++) {
-            o.c[c][0] = xf.sc * ks[c]->x + xf.ox;
-            o.c[c][1] = xf.sc * ks[c]->y + xf.oy;
+            o.c[c][0] = xf.ax * ks[c]->x;
+            o.c[c][1] = xf.ay * ks[c]->y;
         }
         o.xmin = std::min(o.c[0][0], o.c[3][0]); o.xmax = std::max(o.c[1][0], o.c[2][0]);
         o.ymin = std::min(o.c[0][1], o.c[1][1]); o.ymax = std::max(o.c[2][1], o.c[3][1]);
     } else {
-        float xs = l->xss > 0.001f ? l->xss : 1.0f;
-        float ys = l->yss > 0.001f ? l->yss : 1.0f;
-        float sc = l->scale->value;
-        float ccx = 24.0f * l->shiftx->value * xs;
-        float ccy = -24.0f * l->shifty->value * ys;
-        o.xmin = ccx - xs * sc; o.xmax = ccx + xs * sc;
-        o.ymin = ccy - ys * sc; o.ymax = ccy + ys * sc;
+        o.xmin = -1.0f; o.xmax = 1.0f;
+        o.ymin = -1.0f; o.ymax = 1.0f;
         o.c[0][0] = o.xmin; o.c[0][1] = o.ymin;
         o.c[1][0] = o.xmax; o.c[1][1] = o.ymin;
         o.c[2][0] = o.xmax; o.c[2][1] = o.ymax;
@@ -1070,26 +1166,44 @@ void compute_geometry() {
     wui.cy = wui.by + h * 0.5f - wui.pany * wui.hy;
 }
 
-// zoom and pan so that all knots of the layers in the session are inside the canvas
+// zoom and pan so that the whole network (knots and the curves between them: a fluid knot's curve bulges out of the frame
+// while its knot sits on it) of the layers in the session is inside the canvas
 void fit_view() {
     wui.zoom = 1.0f;
     wui.panx = wui.pany = 0.0f;
     float x0 = -1.0f, x1 = 1.0f, y0 = -1.0f, y1 = 1.0f;
-    bool outside = false;
+    auto add = [&](float x, float y) {
+        x0 = std::min(x0, x); x1 = std::max(x1, x);
+        y0 = std::min(y0, y); y1 = std::max(y1, y);
+    };
     for (Layer *l : wui.order) {
-        if (!l->warp.active) continue;
-        WarpXf xf = layerwarp_xf(l);
-        for (const WarpKnot &k : l->warp.knots) {
-            float kx = xf.sc * k.x + xf.ox, ky = xf.sc * k.y + xf.oy;
-            if (kx < -1.0f || kx > 1.0f || ky < -1.0f || ky > 1.0f) outside = true;
-            x0 = std::min(x0, kx); x1 = std::max(x1, kx);
-            y0 = std::min(y0, ky); y1 = std::max(y1, ky);
+        LayerWarpData &W = l->warp;
+        const WarpXf xf = editor_xf(l);   // (the editor ignores the layer's shift and scale)
+        if (!W.active) continue;
+        W.resolve();
+        const int N = 16;
+        float p[2];
+        for (int j = 0; j <= W.ny; j++) {
+            for (int i = 0; i < W.nx; i++) {
+                for (int n = 0; n <= N; n++) {
+                    W.row_seg(i, j, (float) n / N, p);
+                    add(xf.ax * p[0], xf.ay * p[1]);
+                }
+            }
+        }
+        for (int i = 0; i <= W.nx; i++) {
+            for (int j = 0; j < W.ny; j++) {
+                for (int n = 0; n <= N; n++) {
+                    W.col_seg(i, j, (float) n / N, p);
+                    add(xf.ax * p[0], xf.ay * p[1]);
+                }
+            }
         }
     }
-    if (!outside) return;
+    // (always a bit inset: the knots on the frame's edges don't sit on the border of the view)
     const float margin = 1.06f;
     float ex = (x1 - x0) * 0.5f * margin, ey = (y1 - y0) * 0.5f * margin;
-    wui.zoom = std::clamp(1.0f / std::max(ex, ey), 0.2f, 1.0f);
+    wui.zoom = std::clamp(1.0f / std::max(ex, ey), 0.05f, 1.0f);
     wui.panx = (x0 + x1) * 0.5f;
     wui.pany = (y0 + y1) * 0.5f;
 }
@@ -1185,7 +1299,7 @@ void layerwarp_redo() {
 bool layerwarp_isparam(Param *p) {
     if (!wui.inited || !p) return false;
     return p == wui.gridx || p == wui.gridy || p == wui.xsteps || p == wui.ysteps || p == wui.ktx || p == wui.kty ||
-           p == wui.scale || p == wui.feather;
+           p == wui.feather;
 }
 
 void layerwarp_enter() {
@@ -1218,6 +1332,20 @@ void layerwarp_leave() {
     g_wundopos = 0;
 }
 
+void layerwarp_forget(Layer *lay) {
+    wui.order.erase(std::remove(wui.order.begin(), wui.order.end(), lay), wui.order.end());
+    wui.snaps.erase(std::remove_if(wui.snaps.begin(), wui.snaps.end(),
+                                   [lay](const WarpSnap &s) { return s.lay == lay; }), wui.snaps.end());
+    for (auto &st : g_wundo) {
+        st.erase(std::remove_if(st.begin(), st.end(), [lay](const WarpUndoEntry &e) { return e.lay == lay; }), st.end());
+    }
+    if (wui.sellayer == lay) {
+        wui.sellayer = nullptr;
+        wui.sel.clear();
+        wui.mode = WM_NONE;
+    }
+}
+
 void layerwarp_cancel() {
     for (auto &s : wui.snaps) {
         s.lay->warp.copy_data_from(s.data);
@@ -1239,10 +1367,11 @@ void layerwarp_ui() {
     compute_geometry();
     LayerWarpData &W = cur->warp;
 
-    // the network lives in layer (warp) space; the layer's shift and scale place it in the world
-    WarpXf X = layerwarp_xf(cur);
-    auto L2W = [&](float lx, float ly, float &wx, float &wy) { wx = X.sc * lx + X.ox; wy = X.sc * ly + X.oy; };
-    auto W2L = [&](float wx, float wy, float &lx, float &ly) { lx = (wx - X.ox) / X.sc; ly = (wy - X.oy) / X.sc; };
+    // the network lives in layer (warp) space, on the edges of the frame; the editor ignores the layer's shift and scale
+    // (they are applied to the warped result)
+    const WarpXf X = editor_xf(cur);   // (the image spans ax, ay of the frame)
+    auto L2W = [&](float lx, float ly, float &wx, float &wy) { wx = X.ax * lx; wy = X.ay * ly; };
+    auto W2L = [&](float wx, float wy, float &lx, float &ly) { lx = wx / X.ax; ly = wy / X.ay; };
 
     // mouse
     float mnx = mainprogram->xscrtovtx((float) mainprogram->mx) - 1.0f;
@@ -1254,9 +1383,9 @@ void layerwarp_ui() {
     // control panel geometry
     float panelw = 0.156f, rowh = 0.078f;
     float px0 = wui.bx - panelw - 0.01f;   // (outside the left edge of the canvas)
-    float ptop = wui.cy + rowh * 6.0f;   // (the 12 rows centred on the left edge)
-    Param *plist[8] = {wui.gridx, wui.gridy, wui.xsteps, wui.ysteps, wui.ktx, wui.kty, wui.scale, wui.feather};
-    for (int n = 0; n < 8; n++) {
+    float ptop = wui.by + wui.bh * 0.5f + rowh * 5.5f;   // (the 11 rows centred on the left edge; not moved by the pan)
+    Param *plist[7] = {wui.gridx, wui.gridy, wui.xsteps, wui.ysteps, wui.ktx, wui.kty, wui.feather};
+    for (int n = 0; n < 7; n++) {
         Boxx *b = plist[n]->box;
         b->vtxcoords->x1 = px0;
         b->vtxcoords->y1 = ptop - rowh * (n + 1) + 0.004f;
@@ -1265,14 +1394,14 @@ void layerwarp_ui() {
         b->upvtxtoscr();
     }
     wui.cancelbox->vtxcoords->x1 = px0;
-    wui.cancelbox->vtxcoords->y1 = ptop - rowh * 12 + 0.004f;
+    wui.cancelbox->vtxcoords->y1 = ptop - rowh * 11 + 0.004f;
     wui.cancelbox->vtxcoords->w = panelw;
     wui.cancelbox->vtxcoords->h = 0.07f;
     wui.cancelbox->upvtxtoscr();
     Boxx *cpboxes[2] = {wui.copybox, wui.pastebox};
     for (int n = 0; n < 2; n++) {
         cpboxes[n]->vtxcoords->x1 = px0;
-        cpboxes[n]->vtxcoords->y1 = ptop - rowh * (10 + n) + 0.004f;
+        cpboxes[n]->vtxcoords->y1 = ptop - rowh * (9 + n) + 0.004f;
         cpboxes[n]->vtxcoords->w = panelw;
         cpboxes[n]->vtxcoords->h = 0.07f;
         cpboxes[n]->upvtxtoscr();
@@ -1282,11 +1411,11 @@ void layerwarp_ui() {
     for (int n = 0; n < 2; n++) {
         ppboxes[n]->vtxcoords->w = (panelw - 0.006f) * 0.5f;
         ppboxes[n]->vtxcoords->x1 = px0 + n * (ppboxes[n]->vtxcoords->w + 0.006f);
-        ppboxes[n]->vtxcoords->y1 = ptop - rowh * 9 + 0.004f;
+        ppboxes[n]->vtxcoords->y1 = ptop - rowh * 8 + 0.004f;
         ppboxes[n]->vtxcoords->h = 0.07f;
         ppboxes[n]->upvtxtoscr();
     }
-    float panel_x0 = px0 - 0.005f, panel_x1 = px0 + panelw + 0.005f, panel_y0 = ptop - rowh * 12 - 0.005f;
+    float panel_x0 = px0 - 0.005f, panel_x1 = px0 + panelw + 0.005f, panel_y0 = ptop - rowh * 11 - 0.005f;
     bool inpanel = mnx >= panel_x0 && mnx <= panel_x1 && mny >= panel_y0 && mny <= wui.by + wui.bh;
     bool incanvas = in_canvas(mnx, mny);
     // knots on the canvas edge stick out of it: they stay clickable a little outside
@@ -1317,10 +1446,6 @@ void layerwarp_ui() {
         wui.lastxs = W.nx;
         wui.lastys = W.ny;
     }
-    if (!editing(wui.scale)) {
-        wui.scale->value = std::clamp(cur->scale->value, wui.scale->range[0], wui.scale->range[1]);
-        wui.lastscale = wui.scale->value;
-    }
     if (!editing(wui.feather)) {
         wui.feather->value = W.feather;
         wui.lastfeather = wui.feather->value;
@@ -1343,11 +1468,37 @@ void layerwarp_ui() {
     float pxw = wui.hx * glob->w * 0.5f;   // pixels per world unit (x)
 
     if (incanvas && !inpanel && mainprogram->mousewheel != 0.0f && nomenu) {
-        wui.zoom = std::clamp(wui.zoom * (1.0f + 0.1f * mainprogram->mousewheel), 0.2f, 1.0f);
-        if (wui.zoom > 0.999f) wui.panx = wui.pany = 0.0f;
+        wui.zoom = std::clamp(wui.zoom * (1.0f + 0.1f * mainprogram->mousewheel), 0.05f, 1.0f);
         mainprogram->mousewheel = 0.0f;
         compute_geometry();
         n2w(mnx, mny, mwx, mwy);
+    }
+
+    // middle mouse drag pans the view, at any zoom (mainprogram->middlemousedown is only true on the frame of the press)
+    const bool midheld = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MMASK) != 0;
+    const bool midpressed = midheld && !wui.prevmid;
+    wui.prevmid = midheld;
+    if (!midheld) {
+        wui.panning = false;
+    }
+    else if (nomenu) {
+        if (midpressed && incanvas && !inpanel && wui.mode == WM_NONE) {
+            wui.panning = true;
+            wui.panlastx = mpx;
+            wui.panlasty = mpy;
+        }
+        if (wui.panning) {
+            // (the content follows the mouse: the point shown at the centre moves the other way)
+            wui.panx -= (mpx - wui.panlastx) * 2.0f / glob->w / wui.hx;
+            wui.pany += (mpy - wui.panlasty) * 2.0f / glob->h / wui.hy;
+            const float lim = 1.0f / wui.zoom + 1.0f;
+            wui.panx = std::clamp(wui.panx, -lim, lim);
+            wui.pany = std::clamp(wui.pany, -lim, lim);
+            wui.panlastx = mpx;
+            wui.panlasty = mpy;
+            compute_geometry();
+            n2w(mnx, mny, mwx, mwy);
+        }
     }
 
     if (wui.mode == WM_NONE && pressed && inext && !inpanel && nomenu) {
@@ -1436,8 +1587,8 @@ void layerwarp_ui() {
                     for (int n = 1; n <= N; n++) {
                         float p[2];
                         W.row_seg(i, j, (float) n / N, p);
-                        float d = seg_dist_px(mpx, mpy, X.sc * prev[0] + X.ox, X.sc * prev[1] + X.oy,
-                                              X.sc * p[0] + X.ox, X.sc * p[1] + X.oy);
+                        float d = seg_dist_px(mpx, mpy, X.ax * prev[0], X.ay * prev[1],
+                                              X.ax * p[0], X.ay * p[1]);
                         if (d < bestd) { bestd = d; bdir = 0; bidx = j; }
                         prev[0] = p[0]; prev[1] = p[1];
                     }
@@ -1450,8 +1601,8 @@ void layerwarp_ui() {
                     for (int n = 1; n <= N; n++) {
                         float p[2];
                         W.col_seg(i, j, (float) n / N, p);
-                        float d = seg_dist_px(mpx, mpy, X.sc * prev[0] + X.ox, X.sc * prev[1] + X.oy,
-                                              X.sc * p[0] + X.ox, X.sc * p[1] + X.oy);
+                        float d = seg_dist_px(mpx, mpy, X.ax * prev[0], X.ay * prev[1],
+                                              X.ax * p[0], X.ay * p[1]);
                         if (d < bestd) { bestd = d; bdir = 1; bidx = i; }
                         prev[0] = p[0]; prev[1] = p[1];
                     }
@@ -1547,8 +1698,8 @@ void layerwarp_ui() {
                 if (ddx != 0.0f || ddy != 0.0f) {
                     for (int k : wui.dragknots) {
                         // (world delta -> layer space)
-                        W.knots[k].x += ddx / X.sc;
-                        W.knots[k].y += ddy / X.sc;
+                        W.knots[k].x += ddx / X.ax;
+                        W.knots[k].y += ddy / X.ay;
                     }
                     wui.anchorx = tx;
                     wui.anchory = ty;
@@ -1616,19 +1767,44 @@ void layerwarp_ui() {
 
         // layers: background ones at 30%, current at 70%
         float rx = wui.cx - wui.hx, ry = wui.cy - wui.hy, rw = wui.hx * 2.0f, rh = wui.hy * 2.0f;
+        // (clipped to the canvas: a panned or zoomed layer reaches over its edges)
+        const GLboolean wasscissor = glIsEnabled(GL_SCISSOR_TEST);
+        GLint oldscissor[4];
+        glGetIntegerv(GL_SCISSOR_BOX, oldscissor);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor((GLint) std::floor((wui.bx + 1.0f) * 0.5f * glob->w), (GLint) std::floor((wui.by + 1.0f) * 0.5f * glob->h),
+                  (GLsizei) std::ceil(wui.bw * 0.5f * glob->w), (GLsizei) std::ceil(wui.bh * 0.5f * glob->h));
         for (Layer *l : wui.order) {
             if (!l->node || !l->node->vidbox) continue;
             GLuint t = l->node->vidbox->tex;
             if (t == (GLuint) -1) continue;
             float op = (l == cur) ? 0.5f : 0.35f;
-            draw_direct(nullptr, g_transp, rx, ry, rw, rh, 0.0f, 0.0f, 1.0f, op, 0, t, glob->w, glob->h, false, false);
+            // (the layer's texture is the output frame with the layer's shift and scale applied: it is drawn in the editor's
+            // space, where the network sits on the unscaled image, so the frame becomes the cutout of the image that the
+            // output shows.  The transform is the one the texture was rendered with, not the current one: no lag while
+            // the shift or scale is being changed)
+            const LayerWarpData &lw = l->warp;
+            const float isc = 1.0f / std::max(lw.rsc, 0.001f);
+            float lrx = wui.cx + (-lw.rox - 1.0f) * isc * wui.hx, lry = wui.cy + (-lw.roy - 1.0f) * isc * wui.hy;
+            float lrw = rw * isc, lrh = rh * isc;
+            draw_direct(nullptr, g_transp, lrx, lry, lrw, lrh, 0.0f, 0.0f, 1.0f, op, 0, t, glob->w, glob->h, false, false);
         }
-        // mix area border when zoomed out
-        if (wui.zoom < 0.999f) {
-            wline(g_whitebox, -1.0f, -1.0f, 1.0f, -1.0f, true);
-            wline(g_whitebox, 1.0f, -1.0f, 1.0f, 1.0f, true);
-            wline(g_whitebox, 1.0f, 1.0f, -1.0f, 1.0f, true);
-            wline(g_whitebox, -1.0f, 1.0f, -1.0f, -1.0f, true);
+        glScissor(oldscissor[0], oldscissor[1], oldscissor[2], oldscissor[3]);
+        if (!wasscissor) glDisable(GL_SCISSOR_TEST);
+        // the output frame (the cutout of the current layer's image that the mix shows): a border when it isn't the canvas
+        {
+            const LayerWarpData &cw = cur->warp;
+            const float isc = 1.0f / std::max(cw.rsc, 0.001f);
+            const float fx0 = (-1.0f - cw.rox) * isc, fx1 = (1.0f - cw.rox) * isc;
+            const float fy0 = (-1.0f - cw.roy) * isc, fy1 = (1.0f - cw.roy) * isc;
+            const bool framed = std::fabs(fx0 + 1.0f) > 0.001f || std::fabs(fx1 - 1.0f) > 0.001f ||
+                                std::fabs(fy0 + 1.0f) > 0.001f || std::fabs(fy1 - 1.0f) > 0.001f;
+            if (framed || wui.zoom < 0.999f || wui.panx != 0.0f || wui.pany != 0.0f) {
+                wline(g_whitebox, fx0, fy0, fx1, fy0, true);
+                wline(g_whitebox, fx1, fy0, fx1, fy1, true);
+                wline(g_whitebox, fx1, fy1, fx0, fy1, true);
+                wline(g_whitebox, fx0, fy1, fx0, fy0, true);
+            }
         }
     }
     mainprogram->directmode = false;
@@ -1644,7 +1820,7 @@ void layerwarp_ui() {
                 // outer edges of the warped network
                 LayerWarpData &lw = l->warp;
                 lw.resolve();
-                WarpXf lxf = layerwarp_xf(l);
+                const WarpXf lxf = editor_xf(l);
                 int N = samples_per_seg(lw);
                 auto edge = [&](int dir, int idx) {
                     int segs = dir == 0 ? lw.nx : lw.ny;
@@ -1655,8 +1831,8 @@ void layerwarp_ui() {
                             float p[2];
                             if (dir == 0) lw.row_seg(sg, idx, (float) n / N, p);
                             else lw.col_seg(idx, sg, (float) n / N, p);
-                            p[0] = lxf.sc * p[0] + lxf.ox;
-                            p[1] = lxf.sc * p[1] + lxf.oy;
+                            p[0] = lxf.ax * p[0];
+                            p[1] = lxf.ay * p[1];
                             if (havep) {
                                 wline(g_bgcol, prev[0], prev[1], p[0], p[1]);
                                 wline(g_bgcol, prev[0] + 0.002f, prev[1], p[0] + 0.002f, p[1]);
@@ -1712,8 +1888,8 @@ void layerwarp_ui() {
                         for (int n = 1; n <= N; n++) {
                             float p[2];
                             W.row_seg(i, j, (float) n / N, p);
-                            float d = seg_dist_px(mpx, mpy, X.sc * prev[0] + X.ox, X.sc * prev[1] + X.oy,
-                                                  X.sc * p[0] + X.ox, X.sc * p[1] + X.oy);
+                            float d = seg_dist_px(mpx, mpy, X.ax * prev[0], X.ay * prev[1],
+                                                  X.ax * p[0], X.ay * p[1]);
                             if (d < bestd) { bestd = d; hdir = 0; hidx = j; }
                             prev[0] = p[0]; prev[1] = p[1];
                         }
@@ -1726,8 +1902,8 @@ void layerwarp_ui() {
                         for (int n = 1; n <= N; n++) {
                             float p[2];
                             W.col_seg(i, j, (float) n / N, p);
-                            float d = seg_dist_px(mpx, mpy, X.sc * prev[0] + X.ox, X.sc * prev[1] + X.oy,
-                                                  X.sc * p[0] + X.ox, X.sc * p[1] + X.oy);
+                            float d = seg_dist_px(mpx, mpy, X.ax * prev[0], X.ay * prev[1],
+                                                  X.ax * p[0], X.ay * p[1]);
                             if (d < bestd) { bestd = d; hdir = 1; hidx = i; }
                             prev[0] = p[0]; prev[1] = p[1];
                         }
@@ -1743,7 +1919,7 @@ void layerwarp_ui() {
                 for (int n = 1; n <= N; n++) {
                     float p[2];
                     W.row_seg(i, j, (float) n / N, p);
-                    wline((hdir == 0 && hidx == j) ? g_lightblue : g_netcol, X.sc * prev[0] + X.ox, X.sc * prev[1] + X.oy, X.sc * p[0] + X.ox, X.sc * p[1] + X.oy);
+                    wline((hdir == 0 && hidx == j) ? g_lightblue : g_netcol, X.ax * prev[0], X.ay * prev[1], X.ax * p[0], X.ay * p[1]);
                     prev[0] = p[0]; prev[1] = p[1];
                 }
             }
@@ -1755,7 +1931,7 @@ void layerwarp_ui() {
                 for (int n = 1; n <= N; n++) {
                     float p[2];
                     W.col_seg(i, j, (float) n / N, p);
-                    wline((hdir == 1 && hidx == i) ? g_lightblue : g_netcol, X.sc * prev[0] + X.ox, X.sc * prev[1] + X.oy, X.sc * p[0] + X.ox, X.sc * p[1] + X.oy);
+                    wline((hdir == 1 && hidx == i) ? g_lightblue : g_netcol, X.ax * prev[0], X.ay * prev[1], X.ax * p[0], X.ay * p[1]);
                     prev[0] = p[0]; prev[1] = p[1];
                 }
             }
@@ -1829,7 +2005,7 @@ void layerwarp_ui() {
     }
 
     // ---- control panel ----
-    for (int n = 0; n < 8; n++) plist[n]->handle();
+    for (int n = 0; n < 7; n++) plist[n]->handle();
     {
         // PRE / POST: exactly one is on (POST is the default)
         float offcol[4] = {0.15f, 0.15f, 0.15f, 1.0f};
@@ -1892,14 +2068,6 @@ void layerwarp_ui() {
     }
 
     // apply changes from the params
-    if (std::fabs(wui.scale->value - wui.lastscale) > 1e-6f) {
-        float ratio = wui.scale->value / cur->scale->value;
-        cur->scale->value = wui.scale->value;
-        cur->shiftx->value *= ratio;
-        cur->shifty->value *= ratio;
-        wui.lastscale = wui.scale->value;
-        mark_changed(cur);
-    }
     {
         const float fv = std::round(std::clamp(wui.feather->value, 0.0f, 100.0f) * 10.0f) / 10.0f;
         if (std::fabs(fv - wui.lastfeather) > 1e-4f) {
@@ -1917,7 +2085,7 @@ void layerwarp_ui() {
     }
 
     // warp undo: one step per finished operation (not while dragging or while a param is being edited)
-    bool paramediting = editing(wui.scale) || editing(wui.feather) || editing(wui.xsteps) || editing(wui.ysteps) || editing(wui.ktx) ||
+    bool paramediting = editing(wui.feather) || editing(wui.xsteps) || editing(wui.ysteps) || editing(wui.ktx) ||
                         editing(wui.kty) || editing(wui.gridx) || editing(wui.gridy);
     if (g_warpdirty && wui.mode == WM_NONE && !paramediting && !mainprogram->menuondisplay) {
         undo_push();

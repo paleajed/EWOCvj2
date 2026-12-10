@@ -204,21 +204,10 @@ void MidiElement::register_midi() {
     // register a MIDIlearn setup to belong to a button or a parameter
     this->midiport = canonical_midiport(this->midiport);  // device names saved by older versions
     if (this->midiport == "") return;
+    mainmix->unlink_midi_target(!mainprogram->prevmodus, this);
     registered_midi &rm = mainmix->midi_registrations[!mainprogram->prevmodus][this->midi0][this->midi1][this->midiport];
-    // a MIDI control drives only one target: detach whatever was registered to it before
-    if (rm.but) {
-        rm.but->midi[0] = -1;
-        rm.but->midi[1] = -1;
-        rm.but->midiport = "";
-        rm.but = nullptr;
-    }
-    if (rm.par) {
-        rm.par->midi[0] = -1;
-        rm.par->midi[1] = -1;
-        rm.par->midiport = "";
-        rm.par = nullptr;
-    }
-    if (rm.midielem && rm.midielem != this) {
+    // a control has only one general MIDI function (params and buttons assigned to it stay)
+    if (rm.midielem) {
         rm.midielem->midi0 = -1;
         rm.midielem->midi1= -1;
         rm.midielem->midiport = "";
@@ -415,7 +404,7 @@ Program::Program() : ndimanager(NDIManager::getInstance()), upnpMapper(nullptr) 
 	this->scrollboxes[0]->vtxcoords->h = 0.05f;
 	this->scrollboxes[0]->upvtxtoscr();
 	this->scrollboxes[0]->tooltiptitle = "Deck A Layer stack scroll bar ";
-	this->scrollboxes[0]->tooltip = "Scroll bar for layer stack.  Divided in total number of layer parts for deck A. Lightgrey part is the visible layer monitors part.  Leftdragging the lightgrey part allows scrolling.  So does leftclicking the black parts. ";
+	this->scrollboxes[0]->tooltip = "Scroll bar for layer stack.  Divided in total number of layer parts for deck A. Lightgrey part is the visible layer monitors part.  Leftdragging the lightgrey part allows scrolling.  So does leftclicking the black parts or using the mousewheel. ";
 	this->scrollboxes[1] = new Boxx;
 	this->scrollboxes[1]->vtxcoords->x1 = this->numw;
 	this->scrollboxes[1]->vtxcoords->y1 = 1.0f - this->layh - 0.05f;
@@ -423,7 +412,7 @@ Program::Program() : ndimanager(NDIManager::getInstance()), upnpMapper(nullptr) 
 	this->scrollboxes[1]->vtxcoords->h = 0.05f;
 	this->scrollboxes[1]->upvtxtoscr();
 	this->scrollboxes[1]->tooltiptitle = "Deck B Layer stack scroll bar ";
-	this->scrollboxes[1]->tooltip = "Scroll bar for layer stack.  Divided in total number of layer parts for deck B. Lightgrey part is the visible layer monitors part.  Leftdragging the lightgrey part allows scrolling.  So does leftclicking the black parts. ";
+	this->scrollboxes[1]->tooltip = "Scroll bar for layer stack.  Divided in total number of layer parts for deck B. Lightgrey part is the visible layer monitors part.  Leftdragging the lightgrey part allows scrolling.  So does leftclicking the black parts or using the mousewheel. ";
 
     // generic rebnaming box
     this->renamingbox = new Boxx;
@@ -685,8 +674,8 @@ Program::Program() : ndimanager(NDIManager::getInstance()), upnpMapper(nullptr) 
 	this->effcat[0] = new Button(false);
     this->effcat[0]->name[0] = "effcat";
 	this->effcat[0]->toggle = 1;
-	this->effcat[0]->name[0] = "Layer effects";
-	this->effcat[0]->name[1] = "Stream effects";
+	this->effcat[0]->name[0] = "Layer mode";
+	this->effcat[0]->name[1] = "Stream mode";
     this->effcat[0]->box->lcolor[0] = 0.7;
     this->effcat[0]->box->lcolor[1] = 0.7;
     this->effcat[0]->box->lcolor[2] = 0.7;
@@ -703,8 +692,8 @@ Program::Program() : ndimanager(NDIManager::getInstance()), upnpMapper(nullptr) 
 	this->effcat[1] = new Button(false);
     this->effcat[1]->name[0] = "effcat";
 	this->effcat[1]->toggle = 1;
-	this->effcat[1]->name[0] = "Layer effects";
-	this->effcat[1]->name[1] = "Stream effects";
+	this->effcat[1]->name[0] = "Layer mode";
+	this->effcat[1]->name[1] = "Stream mode";
 	float xoffset = 1.0f + this->layw - 0.019f;
     this->effcat[1]->box->lcolor[0] = 0.7;
     this->effcat[1]->box->lcolor[1] = 0.7;
@@ -2034,14 +2023,56 @@ bool Program::do_order_paths() {
 	mainprogram->frontbatch = true;
 	// draw and handle orderlist scrollboxes
 	this->pathscroll = mainprogram->handle_scrollboxes(*this->orderscrollup, *this->orderscrolldown, this->paths.size(), this->pathscroll, 17);
+	for (int j = this->pathscroll; j < this->pathscroll + limit; j++) {
+		this->pathboxes[j]->vtxcoords->y1 = 0.8f - (j - this->pathscroll) * 0.1f;
+		this->pathboxes[j]->upvtxtoscr();
+	}
+	// slot the dragged element would go to (inserted before element slot), -1 when none;
+	// under1 returns where the dragged element is drawn
+	auto calc_dragslot = [this](int &under1) {
+		for (int j = this->pathscroll; j < this->paths.size() + 1; j++) {
+			// calculate dragged element temporary position pos when mouse between
+			//limits under and upper
+			// (scrcoords->y1 is the bottom edge of a box on screen: a box spans y1 - h .. y1)
+			// under1: where the dragged element is drawn (straddling the gap above box j)
+			// under2 .. upper: mouse range for slot j, from the centre of box j - 1 to the centre of box j
+			int under2, upper;
+			if (j == this->pathscroll) {
+				// mouse above first bin
+				under2 = 0;
+				under1 = this->pathboxes[this->pathscroll]->scrcoords->y1 - this->pathboxes[this->pathscroll]->scrcoords->h * 0.5f;
+			}
+			else {
+				under1 = this->pathboxes[j - 1]->scrcoords->y1 + this->pathboxes[j - 1]->scrcoords->h * 0.5f;
+				under2 = this->pathboxes[j - 1]->scrcoords->y1 - this->pathboxes[j - 1]->scrcoords->h * 0.5f;
+			}
+			if (j == this->paths.size()) {
+				// mouse under last bin
+				upper = glob->h;
+			}
+			else upper = this->pathboxes[j]->scrcoords->y1 - this->pathboxes[j]->scrcoords->h * 0.5f;
+			if (mainprogram->my >= under2 && mainprogram->my < upper) {
+				return j;
+			}
+		}
+		return -1;
+	};
+	// the dragged element is drawn over the rows above and below its slot: their texts are left out,
+	// since all texts of the batch are drawn after all its boxes and would show through
+	int dragslot = -1;
+	if (this->dragstr != "") {
+		int dummy;
+		dragslot = calc_dragslot(dummy);
+	}
 	bool indragbox = false;
 	for (int j = this->pathscroll; j < this->pathscroll + limit; j++) {
 		Boxx* box = this->pathboxes[j];
-		box->vtxcoords->y1 = 0.8f - (j - this->pathscroll) * 0.1f;
-		box->upvtxtoscr();
 		draw_box(white, black, box, -1);
 		draw_box(white, black, 0.3f, box->vtxcoords->y1, 0.1f, 0.1f, this->pathtexes[j]);
-        if (mainprogram->openfilesshelf && j > 15 - mainprogram->shelffileselem) {
+        if (dragslot != -1 && (j == dragslot - 1 || j == dragslot)) {
+            // covered by the dragged element
+        }
+        else if (mainprogram->openfilesshelf && j > 15 - mainprogram->shelffileselem) {
             render_text(this->paths[j], grey, -0.4f + 0.015f, box->vtxcoords->y1 + 0.075f - 0.045f, 0.00045f,
                         0.00075f);
         }
@@ -2100,32 +2131,14 @@ bool Program::do_order_paths() {
 
 	// do drag
 	if (this->dragstr != "") {
-		int pos;
-		for (int j = this->pathscroll; j < this->paths.size() + 1; j++) {
-			// calculate dragged element temporary position pos when mouse between
-			//limits under and upper
-			int under1, under2, upper;
-			if (j == this->pathscroll) {
-				// mouse above first bin
-				under2 = 0;
-				under1 = this->pathboxes[this->pathscroll]->scrcoords->y1 - this->pathboxes[this->pathscroll]->scrcoords->h * 0.5f;
-			}
-			else {
-				under1 = this->pathboxes[j - 1]->scrcoords->y1 + this->pathboxes[j - 1]->scrcoords->h * 0.5f;
-				under2 = under1;
-			}
-			if (j == this->paths.size()) {
-				// mouse under last bin
-				upper = glob->h;
-			}
-			else upper = this->pathboxes[j]->scrcoords->y1 + this->pathboxes[j]->scrcoords->h * 0.5f;
-			if (mainprogram->my > under2 && mainprogram->my < upper) {
-				draw_box(white, darkgreygreen, this->pathboxes[this->dragpathpos]->vtxcoords->x1, 1.0f - mainprogram->yscrtovtx(under1), this->pathboxes[this->dragpathpos]->vtxcoords->w, this->pathboxes[this->dragpathpos]->vtxcoords->h, -1);
-				draw_box(white, darkgreygreen, 0.3f, 1.0f - mainprogram->yscrtovtx(under1), 0.1f, 0.1f, this->pathtexes[this->dragpathpos]);
-				render_text(this->dragstr, white, -0.4f + 0.015f, 1.0f - mainprogram->yscrtovtx(under1) + 0.075f - 0.045f, 0.00045f, 0.00075f);
-				pos = j;
-				break;
-			}
+		int pos = this->dragpathpos;
+		int under1 = 0;
+		int slot = calc_dragslot(under1);
+		if (slot != -1) {
+			draw_box(white, darkgreygreen, this->pathboxes[this->dragpathpos]->vtxcoords->x1, 1.0f - mainprogram->yscrtovtx(under1), this->pathboxes[this->dragpathpos]->vtxcoords->w, this->pathboxes[this->dragpathpos]->vtxcoords->h, -1);
+			draw_box(white, darkgreygreen, 0.3f, 1.0f - mainprogram->yscrtovtx(under1), 0.1f, 0.1f, this->pathtexes[this->dragpathpos]);
+			render_text(this->dragstr, white, -0.4f + 0.015f, 1.0f - mainprogram->yscrtovtx(under1) + 0.075f - 0.045f, 0.00045f, 0.00075f);
+			pos = slot;
 		}
 		if (mainprogram->orderleftmouse) {
 			// do file path drag
@@ -2538,7 +2551,26 @@ void Program::handle_fullscreen()
 	glEnableVertexAttribArray(1);
 	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8, nullptr);
 
-	if (this->fullscreen != 5)
+	if (this->fullscreen == FULLSCREEN_GENPREVIEW)
+	{
+		// the generation room's preview, letterboxed on black
+		draw_box(black, black, -1.0f, -1.0f, 2.0f, 2.0f, -1);
+		auto item = mainvideogenroom->currentPreviewItem;
+		if (item && item->tex != (GLuint)-1) {
+			float w = 2.0f, h = 2.0f;
+			if (item->layer && item->layer->decresult && item->layer->decresult->width > 0 && item->layer->decresult->height > 0) {
+				const float screenaspect = (float)glob->w / (float)glob->h;
+				const float texaspect = (float)item->layer->decresult->width / (float)item->layer->decresult->height;
+				if (texaspect > screenaspect) h = 2.0f * screenaspect / texaspect;
+				else w = 2.0f * texaspect / screenaspect;
+			}
+			draw_box(nullptr, black, -w / 2.0f, -h / 2.0f, w, h, item->tex);
+		}
+		else {
+			this->fullscreen = -1;
+		}
+	}
+	else if (this->fullscreen != 5)
 	{
 		MixNode* node;
 		if (this->prevmodus) {
@@ -2887,21 +2919,30 @@ void Program::layerstack_scrollbar_handle() {
                 }
             }
         }
-        this->boxshown->vtxcoords->x1 = -1.0f + mainprogram->numw + i + slidex;
-        float remw = this->boxshown->vtxcoords->w;
+        const float barx = -1.0f + mainprogram->numw + i;
+        const float cellw = this->boxshown->vtxcoords->w;
+        // the black divisions stay where they are
+        this->boxshown->vtxcoords->x1 = barx;
         for (int j = 0; j < size; j++) {
-            //draw scrollbar numbers+divisions+blocks
-            if (j == 0) {
-                if (slidex < 0.0f) this->boxshown->vtxcoords->x1 -= slidex;
-            }
-            if (j == size - 1) {
-                if (slidex > 0.0f) this->boxshown->vtxcoords->w -= slidex;
-            }
-            if (j >= *scrollpos &&
-                j < *scrollpos + 3 - emask) {
-                if (inbox) draw_box(lightgrey, lightblue, this->boxshown, -1);
-                else draw_box(lightgrey, grey, this->boxshown, -1);
-            } else draw_box(lightgrey, black, this->boxshown, -1);
+            draw_box(lightgrey, black, this->boxshown, -1);
+            this->boxshown->vtxcoords->x1 += cellw;
+        }
+        // only the grey part (the visible layers) follows the mouse while dragging
+        // (computed here: the drag handling above may just have stepped scrollpos and scrollmx)
+        const int shown = 3 - emask;
+        float dragx = 0.0f;
+        if (mainmix->scrollon == i + 1) dragx = mainprogram->xscrtovtx(mainprogram->mx - mainmix->scrollmx);
+        const float maxgreyx = std::max(0, size - shown) * cellw;
+        const float greyx = std::max(0.0f, std::min(*scrollpos * cellw + dragx, maxgreyx));
+        this->boxshown->vtxcoords->x1 = barx + greyx;
+        for (int j = 0; j < shown; j++) {
+            if (inbox) draw_box(lightgrey, lightblue, this->boxshown, -1);
+            else draw_box(lightgrey, grey, this->boxshown, -1);
+            this->boxshown->vtxcoords->x1 += cellw;
+        }
+        this->boxshown->vtxcoords->x1 = barx;
+        for (int j = 0; j < size; j++) {
+            //draw scrollbar numbers+loopstation blocks
             // this->boxlayer: small coloured boxes(default grey) signalling there's a loopstation parameter in this layer
             this->boxlayer->vtxcoords->x1 = this->boxshown->vtxcoords->x1 + 0.031f;
             if (j < lvec.size()) {
@@ -2926,13 +2967,9 @@ void Program::layerstack_scrollbar_handle() {
                 }
             }
 
-            if (j == 0) {
-                if (slidex < 0.0f) this->boxshown->vtxcoords->x1 += slidex;
-            }
-            render_text(std::to_string(j + 1), white, this->boxshown->vtxcoords->x1 + 0.0078f - slidex,
+            render_text(std::to_string(j + 1), white, this->boxshown->vtxcoords->x1 + 0.0078f,
                         this->boxshown->vtxcoords->y1 + 0.0078f, 0.0006, 0.001);
-            const int s = lvec.size() - *scrollpos;
-            this->boxshown->vtxcoords->x1 += this->boxshown->vtxcoords->w;
+            this->boxshown->vtxcoords->x1 += cellw;
             this->boxshown->upvtxtoscr();
         }
         if (this->boxbefore->in()) {
@@ -4263,28 +4300,10 @@ void Button::deautomate() {
 void Button::register_midi() {
     this->midiport = canonical_midiport(this->midiport);  // device names saved by older versions
     if (this->midiport == "") return;
-    registered_midi &rm = mainmix->midi_registrations[!mainprogram->prevmodus][this->midi[0]][this->midi[1]][this->midiport];
-    // a MIDI control drives only one target: detach whatever was registered to it before
-    if (rm.but && rm.but != this) {
-        rm.but->midi[0] = -1;
-        rm.but->midi[1] = -1;
-        rm.but->midiport = "";
-        rm.but = nullptr;
-    }
-    if (rm.par) {
-        rm.par->midi[0] = -1;
-        rm.par->midi[1] = -1;
-        rm.par->midiport = "";
-        rm.par = nullptr;
-    }
-    if (rm.midielem) {
-        rm.midielem->midi0 = -1;
-        rm.midielem->midi1= -1;
-        rm.midielem->midiport = "";
-        rm.midielem = nullptr;
-    }
-
-    rm.but = this;
+    // a button listens to one control only, but a control can drive any number of targets:
+    // drop what this button was registered to before, and add it to the new control
+    mainmix->unlink_midi_target(!mainprogram->prevmodus, this);
+    mainmix->midi_registrations[!mainprogram->prevmodus][this->midi[0]][this->midi[1]][this->midiport].buts.push_back(this);
 }
 
 void Button::unregister_midi() {
@@ -5468,9 +5487,7 @@ void Program::handle_mixenginemenu() {
                 }
             } else if (mainmix->mousenode->type == BLEND) {
                 BlendNode *bnode = (BlendNode *) mainmix->mousenode;
-                bnode->blendtype = (BLEND_TYPE) (mainprogram->menuresults[0] + 1);
-                bnode->ffglmixernr = -1;
-                bnode->isfmixernr = -1;
+                bnode->set_native_blendtype((BLEND_TYPE) (mainprogram->menuresults[0] + 1));
             }
         }
         mainmix->mousenode = nullptr;
@@ -5480,17 +5497,13 @@ void Program::handle_mixenginemenu() {
 			if (mainmix->mousenode->type == BLEND) {
 				if (mainprogram->menuresults.size()) {
 					if (mainprogram->menuresults[0] == 0) {
-						((BlendNode*)mainmix->mousenode)->blendtype = MIXING;
-						((BlendNode*)mainmix->mousenode)->ffglmixernr = -1;
-						((BlendNode*)mainmix->mousenode)->isfmixernr = -1;
+						((BlendNode*)mainmix->mousenode)->set_native_blendtype(MIXING);
 					}
 					else {
 						if (mainprogram->menuresults.size() == 2) {
-                            ((BlendNode *) mainmix->mousenode)->blendtype = WIPE;
+                            ((BlendNode *) mainmix->mousenode)->set_native_blendtype(WIPE);
                             ((BlendNode *) mainmix->mousenode)->wipetype = mainprogram->menuresults[0] - 1;
                             ((BlendNode *) mainmix->mousenode)->wipedir = mainprogram->menuresults[1];
-                            ((BlendNode *) mainmix->mousenode)->ffglmixernr = -1;
-                            ((BlendNode *) mainmix->mousenode)->isfmixernr = -1;
                         }
 						else if (mainprogram->menuresults.size() == 1 && mainprogram->menuresults[0] >= mainprogram->mixwipebase) {
 							// ISF PROGRESS mixer as layer wipe, driven by the layer's Factor slider
@@ -6304,7 +6317,7 @@ void Program::handle_monitormenu(int forcek) {
         }
         // the output display menu (SDL_GetNumVideoDisplays() doesn't allow hotplugging screens...
         std::vector<std::string> monitors;
-        monitors.push_back("View full screen");
+        monitors.push_back("View fullscreen");
         monitors.push_back("submenu wipemenu");
         monitors.push_back("Choose wipe");
         monitors.push_back("MIDI learn wipe position");
@@ -7855,9 +7868,9 @@ void Program::handle_shelfmenu(int forcek) {
 	if (forcek > -1) k = forcek;
 	else k = mainprogram->handle_menu(mainprogram->shelfmenu);
 	if (k == 0) {
-	    // open file(s) into shelf
+	    // open media into shelf
         mainprogram->pathto = "OPENFILESSHELF";
-        std::thread filereq(&Program::get_multinname, mainprogram, "Load file(s) in shelf", "", mainprogram->currfilesdir_checked());
+        std::thread filereq(&Program::get_multinname, mainprogram, "Load media in shelf", "", mainprogram->currfilesdir_checked());
         filereq.detach();
     }
     else if (k == 1) {
@@ -7913,7 +7926,7 @@ void Program::handle_shelfmenu(int forcek) {
         elem->name = "";
         elem->path = "";
         elem->type = ELEM_FILE;
-        elem->quantbeats = 0.0f;
+        elem->quantbeats = 0.0f; elem->thumbframe = 0.0f;
         blacken(elem->tex);
         blacken(elem->oldtex);
         elem->button->unregister_midi();
@@ -8939,9 +8952,7 @@ void Program::handle_mixmodemenu() {
                 }
             } else if (mainmix->mousenode->type == BLEND) {
                 BlendNode *bnode = (BlendNode *) mainmix->mousenode;
-                bnode->blendtype = (BLEND_TYPE) (k + 1);
-                bnode->ffglmixernr = -1;
-                bnode->isfmixernr = -1;
+                bnode->set_native_blendtype((BLEND_TYPE) (k + 1));
             }
         }
         mainmix->mousenode = nullptr;
@@ -10175,7 +10186,7 @@ void Program::tooltips_handle(int win) {
 
 	if (mainprogram->prefon || mainprogram->midipresets) fac = 4.0f;
 
-	if (mainprogram->tooltipmilli > 3000 && !mainprogram->menuondisplay) {
+	if (mainprogram->tooltipmilli > 2000 && !mainprogram->menuondisplay) {
 		if (mainprogram->longtooltips) {
 			std::vector<std::string> texts;
 			int pos = 0;
@@ -12913,13 +12924,13 @@ void add_midiport_migration(const std::string &legacy, const std::string &curren
         // registrations are stored under !prevmodus
         mainprogram->prevmodus = !mv.first;
         registered_midi &rm = mv.second;
-        if (rm.but) {
-            rm.but->midiport = current;
-            rm.but->register_midi();
+        for (Button *but : rm.buts) {
+            but->midiport = current;
+            but->register_midi();
         }
-        if (rm.par) {
-            rm.par->midiport = current;
-            rm.par->register_midi();
+        for (Param *par : rm.pars) {
+            par->midiport = current;
+            par->register_midi();
         }
         if (rm.midielem) {
             rm.midielem->midiport = current;
@@ -14164,11 +14175,11 @@ void Program::define_menus() {
     layops1.push_back("submenu livemenu");
     layops1.push_back("Connect live");
 	this->laymenuoptions.push_back(CONNECT_LIVE);
-    layops1.push_back("Open file(s) into layer stack");
+    layops1.push_back("Open media into layer stack");
 	this->laymenuoptions.push_back(OPEN_STACK);
-    layops1.push_back("Open file(s) into queue");
+    layops1.push_back("Open media into queue");
 	this->laymenuoptions.push_back(OPEN_QUEUE);
-    layops1.push_back("Insert file(s) before");
+    layops1.push_back("Insert media before");
 	this->laymenuoptions.push_back(INSERT_BEFORE);
 	layops1.push_back("submenu sourcemenu");
 	layops1.push_back("Use source plugin");
@@ -14201,7 +14212,7 @@ void Program::define_menus() {
 	this->laymenuoptions.push_back(OPEN_MIX);
     layops1.push_back("Save mix");
 	this->laymenuoptions.push_back(SAVE_MIX);
-    layops1.push_back("View full screen");
+    layops1.push_back("View fullscreen");
  	this->laymenuoptions.push_back(FULL_SCREEN);
     layops1.push_back("submenu mixtargetmenu");
     layops1.push_back("Show on display");
@@ -14218,9 +14229,9 @@ void Program::define_menus() {
     layops2.push_back("submenu livemenu");
     layops2.push_back("Connect live");
  	this->laymenu2options.push_back(CONNECT_LIVE);
-    layops2.push_back("Open file(s) into layer stack");
+    layops2.push_back("Open media into layer stack");
  	this->laymenu2options.push_back(OPEN_STACK);
-    layops2.push_back("Open file(s) into queue");
+    layops2.push_back("Open media into queue");
  	this->laymenu2options.push_back(OPEN_QUEUE);
 	layops2.push_back("submenu sourcemenu");
 	layops2.push_back("Use source plugin");
@@ -14249,7 +14260,7 @@ void Program::define_menus() {
  	this->laymenu2options.push_back(OPEN_MIX);
     layops2.push_back("Save mix");
  	this->laymenu2options.push_back(SAVE_MIX);
-    layops2.push_back("View full screen");
+    layops2.push_back("View fullscreen");
  	this->laymenu2options.push_back(FULL_SCREEN);
     layops2.push_back("submenu mixtargetmenu");
     layops2.push_back("Show on display");
@@ -14264,7 +14275,7 @@ void Program::define_menus() {
     loadops.push_back("submenu livemenu");
     loadops.push_back("Connect live");
  	this->newlayoptions.push_back(CONNECT_LIVE);
-    loadops.push_back("Open file(s) in stack");
+    loadops.push_back("Open media in stack");
  	this->newlayoptions.push_back(OPEN_STACK);
 	loadops.push_back("submenu sourcemenu");
 	loadops.push_back("Use source plugin");
@@ -14334,7 +14345,7 @@ void Program::define_menus() {
     this->make_menu("sourcemenu", this->sourcemenu, sourceops);
 
     std::vector<std::string> clipops;
-    clipops.push_back("Open file(s)");
+    clipops.push_back("Open media");
     clipops.push_back("Delete clip");
     this->make_menu("clipmenu", this->clipmenu, clipops);
 
@@ -14485,7 +14496,7 @@ void Program::define_menus() {
     this->make_menu("mainmenu", this->mainmenu, generic);
 
 	std::vector<std::string> shelf1;
-	shelf1.push_back("Open file(s)");
+	shelf1.push_back("Open media");
 	shelf1.push_back("New shelf");
 	shelf1.push_back("Open shelf");
 	shelf1.push_back("Save shelf");
@@ -17790,6 +17801,12 @@ void Shelf::save(const std::string path, bool undo, bool startsolo) {
             wfile << std::to_string(elem->quantbeats);
             wfile << "\n";
         }
+        if (elem->thumbframe > 0.0f) {
+            // optional (absent in older files)
+            wfile << "THUMBFRAME\n";
+            wfile << std::to_string(elem->thumbframe);
+            wfile << "\n";
+        }
     }
     wfile << "ENDOFELEMS\n";
 	wfile << "ENDOFFILE\n";
@@ -17967,7 +17984,7 @@ bool Shelf::open(const std::string path, bool undo) {
                     safegetline(rfile, istring);
                     elem = this->elements[count];
                     elem->path = istring;
-                    elem->quantbeats = 0.0f;  // (QUANTBEATS follows when set)
+                    elem->quantbeats = 0.0f; elem->thumbframe = 0.0f;  // (QUANTBEATS follows when set)
                     count++;
                 }
                 if (istring == "NAME") {
@@ -18068,6 +18085,10 @@ bool Shelf::open(const std::string path, bool undo) {
                     safegetline(rfile, istring);
                     elem->quantbeats = std::stof(istring);
                 }
+                if (istring == "THUMBFRAME") {
+                    safegetline(rfile, istring);
+                    elem->thumbframe = std::stof(istring);
+                }
             }
         }
     }
@@ -18082,7 +18103,7 @@ void Shelf::erase() {
         elem->name = "";
         elem->path = "";
         elem->type = ELEM_FILE;
-        elem->quantbeats = 0.0f;
+        elem->quantbeats = 0.0f; elem->thumbframe = 0.0f;
         elem->thumbpending = false;
         blacken(elem->tex);
         blacken(elem->oldtex);
@@ -18740,6 +18761,61 @@ void Shelf::clear_preview() {
     }
 }
 
+void Shelf::end_walk() {
+    if (this->walklay) {
+        this->walklay->close();
+        this->walklay = nullptr;
+    }
+    if (this->walktex != (GLuint)-1 && this->walktex != 0) {
+        glDeleteTextures(1, &this->walktex);
+    }
+    this->walktex = -1;
+    this->walksrc = -1;
+    this->walkidx = -1;
+}
+
+void Shelf::draw_walk_popup() {
+    // the walked content as a popup the size of the texture shown when dragging an element, the pointer at its bottom
+    // left (shelf A) or bottom right (shelf B)
+    const float bw = 0.3f;
+    float px = mainprogram->xscrtovtx(mainprogram->mx) - 1.0f;
+    float py = 1.0f - mainprogram->yscrtovtx(mainprogram->my);
+    float x1 = this->side ? px - bw : px;
+    float y1 = std::min(py, 1.0f - bw);
+    auto svec = this->walklay->get_inside_offsets();
+    mainprogram->frontbatch = true;
+    draw_box(red, black, x1 + bw * svec[0], y1 + bw * svec[1], bw * (1.0f - 2.0f * svec[0]), bw * (1.0f - 2.0f * svec[1]), this->walksrc);
+    mainprogram->frontbatch = false;
+}
+
+void Shelf::walk_thumb(ShelfElement *elem, int idx) {
+    // the mousewheel walks through the content of the hovered element, its thumbnail follows (and is saved with the shelf)
+    if (elem->type != ELEM_FILE && elem->type != ELEM_IMAGE && !is_layerfile_type(elem->type)) return;
+    if (this->walkidx != idx) {
+        this->end_walk();
+        this->walkidx = idx;
+        this->walktype = elem->type;
+        this->walklay = open_preview_layer(elem->path, this->walktype, this->walktex);
+        if (this->walklay) {
+            // continue from the frame the thumbnail shows
+            this->walklay->frame = std::min(std::max(elem->thumbframe, 0.0f), std::max(this->walklay->numf - 1.0f, 0.0f));
+        }
+    }
+    if (!this->walklay) return;     // single frame content: nothing to walk through, the wheel is left alone
+    GLuint src = step_preview_layer(this->walklay, this->walktype, this->walktex, mainprogram->mousewheel);
+    mainprogram->mousewheel = 0.0f;
+    elem->thumbframe = this->walklay->frame;
+    this->walksrc = src;
+    if (src == (GLuint)-1 || src == 0) return;
+    auto svec = this->walklay->get_inside_offsets();
+    mainprogram->add_to_texpool(elem->tex);
+    elem->tex = copy_tex(src, 192, 108, false, (int)(svec[0] * 192.0f), (int)(svec[1] * 108.0f));
+    if (elem->jpegpath == "") {
+        elem->jpegpath = find_unused_filename(basename(elem->path), mainprogram->temppath, ".jpg");
+    }
+    save_thumb(elem->jpegpath, elem->tex);
+}
+
 void Shelf::handle() {
     // draw shelves and handle shelves
     if (!mainprogram->dragbinel) {
@@ -18902,6 +18978,13 @@ void Shelf::handle() {
                 mainmix->mouseshelfelem = i;
             }
             inelem = i;
+            if (mainprogram->mousewheel && !mainprogram->dragbinel && elem->path != "") {
+                this->walk_thumb(elem, i);
+            }
+            if (this->walkidx == i && this->walklay && this->walksrc != (GLuint)-1 && this->walksrc != 0 && !mainprogram->dragbinel) {
+                // popup of the walked content, for as long as this element stays hovered
+                this->draw_walk_popup();
+            }
             if (mainprogram->doubleleftmouse && elem->path != "") {
                 // doubleclick loads elem in currlay layer slots (nothing to load from an empty slot)
                 mainprogram->shelfdragelem = elem;
@@ -19006,6 +19089,7 @@ void Shelf::handle() {
                                 std::swap(elem->type, mainprogram->shelfdragelem->type);
                                 std::swap(elem->launchtype, mainprogram->shelfdragelem->launchtype);
                                 std::swap(elem->quantbeats, mainprogram->shelfdragelem->quantbeats);
+                                std::swap(elem->thumbframe, mainprogram->shelfdragelem->thumbframe);
                             } else
                             {
 	                            if (!mainmix->moving)
@@ -19014,7 +19098,7 @@ void Shelf::handle() {
 	                            	elem->name = mainprogram->dragbinel->name;
 	                            	elem->type = mainprogram->dragbinel->type;
 	                            	elem->launchtype = mainprogram->dragbinel->launchtype;
-	                            	elem->quantbeats = 0.0f;
+	                            	elem->quantbeats = 0.0f; elem->thumbframe = 0.0f;
 	                            	elem->stack_states.clear();
 	                            }
                             	else if (mainprogram->dragbinel->type == ELEM_NDI || mainprogram->dragbinel->type == ELEM_LIVE)
@@ -19026,7 +19110,7 @@ void Shelf::handle() {
                             		}
                             		elem->type = mainprogram->dragbinel->type;
                             		elem->launchtype = mainprogram->dragbinel->launchtype;
-                            		elem->quantbeats = 0.0f;
+                            		elem->quantbeats = 0.0f; elem->thumbframe = 0.0f;
                             		mainprogram->add_to_texpool(elem->tex);
                             		elem->tex = copy_tex(mainprogram->dragbinel->tex);
                             		// (a layer file like any other: it has a thumbnail file to be saved with the shelf)
@@ -19094,6 +19178,10 @@ void Shelf::handle() {
         }
     }
 
+    if (this->walkidx != -1 && (inelem != this->walkidx || mainprogram->dragbinel)) {
+        // the mouse left the element that was being walked
+        this->end_walk();
+    }
 	if (inelem > -1 && mainprogram->dragbinel) {
         mainprogram->dragout[this->side] = false;
         mainprogram->dragout[!this->side] = true;
@@ -20847,12 +20935,22 @@ void Program::process_beat_sync(const BeatInfo &bi, double gate) {
 
     // the beat source changed (each has its own timeline), or the Link session timeline jumped (joining another
     // session): start counting the intervals anew
-    // (the user also moves the start of the bar, see the red box next to the AUDIO status: the beatmatched lines
-    // then go back to their beginning, as if a new interval starts)
+    // (the user also moves the start of the bar to the nearest beat, see the red box next to the AUDIO status: the
+    // beatmatched lines then jump to their position for that bar start, see userphase below)
     const bool userreset = this->beatsyncreset;
     const bool jumped = bi.sourceid != this->beatsyncsrc || (bi.fromlink && beatpos < this->aubeatpos - 0.5) ||
                         userreset;
     this->beatsyncreset = false;
+    // userreset: the bar start was set to the nearest beat (the baseline 1024 * 4 is that bar start): beatpos is now a
+    // little past it (clicked after the beat) or a little before it (clicked before the beat).  What is beat synced
+    // jumps to that point of its interval: just past its start, or just before its end (and restarts at the beat)
+    const double sincebar = beatpos - 1024.0 * 4.0;
+    auto userphase = [&](double interval) {  // 0..1: position inside an interval of interval beats
+        if (!userreset || interval <= 0.0) return 0.0;
+        double p = std::fmod(sincebar, interval);
+        if (p < 0.0) p += interval;
+        return p / interval;
+    };
     if (jumped) {
         this->aubeatpos = beatpos;
         this->beatsyncsrc = bi.sourceid;
@@ -20885,7 +20983,11 @@ void Program::process_beat_sync(const BeatInfo &bi, double gate) {
                     elem->speed->value = 0.0f;
                 }
                 else if (!locked && (userreset || counter2 > (int)std::floor(this->aubeatpos / elem->beats))) {
-                    elem->speedadaptedtime = beatoffset * 1000.0f;
+                    elem->speedadaptedtime = beatoffset * 1000.0f +
+                                             (float)userphase(elem->beats) * elem->totaltime;
+                    if (userreset && elem->totaltime > 0.0f && elem->speedadaptedtime > elem->totaltime) {
+                        elem->speedadaptedtime = elem->totaltime;
+                    }
                     elem->starttime = std::chrono::high_resolution_clock::now() -
                                       std::chrono::milliseconds((long long) (elem->speedadaptedtime));
                     elem->interimtime = 0;
@@ -20947,15 +21049,20 @@ void Program::process_beat_sync(const BeatInfo &bi, double gate) {
                         lay->loopbeat_group = counter2;
                         if (!bi.fromlink) {
                             // (with Link the playhead follows the beat position, see below)
+                            // (ph: past the start of the interval when the user just set the bar start, else 0)
+                            const float ph = (float)userphase((double)lay->loopbeats);
+                            const float loopf = (lay->startframe && lay->endframe) ?
+                                                lay->endframe->value - lay->startframe->value : 0.0f;
                             if (lay->playbut && lay->playbut->value && lay->startframe) {
-                                lay->frame = lay->startframe->value;
+                                lay->frame = lay->startframe->value + ph * loopf;
                             } else if (lay->revbut && lay->revbut->value && lay->startframe) {
                                 lay->frame = lay->startframe->value;
+                                if (lay->endframe && ph > 0.0f) lay->frame = lay->endframe->value - ph * loopf;
                             }
                             if (lay->bouncebut && lay->bouncebut->value == 1 && lay->startframe) {
-                                lay->frame = lay->startframe->value;
+                                lay->frame = lay->startframe->value + ph * loopf;
                             } else if (lay->bouncebut && lay->bouncebut->value == 2 && lay->endframe) {
-                                lay->frame = lay->endframe->value;
+                                lay->frame = lay->endframe->value - ph * loopf;
                             }
                         }
                     }

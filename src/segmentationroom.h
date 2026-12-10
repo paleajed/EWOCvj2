@@ -88,6 +88,7 @@ public:
     std::string promptstr = "";
     std::string oldpromptstr = "";
     std::vector<std::string> promptlines;
+    int promptScroll = 0;       // first shown line of the prompt box, kept between edits
     bool inverted = false;
     bool samInstalled = false;
     bool dragging = false;

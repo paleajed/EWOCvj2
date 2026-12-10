@@ -81,7 +81,7 @@ struct ReCoNetInstallConfig {
     std::string tempDir = "";                 // Temporary download directory
     bool setSystemEnvVar = true;              // Set EWOCVJ2_PYTHON as system environment variable
     bool installCudaSupport = true;           // Install PyTorch with CUDA support
-    std::string cudaVersion = "12.8";         // CUDA version (12.8, 12.6, 11.8)
+    std::string cudaVersion = "12.8";         // unused: the CUDA build comes from ComfyUIInstaller::torchCudaBuilds()
     int connectionTimeout = 30000;            // Connection timeout (ms)
     int downloadTimeout = 600000;             // Download timeout (ms)
     int pipTimeout = 1800000;                 // Pip install timeout (ms) - 30 minutes for PyTorch
@@ -298,18 +298,6 @@ private:
     static constexpr int64_t PYTHON_MACOS_ARM64_SIZE = 15676873LL;
     static constexpr int64_t PYTHON_MACOS_X86_64_SIZE = 15859636LL;
 
-    // PyTorch pip index for CUDA 12.8
-    static constexpr const char* PYTORCH_INDEX_CU128 =
-        "https://download.pytorch.org/whl/cu128";
-
-    // PyTorch pip index for CUDA 12.6
-    static constexpr const char* PYTORCH_INDEX_CU126 =
-        "https://download.pytorch.org/whl/cu126";
-
-    // PyTorch pip index for CUDA 11.8
-    static constexpr const char* PYTORCH_INDEX_CU118 =
-        "https://download.pytorch.org/whl/cu118";
-
     // === Required Packages ===
 
     // Core PyTorch packages (installed with CUDA index)
@@ -382,8 +370,16 @@ private:
     void updateProgress(const ReCoNetInstallProgress& newProgress);
     void setError(const std::string& error);
 
-    // Get pip index URL for CUDA version
-    std::string getPyTorchIndexUrl(const std::string& cudaVersion);
+    // PyTorch with the CUDA build ComfyUIInstaller::torchCudaBuilds() picks for this machine (the same
+    // build every installer uses), falling back to lower builds if pip can't get it. A torch already
+    // there with another build is uninstalled first (pip sees a different build of the same version as
+    // already satisfied).
+    bool installPyTorchCuda(const std::string& pythonPath);
+
+public:
+    // True when the torch in pythonPath runs on the GPU and is at least the picked CUDA build
+    // (macOS: MPS available). Used to decide whether the PyTorch install step can be skipped.
+    static bool isPyTorchCudaCurrent(const std::string& pythonPath);
 };
 
 #endif // RECONET_INSTALLER_H

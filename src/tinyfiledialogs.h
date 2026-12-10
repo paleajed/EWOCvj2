@@ -27,7 +27,7 @@ one C file + a header (add them to your C or C++ project) with 8 functions:
 - message & question
 - input & password
 - save file
-- open file(s)
+- open media
 - select folder
 - color picker
 

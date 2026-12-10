@@ -63,11 +63,11 @@ The layer overlay heads-up-display shows:
 
 - “Connect live”: in this menu will display all possible live input sources (eg. a webcam). Clicking one will connect the source to the layer, displaying it. One same source can be opened in any number of layers. 
 
-- “Open file(s) into layer stack”: will open up a file browser that allows you to open any number of video/image files or layer files into that layer.  When multiple files are selected, you are dropped into the "ordering" list display.  It lists all file paths to be opened accompanied by a thumbnail preview image.  You can drag entries in this list up and down to change the order in which files are added; each additional file will end up in a new layer to the right (remember: higher up the layer stack) of the previous one.  Click "APPLY ORDER" to confirm the order and open the files.  Clicking right mousebutton here cancels the open operation. 
+- “Open media into layer stack”: will open up a file browser that allows you to open any number of video/image files or layer files into that layer.  When multiple files are selected, you are dropped into the "ordering" list display.  It lists all file paths to be opened accompanied by a thumbnail preview image.  You can drag entries in this list up and down to change the order in which files are added; each additional file will end up in a new layer to the right (remember: higher up the layer stack) of the previous one.  Click "APPLY ORDER" to confirm the order and open the files.  Clicking right mousebutton here cancels the open operation. 
 
-- "Open file(s) into queue": will open up a file browser that allows you to open any number of video/image files or layer files into the clip queue of that layer.  Layer ordening options are presented (see previous paragraph).
+- "Open media into queue": will open up a file browser that allows you to open any number of video/image files or layer files into the clip queue of that layer.  Layer ordening options are presented (see previous paragraph).
 
-- "Insert file(s) before": will open up a file browser that allows you to open any number of video/image files or layer files BEFORE that layer. Layer ordening options are presented (see two paragraphs higher
+- "Insert media before": will open up a file browser that allows you to open any number of video/image files or layer files BEFORE that layer. Layer ordening options are presented (see two paragraphs higher
 
 - "Use source plugin": opens a submenu with all installed FFGL and ISF source plugins and the compute generators (see the "Compute generators" page).  Choose one and that plugin will be set as layer video source.  Each plugin has its own unique set of parameters.
 
@@ -101,7 +101,7 @@ The layer overlay heads-up-display shows:
 
 - "Save mix": opens a file browser to save the current mix as a mix file to disk. Default location is the "elements" folder inside the current project folder.
 
-- "View full screen": shows the layer full screen, mouse buttons and Esc exit.
+- "View fullscreen": shows the layer full screen, mouse buttons and Esc exit.
 
 - "Show on display": pops up a submenu with all available external displays (do note display devices are not hotpluggable during program execution; you will need to cennect them before running the program).  The layer image will be shown full screen on this device.
 
@@ -148,7 +148,7 @@ These are used to set up a list/queue of videos/layer files that are loaded into
 
 The layer overlay HUD has a "downwards triangle" shaped control at the bottom left that, when clicked, opens/closes the clip queue.  There is alwways an empty slot at the end of the queue, allowing adding clips.  You can also drag content over a layer, which will also temporarily open the queue for insertion.
 
-When the clip queue is open, you can either drag content (layer files, videos, other clips) into the clip boxes, or insert them between boxes (mouse over box edge: lightbluepurple box appears).  Rightmouse on a clip box opens a menu that allows loading (multiple) content file(s) into clips from disk (filebrowser opens) or delete the clip.  Clips can also be dragged around like other content. Dragging and d^^ropping on an empty area also deletes the clip.  Click on an empty area outside the clip queue, and all clip queues will close.  Multiple clip queues can be open at the same time.
+When the clip queue is open, you can either drag content (layer files, videos, other clips) into the clip boxes, or insert them between boxes (mouse over box edge: lightbluepurple box appears).  Rightmouse on a clip box opens a menu that allows loading (multiple) content media into clips from disk (filebrowser opens) or delete the clip.  Clips can also be dragged around like other content. Dragging and d^^ropping on an empty area also deletes the clip.  Click on an empty area outside the clip queue, and all clip queues will close.  Multiple clip queues can be open at the same time.
 
 Do note, you can load normal videos into the queue, but after having been played once, they will reappear at the end of the queue as layer files, so with all their settings included.
 
@@ -158,6 +158,11 @@ Do note, you can load normal videos into the queue, but after having been played
 
 Clicking the box labeled "Mix" will open a two choice menu. Either choose a mixmode or a wipe that will be used to control the way the layer will be combined with the lower layers in the stack. A mixmode will mainly be a mathematical blendmode that constitutes the math that mixes two images. Normal mixing is called “Mix”. When in
 Mix mode there will be an extra slider called “Factor”: it allows you to locally crossfade between the layer and its lower layers. The other math options I will not explain here, something to try out to get to know them really.
+
+The other mixmodes have a “Factor” slider too:
+
+- **Fade modes** (Alpha over, Multiply, Screen, Add, Difference, Darken only, Lighten only): the slider fades from the lower layers only (left), through the full mixmode (middle), to this layer only (right). Default: middle.
+- **Amount modes** (all other mixmodes, keys and Displacement included): the slider sets how much of the mixmode is applied, from none (left, lower layers unaffected) to full (right). Default: full. Switching from such a mode to any other mixmode or wipe puts the slider back in the middle.
 
 One option is COLORKEY, which allows you to substitute a certain color in the image by the image of the lower layers. When COLORKEY is set, extra controls will appear next to the mixmode box. “Color” will allow you to set the color substituted. Use the color hue wheel (with saturation/lightness triangle) to choose a color or move the mouse over any spot in the window (any) to "eyedrop" the color of that pixel and leftclick to select the color under the mousepointer. This allows selecting from eg.
 layer monitors. “Tolerance” allows setting how close a color must be to the chosen signature color to be replaced.  "Feather" allows fast or slow fading from the original image to the replaced image. Then theres switch “D”, which reverses the direction of the substitution (so a color in the bottom layers is substituted by the current layer instead of the other way around) and “I”, for inverse, which substitutes everything except the selected color.
@@ -213,7 +218,7 @@ Both can also be set with OSC (see the OSC control page: `transition/type`, `tra
 
 **Masks.**  When you are editing a mask stream, content you load into one of its layers wipes too, but the masks that belong to a structure only wipe when you load into the stream that is the top structure you are editing.
 
-**When there is no transition.**  A transition is skipped (the new content takes over at once) when the transition is NONE or the time is (almost) zero, when loading several files at once through the file requester ("Open file(s) into layer stack", and the clones of that layer also change at once), when switching scenes, and when opening a project.  Loading into the empty layer that a new project starts with also needs no wipe, as there is no old content to wipe away.
+**When there is no transition.**  A transition is skipped (the new content takes over at once) when the transition is NONE or the time is (almost) zero, when loading several files at once through the file requester ("Open media into layer stack", and the clones of that layer also change at once), when switching scenes, and when opening a project.  Loading into the empty layer that a new project starts with also needs no wipe, as there is no old content to wipe away.
 
 ### 
 
@@ -279,19 +284,17 @@ Layer mask triggers:
 
 Mask layers will appear in greyscale instead of color because they set levels of transparency.
 
+A mask travels with its layer: shifting or scaling the layer shifts and scales its mask too.  A clone of a layer used in that layer's own mask stream therefore always fits the layer image, however the layer is shifted or scaled.  (With a "Mirror" effect on the layer, the mask stays in place on the screen instead.)
+
 On the far right of the mask stream stack (position 3) you can preview the resulting masked video.
 
-Go up one level in the nested mask hierarchy (or return to normal layer stack view) by 
-
-![](https://www.ewocprojects.com/build/img/mask_return.png)
-
-clicking the left-pointing triangle box on the left of the current deck.
+Go up one level in the nested mask hierarchy (or return to normal layer stack view) by clicking the left-pointing triangle box under the "EM" button.
 
 ### 
 
 ### Shortcut shelf
 
-Empty on startup. Videos or layer files can be dragged on here from anywhere to create four banks of shortcut media.  The media can be dragged anywhere.  Launch a content file in a layer by either dragging  the content file to a layer monitor, or double leftmouse clicking a shelf item to launch it in the  current  layer/deck or in the mix.  When dragging a layer over from the layer stack, you get the option to insert it either as a layer file (with all settings) or as a plain video or image.  Rightclicking an item allows setting a new shelf, saving a shelf as a separate file, opening a shelf file.  Also an option to open file(s) into the shelf.  A file browser will open.  You can then order the files (see above) before adding them sequentially into the shelf, starting from the item that was hovered when initiating the menu.  Also when hovering an item, its name (see "Bins room") will be shwon for reference.
+Empty on startup. Videos or layer files can be dragged on here from anywhere to create four banks of shortcut media.  The media can be dragged anywhere.  Launch a content file in a layer by either dragging  the content file to a layer monitor, or double leftmouse clicking a shelf item to launch it in the  current  layer/deck or in the mix.  When dragging a layer over from the layer stack, you get the option to insert it either as a layer file (with all settings) or as a plain video or image.  Rightclicking an item allows setting a new shelf, saving a shelf as a separate file, opening a shelf file.  Also an option to open media into the shelf.  A file browser will open.  You can then order the files (see above) before adding them sequentially into the shelf, starting from the item that was hovered when initiating the menu.  Also when hovering an item, its name (see "Bins room") will be shwon for reference.
 
 Every shelf element has three tiny buttons on the left.  One of these is always selected.  They set the launchtype of the element:
 
@@ -300,6 +303,8 @@ Every shelf element has three tiny buttons on the left.  One of these is always 
 - "Continue": the triggered content, when overwritten by, for example, a trigger of another element on the same layer(s), will have its playback position remembered, and at subsequent launches, it will continue on from the position where it was overwritten.
 
 - "Catch up": the triggered content, when overwritten by, for example, a trigger of another element on the same layer(s), will have its playback position remembered, and, although not displayed, it will keep running in the background.  At subsequent launches, it will continue on from the position it is at if it had been running all along.
+
+**Choosing the thumbnail frame.**  For videos, multi-frame images (such as animated gifs) and layer files, the mousewheel walks through the content of the hovered element, right on its thumbnail: each notch moves a 32nd of the content forward or back (wrapping around at the ends), and the thumbnail shows that frame.  Use it to preview what is in the element, or to give it a more telling thumbnail.  The first notch starts from the frame the thumbnail currently stands at, and the chosen frame is saved with the shelf.  While you walk, the content is also shown larger in a popup next to the mouse pointer (the pointer at its bottom left for shelf A, bottom right for shelf B), which disappears as soon as the pointer leaves the element.  Elements with a single frame, and deck and mix elements, are left alone.
 
 The rightclick menu of a shelf element also has "Quantize launch", with the same interval choices as beatmatching (half beat, beat, half bar, bar, two bars, four bars, or off).  When set, launching the element (doubleclick, MIDI, OSC or dragging it to a layer or deck) waits for the next multiple of that interval on the beat - Ableton Link when that is on in the preferences, otherwise the beat detected from the audio input - and starts then.  Triggering the element again while it waits changes nothing.  If no tempo is known the launch starts at once.  While hovering an element with a quantize setting, the setting ("1/2 beats", "1 bar", "2 bars"...) shows over the bottom of its thumbnail, nothing is shown when it is off.  The setting is saved with the shelf.
 
@@ -330,7 +335,7 @@ While LAYER WARP is on, the current layer settings block (mixmode, layer control
 - Leftdrag on empty space draws a selection box, selecting the knots inside (replacing the previous selection).  Shift or ctrl (cmd on macOS) + leftdrag does the same but adds to the selection.
 - Hovering a line of the network (also the outer edges) turns the whole row or column light blue.  Leftdrag a line to move the entire row or column, from one side of the network to the other.
 - If you leftclick on empty space without dragging, the next selected layer behind comes to the front and becomes the current layer, while the old current layer goes to the back.
-- Mouse wheel zooms the canvas out and in (no further in than 1:1).  When zoomed out a white-bordered box shows the part that ends up in the mix, so knots and layers outside of it can still be edited.  When entering layer warp, the view is zoomed out and panned automatically if the network of any selected layer stretches outside the mix area, so all knots are visible.
+- Mouse wheel zooms the canvas out and in (no further in than 1:1).  When zoomed out a white-bordered box shows the part that ends up in the mix, so knots and layers outside of it can still be edited.  When entering layer warp, the view is zoomed out slightly, so the knots on the edges don't sit on its border; if the network of any selected layer (its knots or the curves between them) stretches outside the mix area, it is zoomed out and panned further, so the whole network is visible.  Middlemouse drag pans the view at any zoom, to look at the warp from a different position (the white-bordered box marks the mix area whenever the view is zoomed or panned).
 
 **Knot types.**  The "Knot type X" and "Knot type Y" options set the type of the selected knots in the horizontal and vertical direction.  They work like the knot types in the curve automation editor:
 
@@ -343,7 +348,7 @@ Handles are shown only on selected knots, and only for Fluid and Broken ones.  A
 
 **Snapping.**  Hold alt while dragging to snap to the main grid, to the edges of the output frame, and to the corner points and outer edges of the other selected layers (a yellow guide shows what it snapped to).  The main grid is the dark grey grid in the canvas; the "Grid X" and "Grid Y" sliders (default 8 and 8) set its number of divisions.
 
-**Shift and scale.**  The "Scale" slider scales the layer, and the layer's shift (set with the pan handle on the layer monitor) moves it.  They move and zoom the whole warped network: the shape of the warp itself stays as it is.
+**Shift and scale.**  The network always sits on the outer edges of the layer image (for a letterboxed layer: the image itself, not the black bars around it), whatever the layer's scale and shift are: the editor shows the layer unscaled and unshifted.  The layer's scale and shift (set with the pan handle and scale slider on the layer monitor) are applied to the warped result, so the layer monitor and the outputs show it scaled and shifted as usual.  A white outline in the editor marks the output frame, i.e. the part of the image the mix actually shows: when the layer is scaled up or shifted, the image is cut off at that outline.  A MIRROR effect on a POST warped layer keeps folding about the screen's axes, as without a warp.  The network still sits on the original image and follows the layer's scale and shift, so on a shifted layer the mirrored picture is not centred in the network.
 
 **Feather.**  The "Feather" slider (0 to 100, default 0) fades the warped layer out at the edge of its shape, growing inwards, in the same way as the Feather of a projection mapping outline, except that it is specified differently and the fade is a plain linear one.  The alpha is 0 on the edge of the shape, so the edge is fully transparent (black when the layer is used as a mask), and rises evenly to full strength at the feather depth.  The value is a percentage of half the frame: 100 fades all the way to the middle of the shape.  0 gives a sharp edge.  It is saved with the layer and is part of the warp undo and of copy/paste network.
 
@@ -351,7 +356,7 @@ Handles are shown only on selected knots, and only for Fluid and Broken ones.  A
 
 **Copy/paste network.**  "COPY NETWORK" copies the current layer's entire network, with its shift and scale, to a clipboard in memory; "PASTE NETWORK" replaces the current layer's network, shift and scale by it.  This works between any layers, and the clipboard is kept when leaving warp mode (not when the program is closed).
 
-**Undo and cancel.**  Layer warp has its own undo: ctrl-z (cmd-z on macOS) undoes and ctrl-y (cmd-y) redoes warp edits (knot moves, steps, knot types, PRE/POST, shifts, scale, pastes) while the editor is on; the global undo is not used for them.  "CANCEL" reverts all warp changes, shifts and scales made since entering the editor and leaves it.
+**Undo and cancel.**  Layer warp has its own undo: ctrl-z (cmd-z on macOS) undoes and ctrl-y (cmd-y) redoes warp edits (knot moves, steps, knot types, PRE/POST, feather, pastes) while the editor is on; the global undo is not used for them.  "CANCEL" reverts all warp changes made since entering the editor and leaves it.
 
 ### 
 
@@ -395,7 +400,12 @@ Leftclick the box to step through the sources: LINK, MIDI and AUDIO.  Sources th
 
 On the right of the box is the "Latency" slider (milliseconds), which shifts the incoming beat in time to compensate for the delay between the program and what you see on the output.  Each source remembers its own latency setting.  For AUDIO, this place holds the beat threshold slider instead.
 
-**Setting the start of the bar.**  The audio beat detection and a MIDI clock that was joined while already running only know the tempo, not where a bar starts.  On the MIDI and AUDIO sources, a small red box appears at the right end of the status box (it turns light blue when hovered).  Leftclick it on the first beat of a bar: the four segments restart from there, beatmatched loopstation lines and loop-beatmatched layers jump back to their beginning, and beat switching counts its intervals from that beat.  A Start message from a MIDI clock sender clears this setting again, as the bar start is then known.
+**Setting the start of the bar.**  The audio beat detection and a MIDI clock that was joined while already running only know the tempo, not where a bar starts.  On the MIDI and AUDIO sources, a small red box appears at the right end of the status box (it turns light blue when hovered).  Leftclick it on the first beat of a bar: the four segments restart from there, beatmatched loopstation lines and loop-beatmatched layers jump back to their beginning, and beat switching counts its intervals from that beat.  You don't have to hit the beat exactly: the click is snapped to the nearest beat, before or after it.
+
+- Clicking just after the beat makes that beat the bar start.  Synced lines and layers jump to the short time that has passed since it, so they stay on the beat.
+- Clicking just before the beat makes the coming beat the bar start.  Synced lines and layers jump to just before their end, and restart on that beat.
+
+A Start message from a MIDI clock sender clears this setting again, as the bar start is then known.
 
 ### Curve automation editor
 
@@ -537,7 +547,7 @@ Choosing this main menu option lands you in the preferences window.  At the left
   
   - "Keep masks on video change": when changing the content file in this layer, the layer mask will be kept.
   
-  - "Keep effects on video change": when changing the content file in this layer, all effects already present will be kept, otherwise the effects list will be cleared.
+  - "Keep effects on video change": when changing the content file in this layer, all effects already present will be kept, otherwise the effects list will be cleared. A new, empty layer has nothing to keep, so a layer file loaded into it brings its own effects and masks.
   
   - "Loopstation element stepping": when on, at the end of recording a loopstation line, the current line will be set at the next empty line.
   
@@ -596,6 +606,10 @@ Click save or cancel after making your changes.
 The MIDI control (controlling program parameters with outboard devices: knobs, sliders, scratchwheels,...) in EWOCvj 2 is split into two separate parts. 
 
 First, you can make the program learn individual MIDI commands to control certain parameters/buttons. This is done by rightmouse clicking program elements.  when "MIDI Learn" appears in the menu, you can assign a MIDI control to that element by choosing the learn option, then turning/sliding the control you want to use on your MIDI device to assign or rightmouse click to cancel assignment.  
+
+One MIDI control can drive any number of parameters and buttons at once: assigning it to another element adds that element, and the earlier ones keep responding.  Each element listens to one control only, so teaching it a new control makes it let go of the old one.
+
+The MIDI assignments of a layer's controls and effects are saved with the layer, so they come along in layer, deck, mix and project files, also when you launch them from a shelf.
 
 Second is the system called "General MIDI". This system consists of a mapping of your MIDI devices to several common controls that's used persistently throughout program use, not depending on your particular project.  Choose "Configure general MIDI" in the main menu to set it up.  There are four options (top of screen):
 

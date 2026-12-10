@@ -1073,6 +1073,94 @@ bool ComfyUIInstaller::detectNvidiaGPU(std::string& gpuNameOut) {
 #endif
 }
 
+const std::vector<int>& ComfyUIInstaller::torchCudaBuilds() {
+    static const std::vector<int> builds = []() {
+        const char* src = "ComfyUIInstaller";
+        // highest compute capability of all GPUs x10 (8.9 -> 89), 0 = unknown: the newest card decides,
+        // an older second card may then be left unsupported by the chosen build
+        int maxCC = 0;
+        int driver = 0;     // driver major version (581.57 -> 581), 0 = unknown
+        auto parseDriver = [&driver](const std::string& s) {
+            if (driver) return;
+            size_t p = s.find_first_of("0123456789");
+            if (p == std::string::npos) return;
+            try { driver = std::stoi(s.substr(p)); } catch (...) {}
+        };
+        int rc = InstallerLog::runLogged(src, "nvidia-smi --query-gpu=compute_cap,driver_version --format=csv,noheader",
+            15000, [&](const std::string& line) {
+                size_t comma = line.find(',');
+                if (comma == std::string::npos) return;
+                std::string ccs = line.substr(0, comma);
+                size_t p = ccs.find_first_of("0123456789");
+                if (p == std::string::npos) return;
+                try {
+                    int cc = (int)(std::stod(ccs.substr(p)) * 10.0 + 0.5);
+                    if (cc > maxCC) maxCC = cc;
+                } catch (...) { return; }
+                parseDriver(line.substr(comma + 1));
+            });
+        if (rc != 0 || !driver) {
+            // drivers older than 510 don't know the compute_cap field: ask for the driver version alone
+            maxCC = 0;
+            InstallerLog::runLogged(src, "nvidia-smi --query-gpu=driver_version --format=csv,noheader", 15000,
+                [&](const std::string& line) { parseDriver(line); });
+        }
+
+        std::vector<int> b;
+        bool modernArch = maxCC == 0 || maxCC >= 75;   // Turing or newer (or unknown)
+        if (modernArch && driver >= 580) b.push_back(130);
+        if (modernArch && (driver >= 570 || driver == 0)) b.push_back(128);
+        if (maxCC < 100) b.push_back(126);             // Blackwell needs cu128+
+        if (b.empty()) b.push_back(128);
+
+        std::string list;
+        for (int c : b) list += (list.empty() ? "cu" : ", cu") + std::to_string(c);
+        InstallerLog::step(src, "PyTorch CUDA build choice: " + list + " (compute capability " +
+                           (maxCC ? std::to_string(maxCC / 10) + "." + std::to_string(maxCC % 10) : "unknown") +
+                           ", driver " + (driver ? std::to_string(driver) : "unknown") + ")");
+        return b;
+    }();
+    return builds;
+}
+
+std::string ComfyUIInstaller::torchIndexUrl(int cuda) {
+    return "https://download.pytorch.org/whl/cu" + std::to_string(cuda);
+}
+
+std::string ComfyUIInstaller::torchCudaLabel(int cuda) {
+    return "CUDA " + std::to_string(cuda / 10) + "." + std::to_string(cuda % 10);
+}
+
+int ComfyUIInstaller::torchCudaOf(const std::string& pythonExe, bool& works) {
+    works = false;
+    if (pythonExe.empty() || !fs::exists(pythonExe)) return 0;
+    int cuda = 0;
+    std::string cmd = "\"" + pythonExe + "\" -c \"import torch;print('TORCHCUDA', torch.version.cuda);"
+                      "t=torch.ones(1,device='cuda');print('TORCHOK', int((t+1).sum().item()))\"";
+    InstallerLog::runLogged("ComfyUIInstaller", cmd, 120000, [&](const std::string& line) {
+        size_t p = line.find("TORCHCUDA ");
+        if (p != std::string::npos) {
+            std::string v = line.substr(p + 10);      // "12.8", "13.0" or "None"
+            size_t dot = v.find('.');
+            if (dot != std::string::npos) {
+                try { cuda = std::stoi(v.substr(0, dot)) * 10 + std::stoi(v.substr(dot + 1, 1)); } catch (...) { cuda = 0; }
+            }
+        }
+        if (line.find("TORCHOK 2") != std::string::npos) works = true;
+    });
+    return cuda;
+}
+
+bool ComfyUIInstaller::torchCudaCurrent(const std::string& pythonExe) {
+    bool works = false;
+    int cuda = torchCudaOf(pythonExe, works);
+    int want = torchCudaBuilds().front();
+    InstallerLog::step("ComfyUIInstaller", "PyTorch in " + pythonExe + ": " +
+        (cuda ? "cu" + std::to_string(cuda) : std::string("none/CPU-only")) +
+        (works ? ", runs on the GPU" : ", does not run on the GPU") + "; wanted cu" + std::to_string(want));
+    return works && cuda >= want;
+}
+
 bool ComfyUIInstaller::detectBlackwellGPU(std::string& gpuNameOut) {
     gpuNameOut.clear();
 #ifdef __APPLE__
@@ -2313,27 +2401,14 @@ void ComfyUIInstaller::installComfyUIBaseThread(InstallConfig config) {
             prog.status = "ComfyUI: Installing PyTorch (CUDA) — this is the big one, ~2-3 GB...";
             prog.percentComplete = -1.0f;
             updateProgress(prog);
-            // Try cu130 first (required for optimized kernels on Blackwell/RTX 50xx GPUs),
-            // then fall back to cu128, then cu124 for older drivers.
-            bool torchOk = runPipWithProgress(pythonExeNew,
-                "torch torchvision torchaudio "
-                "--index-url https://download.pytorch.org/whl/cu130 --upgrade",
-                prog, "PyTorch CUDA 13.0");
-            if (!torchOk) {
-                prog.status = "ComfyUI: Retrying PyTorch with CUDA 12.8...";
+            // The CUDA build this GPU + driver can run (cu130 on current cards and drivers, for the
+            // optimized Blackwell kernels), then lower builds if pip can't get it.
+            for (int cuda : torchCudaBuilds()) {
+                if (runPipWithProgress(pythonExeNew,
+                        "torch torchvision torchaudio --index-url " + torchIndexUrl(cuda) + " --upgrade",
+                        prog, "PyTorch " + torchCudaLabel(cuda))) break;
+                prog.status = "ComfyUI: Retrying PyTorch with a lower CUDA build...";
                 updateProgress(prog);
-                torchOk = runPipWithProgress(pythonExeNew,
-                    "torch torchvision torchaudio "
-                    "--index-url https://download.pytorch.org/whl/cu128 --upgrade",
-                    prog, "PyTorch CUDA 12.8");
-            }
-            if (!torchOk) {
-                prog.status = "ComfyUI: Retrying PyTorch with CUDA 12.4...";
-                updateProgress(prog);
-                runPipWithProgress(pythonExeNew,
-                    "torch torchvision torchaudio "
-                    "--index-url https://download.pytorch.org/whl/cu124 --upgrade",
-                    prog, "PyTorch CUDA 12.4");
             }
 #endif
         }
@@ -2777,30 +2852,31 @@ void ComfyUIInstaller::installFluxKleinThread(InstallConfig config) {
                 prog, "PyTorch (MPS)");
         }
 #else
-        // Upgrade if torch is missing or below cu130 (Blackwell GPUs need cu130+ for
-        // optimized comfy_kitchen CUDA kernels; cu128 falls back to slow eager mode).
+        // Our own ComfyUI gets exactly the CUDA build torchCudaBuilds() picks for this GPU + driver:
+        // upgraded when below it (Blackwell needs cu130 for the optimized comfy_kitchen kernels,
+        // cu128 falls back to slow eager mode), replaced when above it (e.g. a cu130 build on a
+        // Pascal card or an older driver, which installs fine but can't run).
         // A user-owned ComfyUI keeps the CUDA torch it already has (any cuXXX build): only a
         // missing / CPU-only torch is replaced there.
         int torchCuda = getTorchCudaVersionNum(config.installDir);
-        if (ComfyUILocation::isExternal(config.installDir) ? (torchCuda == 0) : (torchCuda < 130)) {
+        int wantCuda = torchCudaBuilds().front();
+        if (ComfyUILocation::isExternal(config.installDir) ? (torchCuda == 0) : (torchCuda != wantCuda)) {
+            InstallerLog::step("ComfyUIInstaller", "PyTorch is " +
+                (torchCuda ? "cu" + std::to_string(torchCuda) : std::string("missing or CPU-only")) +
+                ", wanted cu" + std::to_string(wantCuda));
             prog.status = "Installing/upgrading PyTorch CUDA (current: " +
                           getTorchVersion(config.installDir) + ")...";
             updateProgress(prog);
-            bool torchOk = runPipWithProgress(pythonExe,
-                "torch torchvision torchaudio "
-                "--index-url https://download.pytorch.org/whl/cu130 --upgrade",
-                prog, "PyTorch CUDA 13.0");
-            if (!torchOk) {
-                torchOk = runPipWithProgress(pythonExe,
-                    "torch torchvision torchaudio "
-                    "--index-url https://download.pytorch.org/whl/cu128 --upgrade",
-                    prog, "PyTorch CUDA 12.8");
+            // A different CUDA build of the same torch version counts as "already satisfied" for pip,
+            // so a build that has to change is removed first.
+            if (torchCuda != 0) {
+                InstallerLog::runLogged("ComfyUIInstaller",
+                    "\"" + pythonExe + "\" -m pip uninstall -y torch torchvision torchaudio", 600000);
             }
-            if (!torchOk) {
-                runPipWithProgress(pythonExe,
-                    "torch torchvision torchaudio "
-                    "--index-url https://download.pytorch.org/whl/cu124 --upgrade",
-                    prog, "PyTorch CUDA 12.4");
+            for (int cuda : torchCudaBuilds()) {
+                if (runPipWithProgress(pythonExe,
+                        "torch torchvision torchaudio --index-url " + torchIndexUrl(cuda) + " --upgrade",
+                        prog, "PyTorch " + torchCudaLabel(cuda))) break;
             }
         }
 #endif

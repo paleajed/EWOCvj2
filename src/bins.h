@@ -66,6 +66,8 @@ class BinsMain {
 		std::string previewimage = "";
 		Shelf* insertshelf = nullptr;
 		BinElement* previewbinel = nullptr;
+		BinElement* previewopenbinel = nullptr;     // the element mainprogram->prelay (the hover preview) was opened for
+		int previewtype = 0;                        // ELEM_IMAGE / ELEM_FILE / ELEM_LAYER: what the preview layer holds
 		BinElement* movingbinel = nullptr;
 		BinElement *backupbinel = nullptr;
 		BinElement* menubinel = nullptr;

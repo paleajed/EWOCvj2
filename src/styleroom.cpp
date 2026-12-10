@@ -580,7 +580,7 @@ void StyleRoom::handle() {
                 std::vector<std::string> snlm;
                 snlm.push_back("Delete element");
                 elemmenuoptions.push_back(SET_DELETE);
-                snlm.push_back("Open file(s) from disk");
+                snlm.push_back("Open media from disk");
                 elemmenuoptions.push_back(SET_OPENFILES);
                 snlm.push_back("Insert deck A");
                 elemmenuoptions.push_back(SET_INSDECKA);
@@ -605,7 +605,7 @@ void StyleRoom::handle() {
                 // Set menu when over empty element
                 this->elemmenuoptions.clear();
                 std::vector<std::string> snlm;
-                snlm.push_back("Open file(s) from disk");
+                snlm.push_back("Open media from disk");
                 elemmenuoptions.push_back(SET_OPENFILES);
                 snlm.push_back("Insert deck A");
                 elemmenuoptions.push_back(SET_INSDECKA);
@@ -808,7 +808,7 @@ void StyleRoom::handle() {
                 std::vector<std::string> snlm;
                 snlm.push_back("Delete element");
                 elemmenuoptions.push_back(SET_DELETE);
-                snlm.push_back("Open file(s) from disk");
+                snlm.push_back("Open media from disk");
                 elemmenuoptions.push_back(SET_OPENFILES);
                 snlm.push_back("Insert deck A");
                 elemmenuoptions.push_back(SET_INSDECKA);
@@ -833,7 +833,7 @@ void StyleRoom::handle() {
                 // Set menu when over empty element
                 this->elemmenuoptions.clear();
                 std::vector<std::string> snlm;
-                snlm.push_back("Open file(s) from disk");
+                snlm.push_back("Open media from disk");
                 elemmenuoptions.push_back(SET_OPENFILES);
                 snlm.push_back("Insert deck A");
                 elemmenuoptions.push_back(SET_INSDECKA);
@@ -872,7 +872,7 @@ void StyleRoom::handle() {
 	    else if (elemmenuoptions[k] == SET_OPENFILES) {
 	        // open videos/images/layer files into bin
 	        mainprogram->pathto = "OPENFILESSTYLE";
-	        std::thread filereq(&Program::get_multinname, mainprogram, "Open file(s)", "", mainprogram->currfilesdir_checked());
+	        std::thread filereq(&Program::get_multinname, mainprogram, "Open media", "", mainprogram->currfilesdir_checked());
 	        filereq.detach();
 	    }
 	    else if (elemmenuoptions[k] == SET_INSDECKA) {

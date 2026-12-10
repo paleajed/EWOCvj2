@@ -1256,22 +1256,18 @@ void SegmentationRoom::handle()
             0.00072f, 0.00120f,
             mainprogram->mx, mainprogram->my,
             mainprogram->xvtxtoscr(this->promptBox->vtxcoords->w - 0.05f),
-            0.05f, 4, 0, nullptr);
+            0.05f, 4, 0, nullptr, &this->promptScroll);
         this->promptstr = "";
         for (auto& line : this->promptlines) {
             if (!this->promptstr.empty()) this->promptstr += " ";
             this->promptstr += line;
         }
     } else {
-        int count = 0;
-        for (auto& line : this->promptlines) {
-            if (count == 6) break;
-            render_text(line, white,
-                        this->promptBox->vtxcoords->x1 + 0.025f,
-                        this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f - (0.05f * count),
-                        0.00072f, 0.00120f);
-            count++;
-        }
+        // (as many lines as while editing, so the scroll position means the same in both)
+        render_scrolled_lines(this->promptlines, this->promptBox, this->promptScroll, 4,
+                              this->promptBox->vtxcoords->x1 + 0.025f,
+                              this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f,
+                              0.00072f, 0.00120f, 0.05f);
     }
 
     if (this->promptBox->in()) {

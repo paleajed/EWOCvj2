@@ -153,6 +153,11 @@ add_executable(EWOCvj2 WIN32 ${MACOS_BUNDLE_FLAG}
         SAMInstaller.cpp
         InstallerLog.h
         InstallerLog.cpp
+        Updater.h
+        Updater.cpp
+        version.h
+        CrashReporter.h
+        CrashReporter.cpp
         segmentationroom.h
         segmentationroom.cpp
 )

@@ -32,7 +32,8 @@ typedef enum {
     VGEN_BROWSEIMAGE = 1,
     VGEN_EXPORT = 2,
     VGEN_CLEARIMAGE = 3,
-    VGEN_QUIT = 4
+    VGEN_QUIT = 4,
+    VGEN_FULLSCREEN = 5
 } VGENMENU_OPTION;
 
 // History item for generated outputs
@@ -251,6 +252,8 @@ public:
     Boxx* msrDescBox[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     std::string msrDescStr[5];
     std::vector<std::string> msrDescLines[5];
+    int promptScroll = 0;           // first shown line of the (scene) prompt box, kept between edits
+    int msrDescScroll[5] = {0};     // same for the description boxes
     int msrEditIdx = -1;
 
     // Progress state (cached from callback)

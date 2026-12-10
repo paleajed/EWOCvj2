@@ -508,9 +508,7 @@ static void set_layer_mixmode(Layer *lay, const OscMsg &m) {
 		for (size_t k = 0; k < names.size(); k++) {
 			if (sanitize(names[k]) != key) continue;
 			if ((int)k < numbuiltin) {
-				bn->blendtype = (BLEND_TYPE)(k + 1);
-				bn->ffglmixernr = -1;
-				bn->isfmixernr = -1;
+				bn->set_native_blendtype((BLEND_TYPE)(k + 1));
 			}
 			else if (k - numbuiltin < mainprogram->ffglmixernames.size()) {
 				bn->set_ffglmixer((int)(k - numbuiltin));
@@ -523,9 +521,7 @@ static void set_layer_mixmode(Layer *lay, const OscMsg &m) {
 		}
 	}
 	else if (arg_num(m, 0, v) && (int)v >= 1 && (int)v <= numbuiltin) {
-		bn->blendtype = (BLEND_TYPE)(int)v;
-		bn->ffglmixernr = -1;
-		bn->isfmixernr = -1;
+		bn->set_native_blendtype((BLEND_TYPE)(int)v);
 	}
 }
 
@@ -539,15 +535,11 @@ static void set_layer_wipe(Layer *lay, const OscMsg &m) {
 		bn->set_isfmixer(isfnr);
 	}
 	else if (nr == -1) {
-		bn->blendtype = MIXING;
-		bn->ffglmixernr = -1;
-		bn->isfmixernr = -1;
+		bn->set_native_blendtype(MIXING);
 	}
 	else {
-		bn->blendtype = WIPE;
+		bn->set_native_blendtype(WIPE);
 		bn->wipetype = nr;
-		bn->ffglmixernr = -1;
-		bn->isfmixernr = -1;
 	}
 }
 
@@ -1024,7 +1016,7 @@ static void handle_queue(Layer *lay, int set, const std::vector<std::string> &t,
 			}
 		}
 		else if (t[i + 1] == "load") {
-			// load a file into the queue place, as the "Open file(s)" entry of the clip menu does.  The last place is
+			// load a file into the queue place, as the "Open media" entry of the clip menu does.  The last place is
 			// the empty one: the file is added to the end of the queue.
 			std::string path;
 			if (!arg_str(m, 0, path)) return;

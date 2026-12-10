@@ -821,6 +821,7 @@ struct PM {
     bool promptOn = false, promptEditing = false;
     std::string promptstr;
     std::vector<std::string> promptlines;
+    int promptscroll = 0;   // first shown line of the prompt box, kept between edits
 
     // segmentation job
     SAMSegmentation *sam = nullptr;
@@ -5497,7 +5498,7 @@ void projmap_ui() {
         if (mainprogram->renaming == EDIT_SEGPROMPT) {
             P.promptlines = do_text_input_multiple_lines(
                 P.textbox->vtxcoords->x1 + 0.025f, P.textbox->vtxcoords->y1 + th - 0.1f, 0.00072f, 0.00120f,
-                mainprogram->mx, mainprogram->my, mainprogram->xvtxtoscr(tw - 0.05f), 0.05f, 4, 0, nullptr);
+                mainprogram->mx, mainprogram->my, mainprogram->xvtxtoscr(tw - 0.05f), 0.05f, 4, 0, nullptr, &P.promptscroll);
             P.promptstr.clear();
             for (auto &line : P.promptlines) {
                 if (!P.promptstr.empty()) P.promptstr += " ";

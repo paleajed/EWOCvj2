@@ -1063,7 +1063,8 @@ void ReCoNetInstaller::installPyTorchThread(ReCoNetInstallConfig config) {
 #ifdef __APPLE__
     prog.status = "Installing PyTorch (MPS/Metal) — this may take a few minutes...";
 #else
-    prog.status = "Installing PyTorch with CUDA " + config.cudaVersion + " (this may take 10-20 minutes)...";
+    prog.status = "Installing PyTorch with " + ComfyUIInstaller::torchCudaLabel(ComfyUIInstaller::torchCudaBuilds().front()) +
+                  " (this may take 10-20 minutes)...";
 #endif
     prog.stepsCompleted = 1;
     prog.percentComplete = 33.0f;
@@ -1077,15 +1078,14 @@ void ReCoNetInstaller::installPyTorchThread(ReCoNetInstallConfig config) {
 
         bool torchResult = installPrerequisiteWithLock(
             PrerequisiteIds::PYTORCH_CUDA,
-            [pythonPathCopy]() { return isPyTorchInstalled(pythonPathCopy); },
+            [pythonPathCopy]() { return isPyTorchCudaCurrent(pythonPathCopy); },
             [self, pythonPathCopy, configCopy]() -> bool {
-                std::vector<std::string> packages = {"torch", "torchvision", "torchaudio"};
 #ifdef __APPLE__
                 // macOS: use standard PyPI (includes MPS support)
+                std::vector<std::string> packages = {"torch", "torchvision", "torchaudio"};
                 return self->runPipInstallMultiple(pythonPathCopy, packages, "");
 #else
-                return self->runPipInstallMultiple(pythonPathCopy, packages,
-                                                  self->getPyTorchIndexUrl(configCopy.cudaVersion));
+                return self->installPyTorchCuda(pythonPathCopy);
 #endif
             },
             5000,
@@ -1447,12 +1447,14 @@ void ReCoNetInstaller::installAllThread(ReCoNetInstallConfig config) {
         ReCoNetInstallProgress* progPtr = &prog;
 
         auto isInstalledFn = [pythonPathCopy]() {
-            return isPyTorchInstalled(pythonPathCopy);
+            return isPyTorchCudaCurrent(pythonPathCopy);
         };
 
         auto installFn = [self, pythonPathCopy, configCopy, cancelFlag, progPtr]() -> bool {
             progPtr->state = ReCoNetInstallProgress::State::INSTALLING_PACKAGES;
-            progPtr->status = "Step 3/7: Installing PyTorch with CUDA " + configCopy.cudaVersion + " (this may take 10-20 minutes)...";
+            progPtr->status = "Step 3/7: Installing PyTorch with " +
+                ComfyUIInstaller::torchCudaLabel(ComfyUIInstaller::torchCudaBuilds().front()) +
+                " (this may take 10-20 minutes)...";
             progPtr->stepsCompleted = 4;
             progPtr->percentComplete = 40.0f;
             self->updateProgress(*progPtr);
@@ -1461,15 +1463,14 @@ void ReCoNetInstaller::installAllThread(ReCoNetInstallConfig config) {
                 return false;
             }
 
-            std::vector<std::string> pytorchPkgs = {"torch", "torchvision", "torchaudio"};
 #ifdef __APPLE__
+            std::vector<std::string> pytorchPkgs = {"torch", "torchvision", "torchaudio"};
             // macOS: standard PyPI (includes MPS/Metal support)
             if (!self->runPipInstallMultiple(pythonPathCopy, pytorchPkgs, "")) {
                 return false;
             }
 #else
-            std::string indexUrl = self->getPyTorchIndexUrl(configCopy.cudaVersion);
-            if (!self->runPipInstallMultiple(pythonPathCopy, pytorchPkgs, indexUrl)) {
+            if (!self->installPyTorchCuda(pythonPathCopy)) {
                 return false;
             }
 #endif
@@ -2316,14 +2317,25 @@ void ReCoNetInstaller::setError(const std::string& error) {
     progress.errorMessage = error;
 }
 
-std::string ReCoNetInstaller::getPyTorchIndexUrl(const std::string& cudaVersion) {
-    if (cudaVersion == "12.8") {
-        return PYTORCH_INDEX_CU128;
-    } else if (cudaVersion == "12.6") {
-        return PYTORCH_INDEX_CU126;
-    } else if (cudaVersion == "11.8") {
-        return PYTORCH_INDEX_CU118;
+bool ReCoNetInstaller::installPyTorchCuda(const std::string& pythonPath) {
+    std::vector<std::string> packages = {"torch", "torchvision", "torchaudio"};
+    bool works = false;
+    if (ComfyUIInstaller::torchCudaOf(pythonPath, works) != 0) {
+        std::string output;
+        int exitCode = 0;
+        runCommand("\"" + pythonPath + "\" -m pip uninstall -y torch torchvision torchaudio", output, exitCode, 600000);
     }
-    // Default to CUDA 12.8
-    return PYTORCH_INDEX_CU128;
+    for (int cuda : ComfyUIInstaller::torchCudaBuilds()) {
+        InstallerLog::step("ReCoNetInstaller", "Installing PyTorch " + ComfyUIInstaller::torchCudaLabel(cuda));
+        if (runPipInstallMultiple(pythonPath, packages, ComfyUIInstaller::torchIndexUrl(cuda))) return true;
+    }
+    return false;
+}
+
+bool ReCoNetInstaller::isPyTorchCudaCurrent(const std::string& pythonPath) {
+#ifdef __APPLE__
+    return isPyTorchInstalled(pythonPath);
+#else
+    return ComfyUIInstaller::torchCudaCurrent(pythonPath);
+#endif
 }

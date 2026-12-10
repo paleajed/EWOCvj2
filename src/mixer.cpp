@@ -895,28 +895,10 @@ void Param::deautomate() {
 void Param::register_midi() {
     this->midiport = canonical_midiport(this->midiport);  // device names saved by older versions
     if (this->midiport == "") return;
-    registered_midi &rm = mainmix->midi_registrations[!mainprogram->prevmodus][this->midi[0]][this->midi[1]][this->midiport];
-    // a MIDI control drives only one target: detach whatever was registered to it before
-    if (rm.but) {
-        rm.but->midi[0] = -1;
-        rm.but->midi[1] = -1;
-        rm.but->midiport = "";
-        rm.but = nullptr;
-    }
-    if (rm.par && rm.par != this) {
-        rm.par->midi[0] = -1;
-        rm.par->midi[1] = -1;
-        rm.par->midiport = "";
-        rm.par = nullptr;
-    }
-    if (rm.midielem) {
-        rm.midielem->midi0 = -1;
-        rm.midielem->midi1= -1;
-        rm.midielem->midiport = "";
-        rm.midielem = nullptr;
-    }
-
-    rm.par = this;
+    // a param listens to one control only, but a control can drive any number of targets:
+    // drop what this param was registered to before, and add it to the new control
+    mainmix->unlink_midi_target(!mainprogram->prevmodus, this);
+    mainmix->midi_registrations[!mainprogram->prevmodus][this->midi[0]][this->midi[1]][this->midiport].pars.push_back(this);
 }
 
 void Param::unregister_midi() {
@@ -941,21 +923,26 @@ void Mixer::forget_midi_target(const void *target) {
     // remove every MIDI registration pointing to target (a Button, Param or MidiElement)
     // and drop pending MIDI actions for it
     if (!target) return;
-    for (auto &comp : this->midi_registrations) {
-        for (auto &m0 : comp.second) {
-            for (auto &m1 : m0.second) {
-                for (auto &port : m1.second) {
-                    registered_midi &rm = port.second;
-                    if (rm.but == target) rm.but = nullptr;
-                    if (rm.par == target) rm.par = nullptr;
-                    if (rm.midielem == target) rm.midielem = nullptr;
-                }
+    this->unlink_midi_target(false, target);
+    this->unlink_midi_target(true, target);
+    if (this->midiparam == target) this->midiparam = nullptr;
+    if (this->midibutton == target) this->midibutton = nullptr;
+    std::erase_if(this->midishelfbuttons, [target](Button *but) { return but == target; });
+}
+
+void Mixer::unlink_midi_target(bool comp, const void *target) {
+    auto it = this->midi_registrations.find(comp);
+    if (it == this->midi_registrations.end()) return;
+    for (auto &m0 : it->second) {
+        for (auto &m1 : m0.second) {
+            for (auto &port : m1.second) {
+                registered_midi &rm = port.second;
+                std::erase_if(rm.buts, [target](Button *but) { return but == target; });
+                std::erase_if(rm.pars, [target](Param *par) { return par == target; });
+                if (rm.midielem == target) rm.midielem = nullptr;
             }
         }
     }
-    if (this->midiparam == target) this->midiparam = nullptr;
-    if (this->midibutton == target) this->midibutton = nullptr;
-    if (this->midishelfbutton == target) this->midishelfbutton = nullptr;
 }
 
 void Param::ffglset_parameter_to(FFGLParameter &src) {
@@ -2955,8 +2942,8 @@ Effect* Layer::do_add_effect(EFFECT_TYPE type, int pos, bool comp, bool cat, int
 		linepos += evec[i]->numrows;
 	}
 	// scroll down if the effect's bottom line falls off the display
-	if (linepos + effect->numrows - this->effscroll[cat] > mainprogram->efflines) {
-		this->effscroll[cat] = linepos + effect->numrows - mainprogram->efflines;
+	if (linepos + effect->numrows - this->effscroll[cat] > this->visefflines()) {
+		this->effscroll[cat] = linepos + effect->numrows - this->visefflines();
 	}
 	// scroll up if the effect's top line is above the display
 	if (this->effscroll[cat] > linepos) {
@@ -3094,8 +3081,8 @@ void Layer::delete_effect(int pos, bool connect) {
     }
 
     this->numefflines[cat] -= effect->numrows;
-    if (this->numefflines[cat] - this->effscroll[cat] < mainprogram->efflines) {
-        this->effscroll[cat] = std::max(0, this->numefflines[cat] - mainprogram->efflines);
+    if (this->numefflines[cat] - this->effscroll[cat] < this->visefflines()) {
+        this->effscroll[cat] = std::max(0, this->numefflines[cat] - this->visefflines());
     }
 
 	evec.erase(evec.begin() + pos);
@@ -3622,7 +3609,7 @@ Layer::Layer(bool comp) {
     this->beatdetbut->box->reserved = true;
     this->beatdetbut->layer = this;
     this->beatdetbut->box->tooltiptitle = "Beat switch queue ";
-    this->beatdetbut->box->tooltip = "Leftclick turns on/off beat switching for the queue of this layer.  Rightclicking pops up a menu for selecting the interval length. ";
+    this->beatdetbut->box->tooltip = "Leftclick turns on/off beat switching for the queue of this layer.  Select the interval length in the popup. ";
 	this->mixbox = new Boxx;
     this->mixbox->tooltiptitle = "Set layer mix mode ";
     this->mixbox->tooltip = "Left or rightclick for choosing how to mix this layer with the previous ones: blendmode or local wipe.  Also accesses colorkeying. ";
@@ -3929,7 +3916,7 @@ Layer::Layer(bool comp) {
     this->laymasked->box->lcolor[1] = 0.7;
     this->laymasked->box->lcolor[2] = 0.7;
     this->laymasked->box->lcolor[3] = 1.0;
-    this->laymasked->box->vtxcoords->y1 = 1.0f - mainprogram->layh * 1.5f - 0.44f;
+    this->laymasked->box->vtxcoords->y1 = 1.0f - mainprogram->layh * 1.5f - 0.365f;
     this->laymasked->box->vtxcoords->w = 0.0375f;
     this->laymasked->box->vtxcoords->h = 0.06f;
     this->laymasked->box->upvtxtoscr();
@@ -3942,7 +3929,7 @@ Layer::Layer(bool comp) {
     this->editmaskbox->lcolor[1] = 0.7;
     this->editmaskbox->lcolor[2] = 0.7;
     this->editmaskbox->lcolor[3] = 1.0;
-    this->editmaskbox->vtxcoords->y1 = 1.0f - mainprogram->layh * 1.5f - 0.50f;
+    this->editmaskbox->vtxcoords->y1 = 1.0f - mainprogram->layh * 1.5f - 0.425f;
     this->editmaskbox->vtxcoords->w = 0.0375f;
     this->editmaskbox->vtxcoords->h = 0.06f;
     this->editmaskbox->upvtxtoscr();
@@ -4039,6 +4026,7 @@ Layer::Layer(bool comp) {
 }
 
 Layer::~Layer() {
+    layerwarp_forget(this);   // (the layer warp editor keeps pointers to the layers of its session)
     // an on-the-fly hap encode may still be running: it must not swap into a layer that is gone
     // (the binel itself is never freed while otflay is set, see hap_encode())
     if (this->hapbinel && this->hapbinel->otflay == this) {
@@ -5029,9 +5017,10 @@ Layer* Mixer::copy_mask_layer(Layer* srcMask, std::vector<Layer*>& dstVec, Layer
         this->clonesets[srcMask->clonesetnr]->emplace(resultMask);
     }
 
-	resultMask->shiftx->value = srcMask->shiftx->value;
-	resultMask->shifty->value = srcMask->shifty->value;
-	resultMask->scale->value = srcMask->scale->value;
+	// (a duplicate leaves the cloneset: it has to keep rendering unshifted if the original did)
+	resultMask->shiftx->value = dup ? srcMask->render_shiftx() : srcMask->shiftx->value;
+	resultMask->shifty->value = dup ? srcMask->render_shifty() : srcMask->shifty->value;
+	resultMask->scale->value = dup ? srcMask->render_scale() : srcMask->scale->value;
 	resultMask->speed->value = srcMask->speed->value;
 	resultMask->opacity->value = srcMask->opacity->value;
 	resultMask->playbut->value = srcMask->playbut->value;
@@ -5428,6 +5417,7 @@ void make_layboxes(bool post_walk) {
                     	}
                     	if (mainprogram->effcat[vnode->layer->deck]->value == 1 && !vnode->layer->mutebut->value) {
                     		if ((vnode)->layer == mainmix->currlay[!mainprogram->prevmodus]) {
+                    			effectspresent = false;
                     			for (auto eff : vnode->layer->effects[1]) {
                     				if (eff->onoffbutton->value) {
                     					effectspresent = true;
@@ -5518,7 +5508,8 @@ void make_layboxes(bool post_walk) {
                         	}
                         	if (mainprogram->effcat[vnode->layer->deck]->value == 1 && !vnode->layer->mutebut->value) {
                         		if ((vnode)->layer == mainmix->currlay[!mainprogram->prevmodus]) {
-                        			for (auto eff : vnode->layer->effects[1]) {
+                       				effectspresent = false;
+                     				for (auto eff : vnode->layer->effects[1]) {
                         				if (eff->onoffbutton->value) {
                         					effectspresent = true;
                         					lasteffect = eff;
@@ -5611,7 +5602,7 @@ void make_layboxes(bool post_walk) {
                 testlay->colorbox->lcolor[1] = 0.7;
                 testlay->colorbox->lcolor[2] = 0.7;
                 testlay->colorbox->lcolor[3] = 1.0;
-				testlay->colorbox->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.1f;
+				testlay->colorbox->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.08f;
 				testlay->colorbox->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1;
 				testlay->colorbox->vtxcoords->w = 0.075f;
 				testlay->colorbox->vtxcoords->h = 0.075f;
@@ -5621,12 +5612,12 @@ void make_layboxes(bool post_walk) {
                 // shift effectboxes and parameterboxes according to position in stack and scrollposition of stack
                 if (testlay->ffglsourcenr != -1 || testlay->isfsourcenr != -1 || testlay->compsourcenr != -1) {
                     testlay->sourcebox->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.075f;
-                    testlay->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + (0.075f *
+                    testlay->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + testlay->headshift() + (0.075f *
                                                                                             (testlay->effscroll[mainprogram->effcat[testlay->deck]->value] + testlay->transextra));
                 }
                 if (testlay->blendnode->ffglmixernr != -1 || testlay->blendnode->isfmixernr != -1) {
                     testlay->blendnode->mixerbox->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.075f;
-                    testlay->blendnode->mixerbox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + (0.075f *
+                    testlay->blendnode->mixerbox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + testlay->headshift() + (0.075f *
                                                                                             (testlay->effscroll[mainprogram->effcat[testlay->deck]->value] + testlay->transextra)) - (testlay->numrows) * 0.075f;
                 }
                 std::vector<Effect*> &evec = testlay->choose_effects();
@@ -5643,7 +5634,7 @@ void make_layboxes(bool post_walk) {
                         eff->box->vtxcoords->y1 = preveff->box->vtxcoords->y1 - 0.075f;
                     }
                     else {
-                        eff->box->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + (0.075f *
+                        eff->box->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + testlay->headshift() + (0.075f *
                                                                                       (testlay->effscroll[mainprogram->effcat[testlay->deck]->value] + testlay->transextra));
                         eff->box->vtxcoords->y1 -= (testlay->blendnode->numrows) * (testlay->blendnode->ffglmixernr != -1) * 0.075f;
                         eff->box->vtxcoords->y1 -= (testlay->blendnode->numrows) * (testlay->blendnode->isfmixernr != -1) * 0.075f;
@@ -5690,26 +5681,26 @@ void make_layboxes(bool post_walk) {
                 testlay->opacity->box->lcolor[2] = 0.7;
                 testlay->opacity->box->lcolor[3] = 1.0;
 				testlay->opacity->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1;
-				testlay->opacity->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f;
+				testlay->opacity->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f + testlay->headshift();
 				testlay->opacity->box->vtxcoords->w = mainprogram->layw * 1.5f * 0.25f;
 				testlay->opacity->box->vtxcoords->h = 0.075f;
 				testlay->opacity->box->upvtxtoscr();
 
                 // GUI box of layer audio volume slider
                 testlay->volume->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + mainprogram->layw * 1.5f * 0.30f;
-                testlay->volume->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f;
+                testlay->volume->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f + testlay->headshift();
                 testlay->volume->box->vtxcoords->w = mainprogram->layw * 1.5f * 0.25f;
                 testlay->volume->box->vtxcoords->h = 0.075f;
                 testlay->volume->box->upvtxtoscr();
 
                 // GUI boxes of layer upscale
                 testlay->upscale->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + mainprogram->layw * 1.5f * 0.60f;
-                testlay->upscale->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f;
+                testlay->upscale->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f + testlay->headshift();
                 testlay->upscale->box->vtxcoords->w = mainprogram->layw * 1.5f * 0.25f;
                 testlay->upscale->box->vtxcoords->h = 0.075f;
                 testlay->upscale->box->upvtxtoscr();
                 testlay->rcassharpness->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + mainprogram->layw * 1.5f * 0.9f;
-                testlay->rcassharpness->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f;
+                testlay->rcassharpness->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1 - 0.225f + testlay->headshift();
                 testlay->rcassharpness->box->vtxcoords->w = mainprogram->layw * 1.5f * 0.25f;
                 testlay->rcassharpness->box->vtxcoords->h = 0.075f;
                 testlay->rcassharpness->box->upvtxtoscr();
@@ -5864,6 +5855,19 @@ void make_layboxes(bool post_walk) {
 				testlay->loopbox->vtxcoords->h = 0.075f;
 				testlay->loopbox->upvtxtoscr();
 
+                // media without multiple frames: the speed, transport, loop and scrub boxes are not shown.  Park them
+                // far outside the screen so nothing can hit them, the rest moved up (see headshift())
+                if (!testlay->has_transport()) {
+                    Boxx *hidden[] = {testlay->speed->box, testlay->playbut->box, testlay->bouncebut->box,
+                                      testlay->revbut->box, testlay->frameforward->box, testlay->framebackward->box,
+                                      testlay->lpbut->box, testlay->stopbut->box, testlay->genmidibut->box,
+                                      testlay->loopbox};
+                    for (Boxx *hb : hidden) {
+                        hb->vtxcoords->y1 = 10.0f;
+                        hb->upvtxtoscr();
+                    }
+                }
+
 				if (mainprogram->nodesmain->linked) {
 					if (testlay->pos > 0) {
 						testlay->node->box->scrcoords->x1 = testlay->blendnode->box->scrcoords->x1 -
@@ -5880,7 +5884,7 @@ void make_layboxes(bool post_walk) {
                 testlay->chdir->box->lcolor[1] = 0.7;
                 testlay->chdir->box->lcolor[2] = 0.7;
                 testlay->chdir->box->lcolor[3] = 1.0;
-				testlay->chdir->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.46f;
+				testlay->chdir->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.53f;
 				testlay->chdir->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1;
 				testlay->chdir->box->vtxcoords->w = 0.0375f;
 				testlay->chdir->box->vtxcoords->h = 0.075f;
@@ -5891,7 +5895,7 @@ void make_layboxes(bool post_walk) {
                 testlay->chinv->box->lcolor[1] = 0.7;
                 testlay->chinv->box->lcolor[2] = 0.7;
                 testlay->chinv->box->lcolor[3] = 1.0;
-				testlay->chinv->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.5075f;
+				testlay->chinv->box->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.57f;
 				testlay->chinv->box->vtxcoords->y1 = testlay->mixbox->vtxcoords->y1;
 				testlay->chinv->box->vtxcoords->w = 0.0375f;
 				testlay->chinv->box->vtxcoords->h = 0.075f;
@@ -7695,9 +7699,63 @@ void Mixer::vidbox_handle() {
 	}
 }
 
+bool Layer::follows_masked_layer() {
+    if (!this->ismask || this->clonesetnr == -1) return false;
+    Layer *par = this->parentlayer;
+    if (!par || par == this || par->clonesetnr != this->clonesetnr) return false;
+
+    // the effect this is a mask of, nullptr for a layer mask
+    Effect *owner = nullptr;
+    for (int m = 0; m < 2; m++) {
+        for (Effect *eff : par->effects[m]) {
+            if (std::find(eff->masks.begin(), eff->masks.end(), this) == eff->masks.end()) continue;
+            if (m == 1) return false;   // stream effects work after the shift: screen space
+            owner = eff;
+        }
+    }
+
+    // a MIRROR applies shift and scale itself: where the mask is then looked up in screen space it has to keep them
+    Effect *last = nullptr;
+    for (Effect *eff : par->effects[0]) {
+        if (eff->onoffbutton->value) last = eff;
+    }
+    for (Effect *eff : par->effects[0]) {
+        const bool mirror = eff->type == MIRROR && eff->onoffbutton->value;
+        if (eff == owner) return !mirror || eff == last;
+        if (mirror) return false;
+    }
+    return true;
+}
+
+float Layer::render_shiftx() {
+    return this->follows_masked_layer() ? 0.0f : this->shiftx->value;
+}
+
+float Layer::render_shifty() {
+    return this->follows_masked_layer() ? 0.0f : this->shifty->value;
+}
+
+float Layer::render_scale() {
+    return this->follows_masked_layer() ? 1.0f : this->scale->value;
+}
+
+bool Layer::has_transport() {
+    return !(this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr || this->numf <= 1);
+}
+
+int Layer::visefflines() {
+    return mainprogram->efflines + (this->has_transport() ? 0 : 2);
+}
+
+float Layer::headshift() {
+    return this->has_transport() ? 0.0f : 0.15f;
+}
+
 bool Layer::handle_loopbox()
 {
 	bool ends = false;
+    // grey loopbox (empty layer, source plugin, still image): nothing to loop, so no rightmouse menus
+    bool hasloop = (this->numf > 1);
     if (this->loopbox->in()) {
         //special cases
         if (pdistance(mainprogram->mx, mainprogram->my, this->loopbox->scrcoords->x1 + this->startframe->value *
@@ -7730,7 +7788,7 @@ bool Layer::handle_loopbox()
                 this->scritching = 2;
                 mainprogram->leftmousedown = false;
             }
-            if (mainprogram->menuactivation) {
+            if (mainprogram->menuactivation && hasloop) {
                 mainprogram->parammenu3->state = 2;
                 mainmix->learnparam = this->startframe;
                 mainmix->learnbutton = nullptr;
@@ -7770,7 +7828,7 @@ bool Layer::handle_loopbox()
                 this->scritching = 3;
                 mainprogram->leftmousedown = false;
             }
-            if (mainprogram->menuactivation) {
+            if (mainprogram->menuactivation && hasloop) {
                 mainprogram->parammenu3->state = 2;
                 mainmix->learnparam = this->endframe;
                 mainmix->learnbutton = nullptr;
@@ -7794,7 +7852,7 @@ bool Layer::handle_loopbox()
                 mainprogram->leftmousedown = false;
             }
         }
-        if (mainprogram->menuactivation && !ends) {
+        if (mainprogram->menuactivation && !ends && hasloop) {
         	if (this == mainsegmentationroom->prelay || this == mainsegmentationroom->trackScrubLay)
         	{
         		mainprogram->segloopmenu->state = 2;
@@ -7804,6 +7862,10 @@ bool Layer::handle_loopbox()
         		mainprogram->loopmenu->state = 2;
         	}
             mainmix->mouselayer = this;
+            mainprogram->menuactivation = false;
+        }
+        if (!hasloop) {
+            // swallow the rightclick so no other menu opens from the grey loopbox
             mainprogram->menuactivation = false;
         }
     }
@@ -8121,7 +8183,30 @@ void Layer::display() {
 		Boxx* box = this->node->vidbox;
         mainprogram->frontbatch = true;  // allow alpha
  		mainprogram->directmode = true;
-    	if (std::find(mainmix->currlays[!mainprogram->prevmodus].begin(), mainmix->currlays[!mainprogram->prevmodus].end(), this) != mainmix->currlays[!mainprogram->prevmodus].end()) {
+		// a clone mask is rendered unshifted (see follows_masked_layer()), but its monitor shows it shifted and scaled
+		// like the layer it masks.  (not when the monitor shows the stream with its effects)
+		const bool streamview = mainprogram->effcat[this->deck]->value == 1 && !this->mutebut->value &&
+				this == mainmix->currlay[!mainprogram->prevmodus];
+		if (this->follows_masked_layer() && !streamview) {
+			const bool selected = std::find(mainmix->currlays[!mainprogram->prevmodus].begin(), mainmix->currlays[!mainprogram->prevmodus].end(), this) != mainmix->currlays[!mainprogram->prevmodus].end();
+			bool effectspresent = false;
+			for (Effect *eff : this->effects[0]) {
+				if (eff->onoffbutton->value) effectspresent = true;
+			}
+			const bool genfullres = this->isfsourcenr != -1 || this->compsourcenr != -1;
+			const float xs = (genfullres || this->xss <= 0.001f) ? 1.0f : this->xss;
+			const float ys = (genfullres || this->yss <= 0.001f) ? 1.0f : this->yss;
+			const float sc = this->scale->value;
+			const float sy = (genfullres && !effectspresent) ? -this->shifty->value : this->shifty->value;
+			const float y = this->yflipped ? box->vtxcoords->y1 + box->vtxcoords->h : box->vtxcoords->y1;
+			const float h = this->yflipped ? -box->vtxcoords->h : box->vtxcoords->h;
+			draw_box(nullptr, alphablack, box->vtxcoords->x1, y, box->vtxcoords->w, h,
+					 2.0f * this->shiftx->value * xs / sc, 2.0f * sy * ys / sc, 1.0f / sc, 1.0f, 0, box->tex,
+					 glob->w, glob->h, false);
+			// the border is drawn separately: it would move along with the texture coordinates
+			draw_box(selected ? white : green, alphablack, box, -1);
+		}
+    	else if (std::find(mainmix->currlays[!mainprogram->prevmodus].begin(), mainmix->currlays[!mainprogram->prevmodus].end(), this) != mainmix->currlays[!mainprogram->prevmodus].end()) {
     		if (this->yflipped)
     		{
     			mainprogram->uniformCache->setBool("maskyflip", true);
@@ -8829,7 +8914,7 @@ void Layer::display() {
                     mixstr = "CKey";
                     if (this->pos > 0) {
                         draw_box(this->colorbox, -1);
-                        render_text("Color", white, this->mixbox->vtxcoords->x1 + 0.12f,
+                        render_text("Color", white, this->mixbox->vtxcoords->x1 + 0.09f,
                                     1.0f - (mainprogram->layh + 0.135f) + 0.03f, 0.00045f, 0.00075f);
                     }
                     break;
@@ -8837,7 +8922,7 @@ void Layer::display() {
                     mixstr = "ChrKey";
                     if (this->pos > 0) {
                         draw_box(this->colorbox, -1);
-                        render_text("Hue", white, this->mixbox->vtxcoords->x1 + 0.12f,
+                        render_text("Hue", white, this->mixbox->vtxcoords->x1 + 0.09f,
                                     1.0f - (mainprogram->layh + 0.135f) + 0.03f, 0.00045f, 0.00075f);
                     }
                     break;
@@ -8845,7 +8930,7 @@ void Layer::display() {
                     mixstr = "LumKey";
                     if (this->pos > 0) {
                         draw_box(this->colorbox, -1);
-                        render_text("Grey", white, this->mixbox->vtxcoords->x1 + 0.12f,
+                        render_text("Grey", white, this->mixbox->vtxcoords->x1 + 0.09f,
                                     1.0f - (mainprogram->layh + 0.135f) + 0.03f, 0.00045f, 0.00075f);
                     }
                     break;
@@ -8915,26 +9000,32 @@ void Layer::display() {
             std::vector<Effect *> &evec = this->choose_effects();
 
             // Draw and handle effect stack scrollboxes
-            if (mainmix->currlay[!mainprogram->prevmodus]->deck == 0) {
-                this->effscroll[cat] = mainprogram->handle_scrollboxes(*mainprogram->effscrollupA,
-                                                                       *mainprogram->effscrolldownA,
+            // the up box sits at the opacity slider, the down box at the "Add effect" box (placed further down),
+            // both just inside the right edge of the greenbox
+            auto handle_effscrollboxes = [&]() {
+                const float scrx = greenbox.vtxcoords->x1 + greenbox.vtxcoords->w - 0.0375f - 0.005f;
+                Boxx *upbox = mainmix->currlay[!mainprogram->prevmodus]->deck == 0 ? mainprogram->effscrollupA : mainprogram->effscrollupB;
+                Boxx *downbox = mainmix->currlay[!mainprogram->prevmodus]->deck == 0 ? mainprogram->effscrolldownA : mainprogram->effscrolldownB;
+                upbox->vtxcoords->x1 = scrx;
+                upbox->vtxcoords->y1 = this->opacity->box->vtxcoords->y1;
+                upbox->upvtxtoscr();
+                downbox->vtxcoords->x1 = scrx;
+                downbox->vtxcoords->y1 = mainprogram->addeffectbox->vtxcoords->y1;
+                downbox->upvtxtoscr();
+                this->effscroll[cat] = mainprogram->handle_scrollboxes(*upbox, *downbox,
                                                                        this->numefflines[cat], this->effscroll[cat],
-                                                                       mainprogram->efflines);
-            } else {
-                this->effscroll[cat] = mainprogram->handle_scrollboxes(*mainprogram->effscrollupB,
-                                                                       *mainprogram->effscrolldownB,
-                                                                       this->numefflines[cat], this->effscroll[cat],
-                                                                       mainprogram->efflines);
-            }
+                                                                       this->visefflines());
+            };
+            if (mainprogram->queueing) handle_effscrollboxes();
             // the wheel also scrolls a source's parameter rows when the layer has no effects
             if (this->effects[cat].size() || this->ffglsourcenr != -1 || this->isfsourcenr != -1 || this->compsourcenr != -1) {
                 if (greenbox.in()) {
                     if (mainprogram->my > mainprogram->yvtxtoscr(mainprogram->layh)) {
-                        if (mainprogram->mousewheel && this->numefflines[cat] > mainprogram->efflines) {
+                        if (mainprogram->mousewheel && this->numefflines[cat] > this->visefflines()) {
                             this->effscroll[cat] -= mainprogram->mousewheel;
                             if (this->effscroll[cat] < 0) this->effscroll[cat] = 0;
-                            if (this->numefflines[cat] - this->effscroll[cat] < mainprogram->efflines)
-                                this->effscroll[cat] = this->numefflines[cat] - mainprogram->efflines;
+                            if (this->numefflines[cat] - this->effscroll[cat] < this->visefflines())
+                                this->effscroll[cat] = this->numefflines[cat] - this->visefflines();
                         }
                     }
                 }
@@ -8951,13 +9042,13 @@ void Layer::display() {
 				int sp = *scrollpos;
             	if (this->pos - sp == 2 && this->deck == 1) xoffset -= 0.167f;
             	this->sourcebox->vtxcoords->x1 = this->mixbox->vtxcoords->x1 + 0.075f;;
-            	this->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + (0.075f *
+            	this->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + this->headshift() + (0.075f *
 																						(this->effscroll[mainprogram->effcat[this->deck]->value] + this->transextraused));
             	box = this->sourcebox;
                 if (box->vtxcoords->y1 >=
                     1.0 - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1)) {
 
-                    if (box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f) {
+                    if (box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f + this->headshift()) {
                         draw_box(lightgrey, darkblue, box, -1);
                     	std::string namestr;
                     	if (this->ffglsourcenr != -1) {
@@ -8973,6 +9064,7 @@ void Layer::display() {
 								(textwvec_total(render_text(namestr, white, this->sourcebox->vtxcoords->x1 + 0.015f,
 																this->sourcebox->vtxcoords->y1 + 0.075f - 0.045f,
 																0.00045f, 0.00075f)));
+                    	this->sourcebox->vtxcoords->w = textw + 0.048f;
                     	if (box->in()) {
                             if (mainprogram->leftmouse) {
                                 if (!mainprogram->menuondisplay) {
@@ -8995,7 +9087,8 @@ void Layer::display() {
                     else if (this->compsourcenr != -1) {
                         vec = this->compparams;
                     }
-                	x1 = this->sourcebox->vtxcoords->x1 + 0.048f + textw;
+                	// (same gap after the name box as between parameters on a line)
+                	x1 = this->sourcebox->vtxcoords->x1 + this->sourcebox->vtxcoords->w + 0.015f;
                 	y1 = this->sourcebox->vtxcoords->y1;
                     for (int j = 0; j < vec.size(); j++) {
                         Param *par = vec[j];
@@ -9015,7 +9108,7 @@ void Layer::display() {
                         par->box->vtxcoords->h = this->sourcebox->vtxcoords->h;
                     	if (par->box->vtxcoords->y1 >=
                             1.0 - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1)) {
-                            if (par->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f) {
+                            if (par->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f + this->headshift()) {
                                 par->handle();
                             }
                         }
@@ -9029,7 +9122,7 @@ void Layer::display() {
                 if (box->vtxcoords->y1 >=
                     1.0 - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1)) {
 
-                    if (box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f) {
+                    if (box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f + this->headshift()) {
                         draw_box(lightgrey, purple, box, -1);
                         std::string namestr;
                         if (this->blendnode->ffglmixernr != -1) {
@@ -9043,7 +9136,7 @@ void Layer::display() {
                                                             this->blendnode->mixerbox->vtxcoords->y1 + 0.075f - 0.045f,
                                                             0.00045f, 0.00075f)));
                         this->blendnode->mixerbox->vtxcoords->w = textw + 0.048f;
-                        x1 = this->blendnode->mixerbox->vtxcoords->x1 + 0.048f + textw;
+                        x1 = this->blendnode->mixerbox->vtxcoords->x1 + this->blendnode->mixerbox->vtxcoords->w + 0.015f;
                         if (box->in()) {
                             if (mainprogram->leftmouse) {
                                 if (!mainprogram->menuondisplay) {
@@ -9086,7 +9179,7 @@ void Layer::display() {
 
                         if (par->box->vtxcoords->y1 >=
                             1.0 - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1)) {
-                            if (par->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f) {
+                            if (par->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f + this->headshift()) {
                                 par->handle();
                             }
                         }
@@ -9102,7 +9195,7 @@ void Layer::display() {
                 if (eff->box->vtxcoords->y1 <
                     1.0 - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1))
                     break;
-                if (eff->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f) {
+                if (eff->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f + this->headshift()) {
                     eff->drywet->handle(true);
 	                {
 		                BoxRoundness round(mainprogram->paramroundness);
@@ -9125,7 +9218,8 @@ void Layer::display() {
                     float textw = (textwvec_total(render_text(effstr, white, eff->box->vtxcoords->x1 + 0.015f,
                                                                 eff->box->vtxcoords->y1 + 0.075f - 0.045f,0.00045f, 0.00075f)));
                     eff->box->vtxcoords->w = textw + 0.048f;
-                    x1 = eff->box->vtxcoords->x1 + 0.048f + textw;
+                    // (same gap after the effect box as between parameters on a line)
+                    x1 = eff->box->vtxcoords->x1 + eff->box->vtxcoords->w + 0.015f;
                 }
                 y1 = eff->box->vtxcoords->y1;
                 // draw parameters
@@ -9149,12 +9243,12 @@ void Layer::display() {
                     if (par->box->vtxcoords->y1 <
                         1.0 - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1))
                         break;
-                    if (par->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f) {
+                    if (par->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f + this->headshift()) {
                         par->handle();
                     }
                 }
                 // delete effect? only when the effect box is shown (effect list is scrollable)
-                bool shown = eff->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f;
+                bool shown = eff->box->vtxcoords->y1 <= 1.0 - mainprogram->layh - 0.135f - 0.27f + this->headshift();
                 bool deleted = false;
                 if (shown) {
                     eff->delbox->vtxcoords->x1 = eff->box->vtxcoords->x1 + eff->box->vtxcoords->w - eff->delbox->vtxcoords->w;
@@ -9272,7 +9366,7 @@ void Layer::display() {
                     sx1 = box->scrcoords->x1 + mainprogram->xvtxtoscr(0.0375f);
                     sy1 = this->opacity->box->scrcoords->y1;
                     vx1 = box->vtxcoords->x1 + 0.0375f;
-                    vy1 = 1 - mainprogram->layh - 0.375f;
+                    vy1 = 1 - mainprogram->layh - 0.375f + this->headshift();
                     if (this->ffglsourcenr != -1) {
                         vy1 = this->sourcebox->vtxcoords->y1 -
                               (this->numrows - 1) * (this->ffglsourcenr != -1) * 0.075f;
@@ -9376,8 +9470,10 @@ void Layer::display() {
                         mainprogram->inbetween = false;
                         if (box->scrcoords->x1 < mainprogram->mx &&
                             mainprogram->mx < box->scrcoords->x1 + mainprogram->layw * 1.5f * glob->w / 2.0) {
-                            if (box->scrcoords->y1 - box->scrcoords->h - 7.5 < mainprogram->iemy &&
-                                mainprogram->iemy < box->scrcoords->y1 - box->scrcoords->h + 7.5) {
+                            // the border between effects is the top of the effect box; the
+                            // on/off button is inset from it
+                            float border = eff->box->scrcoords->y1 - eff->box->scrcoords->h;
+                            if (border - 7.5f < mainprogram->iemy && mainprogram->iemy < border + 7.5f) {
                                 // mouse inbetween effects
                                 mainprogram->inbetween = true;
                                 if ((mainprogram->menuactivation || mainprogram->leftmouse || mainprogram->lmover) &&
@@ -9396,7 +9492,7 @@ void Layer::display() {
                                 }
                                 if (!mainmix->adaptparam) inbetween = true;
                                 vx2 = box->vtxcoords->x1;
-                                vy2 = box->vtxcoords->y1 + box->vtxcoords->h - 0.0165f;
+                                vy2 = eff->box->vtxcoords->y1 + eff->box->vtxcoords->h - 0.0165f;
                             }
                         }
                     }
@@ -9417,6 +9513,7 @@ void Layer::display() {
                 mainprogram->addeffectbox->vtxcoords->x1 = vx1;
                 mainprogram->addeffectbox->vtxcoords->y1 = vy1 - 0.08f;
                 mainprogram->addeffectbox->upvtxtoscr();
+                handle_effscrollboxes();
                 if (mainprogram->addeffectbox->in()) {
                     bottom = false;
                     draw_box(lightgrey, lightblue, mainprogram->addeffectbox, -1);
@@ -9560,35 +9657,49 @@ void Layer::display() {
                 for (int j = 0; j < evec.size() + 1; j++) {
                     // calculate dragged effect temporary position pos when mouse between
                     // limits under and upper
-                	int under, upper;
+                	// (scrcoords->y1 is the bottom edge of an effect's name box on screen; the effect's
+                	//  further rows (numrows - 1) follow below it)
+                	// under .. upper: mouse range for slot j, from the centre of effect j - 1 to the centre of
+                	// effect j;  drawy: bottom of the dragged effect drawn straddling the insertion line
+                	auto effcentre = [](Effect *e) {
+                		return e->box->scrcoords->y1 - e->box->scrcoords->h + e->numrows * e->box->scrcoords->h * 0.5f;
+                	};
+                	int under = -1, upper = -1, drawy = 0;
                 	if (cnt >= this->effscroll[cat])
                 	{
                 		if (j == evec.size())
                 		{
-                			under = evec[j - 1]->box->scrcoords->y1 + evec[j - 1]->box->scrcoords->h * 0.5f;
-                			upper = evec[j - 1]->box->scrcoords->y1 + evec[j - 1]->box->scrcoords->h * 1.5f;
+                			Effect *le = evec[j - 1];
+                			float bottom = le->box->scrcoords->y1 + (le->numrows - 1) * le->box->scrcoords->h;
+                			under = effcentre(le);
+                			upper = bottom + le->box->scrcoords->h;
+                			drawy = bottom + le->box->scrcoords->h * 0.5f;
                 		}
                 		else {
-                			under = evec[j]->box->scrcoords->y1 - evec[j]->box->scrcoords->h * 0.5f;
-                			upper = evec[j]->box->scrcoords->y1 + evec[j]->box->scrcoords->h * 0.5f;
+                			if (j == 0) under = evec[j]->box->scrcoords->y1 - evec[j]->box->scrcoords->h * 1.5f;
+                			else under = effcentre(evec[j - 1]);
+                			upper = effcentre(evec[j]);
+                			drawy = evec[j]->box->scrcoords->y1 - evec[j]->box->scrcoords->h * 0.5f;
                 		}
                 	}
 
-                    if (mainprogram->my > under && mainprogram->my < upper) {
+                    if (mainprogram->my >= under && mainprogram->my < upper) {
                         std::string name = mainprogram->drageff->get_namestring();
+                    	mainprogram->frontbatch = true;
                         draw_box(white, darkred1, mainprogram->drageff->box->vtxcoords->x1,
-                                 1.0f - mainprogram->yscrtovtx(under), mainprogram->drageff->box->vtxcoords->w,
+                                 1.0f - mainprogram->yscrtovtx(drawy), mainprogram->drageff->box->vtxcoords->w,
                                  mainprogram->drageff->box->vtxcoords->h, -1);
                         render_text(name, white, mainprogram->drageff->box->vtxcoords->x1 + 0.015f,
-                                    1.0f - mainprogram->yscrtovtx(under) + 0.075f - 0.045f, 0.00045f,
+                                    1.0f - mainprogram->yscrtovtx(drawy) + 0.075f - 0.045f, 0.00045f,
                                     0.00075f);
+                    	mainprogram->frontbatch = false;
                         pos = j;
                         break;
                     }
                 	if (j < evec.size())
                 	{
                 		cnt += evec[j]->numrows;
-                		if (cnt > this->effscroll[cat] + mainprogram->efflines)
+                		if (cnt > this->effscroll[cat] + this->visefflines())
                 		{
                 			break;
                 		}
@@ -9637,9 +9748,9 @@ void Layer::display() {
                     par->box->lcolor[1] = 0.6;
                     par->box->lcolor[2] = 0.6;
                     par->box->lcolor[3] = 0.6;
-                    par->box->vtxcoords->x1 = this->colorbox->vtxcoords->x1 + 0.1f;
+                    par->box->vtxcoords->x1 = this->colorbox->vtxcoords->x1 + 0.21f;
                     par->box->vtxcoords->y1 = this->colorbox->vtxcoords->y1;
-                    par->box->vtxcoords->w = 0.12f;
+                    par->box->vtxcoords->w = 0.11f;
                     par->box->vtxcoords->h = this->colorbox->vtxcoords->h;
                     par->box->upvtxtoscr();
 
@@ -9650,9 +9761,9 @@ void Layer::display() {
                     par->box->lcolor[1] = 0.6;
                     par->box->lcolor[2] = 0.6;
                     par->box->lcolor[3] = 0.6;
-                    par->box->vtxcoords->x1 = this->colorbox->vtxcoords->x1 + 0.225f;
+                    par->box->vtxcoords->x1 = this->colorbox->vtxcoords->x1 + 0.33f;
                     par->box->vtxcoords->y1 = this->colorbox->vtxcoords->y1;
-                    par->box->vtxcoords->w = 0.12f;
+                    par->box->vtxcoords->w = 0.11f;
                     par->box->vtxcoords->h = this->colorbox->vtxcoords->h;
                     par->box->upvtxtoscr();
 
@@ -9662,19 +9773,47 @@ void Layer::display() {
 
 
             // Draw mixfac->box
-            if (this->pos > 0 && (this->blendnode->blendtype == MIXING || this->blendnode->blendtype == WIPE ||
+            bool nativemode = (this->blendnode->ffglmixernr == -1 && this->blendnode->isfmixernr == -1);
+            int bt = this->blendnode->blendtype;
+            if (this->pos > 0 && (bt == MIXING || bt == WIPE ||
+                (nativemode && (blendtype_fades(bt) || blendtype_amount(bt))) ||
                 (this->blendnode->isfmixernr != -1 && mainprogram->is_isfwipemixer(this->blendnode->isfmixernr)))) {
                 Param *par = this->blendnode->mixfac;
+                // default: the full mixmode for the amount modes, the middle for all others
+                par->deflt = (nativemode && blendtype_amount(bt)) ? 1.0f : 0.5f;
+                if (nativemode && (bt == COLOURKEY || bt == CHROMAKEY || bt == LUMAKEY)) {
+                    // (the key colour, tolerance and feather take the usual place: right of them)
+                    par->box->vtxcoords->x1 = this->mixbox->vtxcoords->x1 + 0.17f;
+                    par->box->vtxcoords->w = 0.11f;
+                    par->box->upvtxtoscr();
+                }
+                if (nativemode && blendtype_fades(bt)) {
+                    par->box->tooltiptitle = "Mixmode fade ";
+                    par->box->tooltip = "Leftdrag fades from the previous layers only (left), through the full mixmode "
+                                        "(middle), to this layer only (right). ";
+                }
+                else if (nativemode && blendtype_amount(bt)) {
+                    par->box->tooltiptitle = "Mixmode amount ";
+                    par->box->tooltip = "Leftdrag sets how much of the mixmode is applied: none (left, the previous "
+                                        "layers unaffected) to full (right). ";
+                }
+                else {
+                    par->box->tooltiptitle = "Mix factor ";
+                    par->box->tooltip = "Leftdrag sets relative mixamount of current layer and its previous layers. ";
+                }
                 par->handle();
             }
 
             // Draw speed->box
             Param *par = this->speed;
+	        if (this->has_transport())
 	        {
 		        BoxRoundness round(mainprogram->paramroundness, false, false, true, false);
         		if (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr) {
         			draw_box(lightgrey, darkgrey, this->speed->box->vtxcoords->x1, this->speed->box->vtxcoords->y1,
 							 this->speed->box->vtxcoords->w * 0.30f, 0.075f, -1);
+        			// greyed out: swallow the rightclick so the main menu doesn't open
+        			if (this->speed->box->in()) mainprogram->menuactivation = false;
         		}
         		else if (this->loopbeats > 0) {
         			draw_box(this->speed->box, -1);
@@ -9707,6 +9846,8 @@ void Layer::display() {
 		        BoxRoundness round(mainprogram->paramroundness, false, true, false, true);
         		if ((this->filename == "" && this->type != ELEM_SOURCE) || this->type == ELEM_LIVE) {
         			draw_box(lightgrey, darkgrey, this->opacity->box, -1);
+        			// greyed out: swallow the rightclick so the main menu doesn't open
+        			if (this->opacity->box->in()) mainprogram->menuactivation = false;
         		} else par->handle();
 	        }
             if (par == mainmix->adaptparam) {
@@ -9792,8 +9933,18 @@ void Layer::display() {
         		}
         	}
 
+            // transport buttons, lpbut and genmidibut are not shown for media without multiple frames
+            if (this->has_transport()) {
+            const bool transportgrey = (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr || this->numf <= 1);
+            if (transportgrey) {
+                if (this->playbut->box->in() || this->revbut->box->in() || this->bouncebut->box->in() ||
+                    this->frameforward->box->in() || this->framebackward->box->in() || this->stopbut->box->in()) {
+                    mainprogram->menuactivation = false;
+                }
+            }
+
             // Draw and handle playbutton revbutton bouncebutton
-            if (this->playbut->box->in()) {
+            if (!transportgrey && this->playbut->box->in()) {
                 this->playbut->box->acolor[0] = 0.5;
                 this->playbut->box->acolor[1] = 0.5;
                 this->playbut->box->acolor[2] = 1.0;
@@ -9820,7 +9971,7 @@ void Layer::display() {
                     }
                 }
             } else {
-                if (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr) {
+                if (transportgrey) {
                     this->playbut->box->acolor[0] = 0.3;
                     this->playbut->box->acolor[1] = 0.3;
                     this->playbut->box->acolor[2] = 0.3;
@@ -9842,7 +9993,7 @@ void Layer::display() {
             register_triangle_draw(white, white, this->playbut->box->vtxcoords->x1 + 0.0117f,
                                    this->playbut->box->vtxcoords->y1 + 0.0204f, 0.0165f,
                                    0.0312f, RIGHT, CLOSED);
-            if (this->revbut->box->in()) {
+            if (!transportgrey && this->revbut->box->in()) {
                 this->revbut->box->acolor[0] = 0.5;
                 this->revbut->box->acolor[1] = 0.5;
                 this->revbut->box->acolor[2] = 1.0;
@@ -9869,7 +10020,7 @@ void Layer::display() {
                     }
                 }
             } else {
-                if (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr) {
+                if (transportgrey) {
                     this->revbut->box->acolor[0] = 0.3;
                     this->revbut->box->acolor[1] = 0.3;
                     this->revbut->box->acolor[2] = 0.3;
@@ -9891,7 +10042,7 @@ void Layer::display() {
             register_triangle_draw(white, white, this->revbut->box->vtxcoords->x1 + 0.009375f,
                                    this->revbut->box->vtxcoords->y1 + 0.0204f, 0.0165f, 0.0312f,
                                    LEFT, CLOSED);
-            if (this->bouncebut->box->in()) {
+            if (!transportgrey && this->bouncebut->box->in()) {
                 this->bouncebut->box->acolor[0] = 0.5;
                 this->bouncebut->box->acolor[1] = 0.5;
                 this->bouncebut->box->acolor[2] = 1.0;
@@ -9916,7 +10067,7 @@ void Layer::display() {
                     }
                 }
             } else {
-                if (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr) {
+                if (transportgrey) {
                     this->bouncebut->box->acolor[0] = 0.3;
                     this->bouncebut->box->acolor[1] = 0.3;
                     this->bouncebut->box->acolor[2] = 0.3;
@@ -9943,7 +10094,7 @@ void Layer::display() {
                                    0.0312f, RIGHT, CLOSED);
 
             // Draw and handle frameforward framebackward
-            if (this->frameforward->box->in()) {
+            if (!transportgrey && this->frameforward->box->in()) {
                 this->frameforward->box->acolor[0] = 0.5;
                 this->frameforward->box->acolor[1] = 0.5;
                 this->frameforward->box->acolor[2] = 1.0;
@@ -9962,7 +10113,7 @@ void Layer::display() {
                     this->prevfbw = false;
                 }
             } else {
-                if (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr) {
+                if (transportgrey) {
                     this->frameforward->box->acolor[0] = 0.3;
                     this->frameforward->box->acolor[1] = 0.3;
                     this->frameforward->box->acolor[2] = 0.3;
@@ -9978,7 +10129,7 @@ void Layer::display() {
             register_triangle_draw(white, white, this->frameforward->box->vtxcoords->x1 + 0.01125f,
                                    this->frameforward->box->vtxcoords->y1 + 0.0204f, 0.0165f,
                                    0.0312f, RIGHT, OPEN);
-            if (this->framebackward->box->in()) {
+            if (!transportgrey && this->framebackward->box->in()) {
                 this->framebackward->box->acolor[0] = 0.5;
                 this->framebackward->box->acolor[1] = 0.5;
                 this->framebackward->box->acolor[2] = 1.0;
@@ -9997,7 +10148,7 @@ void Layer::display() {
                     this->prevffw = false;
                 }
             } else {
-                if (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr) {
+                if (transportgrey) {
                     this->framebackward->box->acolor[0] = 0.3;
                     this->framebackward->box->acolor[1] = 0.3;
                     this->framebackward->box->acolor[2] = 0.3;
@@ -10019,7 +10170,7 @@ void Layer::display() {
 
 
         	
-            if (this->stopbut->box->in()) {
+            if (!transportgrey && this->stopbut->box->in()) {
                 this->stopbut->box->acolor[0] = 0.5;
                 this->stopbut->box->acolor[1] = 0.5;
                 this->stopbut->box->acolor[2] = 1.0;
@@ -10035,7 +10186,7 @@ void Layer::display() {
                     }
                 }
             } else {
-                if (this->filename == "" || this->type == ELEM_LIVE || this->type == ELEM_NDI || this->ndisource != nullptr) {
+                if (transportgrey) {
                     this->stopbut->box->acolor[0] = 0.3;
                     this->stopbut->box->acolor[1] = 0.3;
                     this->stopbut->box->acolor[2] = 0.3;
@@ -10053,7 +10204,10 @@ void Layer::display() {
                                    0.0312f, -1);
 
 
-            if (this->lpbut->box->in()) {
+            if (transportgrey && (this->lpbut->box->in() || this->genmidibut->box->in())) {
+                mainprogram->menuactivation = false;
+            }
+            if (!transportgrey && this->lpbut->box->in()) {
                 this->lpbut->box->acolor[0] = 0.5;
                 this->lpbut->box->acolor[1] = 0.5;
                 this->lpbut->box->acolor[2] = 1.0;
@@ -10063,7 +10217,7 @@ void Layer::display() {
                     mainprogram->register_undo(nullptr, this->lpbut);
                 }
             } else {
-                if (this->type == ELEM_LIVE) {
+                if (transportgrey) {
                     this->lpbut->box->acolor[0] = 0.3;
                     this->lpbut->box->acolor[1] = 0.3;
                     this->lpbut->box->acolor[2] = 0.3;
@@ -10085,12 +10239,19 @@ void Layer::display() {
             render_text("LP", white, this->lpbut->box->vtxcoords->x1 + 0.009375f,
                                    this->lpbut->box->vtxcoords->y1 + 0.0204f, 0.00075f, 0.0012f);
             // Draw and handle genmidibutton (clicks open genmidimenu)
-            mainmix->open_genmidimenu(this->genmidibut, this, 0);
-	        {
-		        BoxRoundness round(mainprogram->paramroundness, false, false, true, true);
-        		mainprogram->handle_button(this->genmidibut, 0, 0);
-	        }
-        	if (this->genmidibut->toggled()) {
+            if (transportgrey) {
+                this->genmidibut->box->acolor[0] = 0.3;
+                this->genmidibut->box->acolor[1] = 0.3;
+                this->genmidibut->box->acolor[2] = 0.3;
+                this->genmidibut->box->acolor[3] = 1.0;
+                BoxRoundness round(mainprogram->paramroundness, false, false, true, true);
+                draw_box(this->genmidibut->box, -1);
+            } else {
+                mainmix->open_genmidimenu(this->genmidibut, this, 0);
+                BoxRoundness round(mainprogram->paramroundness, false, false, true, true);
+                mainprogram->handle_button(this->genmidibut, 0, 0);
+            }
+        	if (!transportgrey && this->genmidibut->toggled()) {
                 for (int i = 0; i < mainmix->currlays[!mainprogram->prevmodus].size(); i++) {
                     mainmix->currlays[!mainprogram->prevmodus][i]->genmidibut->value = this->genmidibut->value;
                     mainmix->currlays[!mainprogram->prevmodus][i]->set_clones();
@@ -10104,10 +10265,11 @@ void Layer::display() {
             else if (this->genmidibut->value == 4) butstr = "D";
             render_text(butstr, white, this->genmidibut->box->vtxcoords->x1 + 0.0117f,
                         this->genmidibut->box->vtxcoords->y1 + 0.0204f, 0.0005f, 0.0008f);
-
+            }
 
             // Draw and handle loopbox
-        	bool ends = this->handle_loopbox();
+        	bool ends = false;
+        	if (this->has_transport()) ends = this->handle_loopbox();
 
 
 			// Draw and handle chdir chinv
@@ -11402,6 +11564,7 @@ bool Layer::exchange(std::vector<Layer*>& slayers, std::vector<Layer*>& dlayers,
             	slayers[this->pos]->node = this->node;
             	slayers[this->pos]->node->layer = inlay;
             	slayers[this->pos]->blendnode = this->blendnode;
+            	slayers[this->pos]->blendnode->layer = inlay;
             	slayers[this->pos]->blendnode->blendtype = this->blendnode->blendtype;
             	slayers[this->pos]->blendnode->mixfac->value = this->blendnode->mixfac->value;
             	slayers[this->pos]->blendnode->wipetype = this->blendnode->wipetype;
@@ -11476,50 +11639,11 @@ bool Layer::exchange(std::vector<Layer*>& slayers, std::vector<Layer*>& dlayers,
                 ret = true;
                 int pos = i;
                 //move one layer
-                BLEND_TYPE nextbtype;
-                float nextmfval = 0.0f;
-                int nextwipetype = 0;
-                int nextwipedir = 0;
-                float nextwipex = 0.0f;
-                float nextwipey = 0.0f;
-                Layer* nextlay = nullptr;
-                Layer* nextnextlay = nullptr;
-                if (slayers.size() > this->pos + 1) {
-                    nextlay = slayers[this->pos + 1];
-                    nextbtype = nextlay->blendnode->blendtype;
-                    nextmfval = nextlay->blendnode->mixfac->value;
-                    nextwipetype = nextlay->blendnode->wipetype;
-                    nextwipedir = nextlay->blendnode->wipedir;
-                    nextwipex = nextlay->blendnode->wipex->value;
-                    nextwipey = nextlay->blendnode->wipey->value;
-                    if (slayers.size() > nextlay->pos + 1) {
-                        nextnextlay = slayers[nextlay->pos + 1];
-                        //nextbtype = nextlay->blendnode->blendtype;
-                    }
-                    else nextnextlay = this;
-                }
+                // (every layer keeps its own blendnode: it holds all of the layer's mix settings - mode, factor,
+                // wipe, key colour, mixer plugin and their automation.  reconnect_all() rewires it afterwards)
                 this->deck = deck;
             	auto masks = this->masks;
-                BLEND_TYPE btype = this->blendnode->blendtype;
-                float mfval = this->blendnode->mixfac->value;
-                int wipetype = this->blendnode->wipetype;
-                int wipedir = this->blendnode->wipedir;
-                float wipex = this->blendnode->wipex->value;
-                float wipey = this->blendnode->wipey->value;
-                if (pos + endx != 0) {
-                    if (nextlay) {
-                        mainprogram->nodesmain->currpage->delete_node(nextlay->blendnode);
-                        nextlay->blendnode = new BlendNode;
-                        nextlay->blendnode->layer = nextlay;
-                        nextlay->blendnode->blendtype = nextbtype;
-                        nextlay->blendnode->mixfac->value = nextmfval;
-                        nextlay->blendnode->wipetype = nextwipetype;
-                        nextlay->blendnode->wipedir = nextwipedir;
-                        nextlay->blendnode->wipex->value = nextwipex;
-                        nextlay->blendnode->wipey->value = nextwipey;
-                    }
-                }
-                this->blendnode = nullptr;
+                BlendNode* ownbnode = this->blendnode;
 
                 // do layer move in layer vectors
                 int slayerssize = slayers.size();
@@ -11528,7 +11652,6 @@ bool Layer::exchange(std::vector<Layer*>& slayers, std::vector<Layer*>& dlayers,
                         slayers.erase(slayers.begin() + j);
                         if (slayers == dlayers && pos > j) {
                             pos--;
-                            nextnextlay = nullptr;
                         }
                         break;
                     }
@@ -11587,41 +11710,15 @@ bool Layer::exchange(std::vector<Layer*>& slayers, std::vector<Layer*>& dlayers,
                     if (j == 0) mainprogram->nodesmain->currpage->connect_nodes(dlayers[pos + endx]->node, dlayers[pos + endx]->effects[0][j]->node);
                     dlayers[pos + endx]->effects[0][j]->node->align = dlayers[pos + endx]->node;
                 }
-                if (dlayers[pos + endx]->pos > 0) {
-                    Layer* prevlay = dlayers[dlayers[pos + endx]->pos - 1];
-                    BlendNode* bnode = mainprogram->nodesmain->currpage->add_blendnode(MIXING, comp);
-                    bnode->layer = dlayers[pos + endx];
-                    bnode->blendtype = btype;
-                    dlayers[pos + endx]->blendnode = bnode;
-                    dlayers[pos + endx]->blendnode->mixfac->value = mfval;
-                    dlayers[pos + endx]->blendnode->wipetype = wipetype;
-                    dlayers[pos + endx]->blendnode->wipedir = wipedir;
-                    dlayers[pos + endx]->blendnode->wipex->value = wipex;
-                    dlayers[pos + endx]->blendnode->wipey->value = wipey;
+                {
+                    // the layer's own blendnode moves along, into the node list of the destination
+                    auto &nodes = mainprogram->nodesmain->currpage->nodes;
+                    auto &nodescomp = mainprogram->nodesmain->currpage->nodescomp;
+                    nodes.erase(std::remove(nodes.begin(), nodes.end(), ownbnode), nodes.end());
+                    nodescomp.erase(std::remove(nodescomp.begin(), nodescomp.end(), ownbnode), nodescomp.end());
+                    if (comp) nodescomp.push_back(ownbnode);
+                    else nodes.push_back(ownbnode);
                 }
-                else {
-                    dlayers[pos + endx]->blendnode = mainprogram->nodesmain->currpage->add_blendnode(MIXING, comp);
-                    dlayers[pos + endx]->blendnode->layer = dlayers[pos + endx];
-                    Layer* nxlay = nullptr;
-                    if (dlayers.size() > 2) nxlay = dlayers[1];
-                    if (nxlay) {
-                        BlendNode* bnode = mainprogram->nodesmain->currpage->add_blendnode(MIXING, comp);
-                        bnode->layer = nxlay;
-                        nxlay->blendnode = bnode;
-                    }
-                    else {
-                        BlendNode* bnode = mainprogram->nodesmain->currpage->add_blendnode(MIXING, comp);
-                        bnode->layer = dlayers[1];
-                        dlayers[1]->blendnode = bnode;
-                        dlayers[1]->blendnode->blendtype = MIXING;
-                    }
-                }
-                dlayers[pos + endx]->blendnode->blendtype = btype;
-                dlayers[pos + endx]->blendnode->mixfac->value = mfval;
-                dlayers[pos + endx]->blendnode->wipetype = wipetype;
-                dlayers[pos + endx]->blendnode->wipedir = wipedir;
-                dlayers[pos + endx]->blendnode->wipex->value = wipex;
-                dlayers[pos + endx]->blendnode->wipey->value = wipey;
 
                 if (slayers.empty())
                 {
@@ -15145,8 +15242,11 @@ Layer* Mixer::open_layerfile(const std::string path, Layer* lay, bool loadevents
 
     bool bumute = lay->mutebut->value;
     bool busolo = lay->solobut->value;
-    bool keepeff = lay->keepeffbut->value;
-    bool keepmask = lay->keepmaskbut->value;
+    bool bukeepeff = lay->keepeffbut->value;
+    bool bukeepmask = lay->keepmaskbut->value;
+    // a new, empty layer has nothing to keep: it takes the effects and masks of the file, whatever its buttons say
+    bool keepeff = bukeepeff && (layer_has_content(lay) || !lay->effects[0].empty());
+    bool keepmask = bukeepmask && (layer_has_content(lay) || !lay->masks.empty());
     loopstation->readelems.clear();
     loopstation->readelemnrs.clear();
     loopstation->readmap.clear();
@@ -15266,8 +15366,8 @@ Layer* Mixer::open_layerfile(const std::string path, Layer* lay, bool loadevents
     // transfer current layer settings to new layer (with a transition: done by the swap block)
     if (!pend) mainmix->change_currlay(lay, lay2);
 
-    lay2->keepeffbut->value = keepeff;
-    lay2->keepmaskbut->value = keepmask;
+    lay2->keepeffbut->value = bukeepeff;
+    lay2->keepmaskbut->value = bukeepmask;
     lay2->mutebut->value = bumute;
     lay2->solobut->value = busolo;
 
@@ -16379,6 +16479,33 @@ void Layer::open_files_queue() {
 
 					// WORKING WITH LAYERS
 
+// the MIDI learnable params and buttons that belong to a layer itself, with the names they are saved under
+static std::vector<std::pair<std::string, Param*>> layer_midi_params(Layer *lay) {
+    std::vector<std::pair<std::string, Param*>> params = {
+            {"lm_speed", lay->speed}, {"lm_opacity", lay->opacity}, {"lm_volume", lay->volume},
+            {"lm_shiftx", lay->shiftx}, {"lm_shifty", lay->shifty}, {"lm_scale", lay->scale},
+            {"lm_scritch", lay->scritch}, {"lm_startframe", lay->startframe}, {"lm_endframe", lay->endframe},
+            {"lm_upscale", lay->upscale}, {"lm_rcas", lay->rcassharpness},
+            {"lm_mixfac", lay->blendnode->mixfac}, {"lm_wipex", lay->blendnode->wipex}, {"lm_wipey", lay->blendnode->wipey},
+            {"lm_chtol", lay->chtol}, {"lm_chfeather", lay->chfeather},
+            {"lm_transwipe", lay->transwipe}, {"lm_transtime", lay->transtime},
+            {"lm_transwipex", lay->transwipex}, {"lm_transwipey", lay->transwipey}};
+    for (int i = 0; i < lay->transparams.size(); i++) {
+        params.push_back({"lm_transpar" + std::to_string(i), lay->transparams[i]});
+    }
+    return params;
+}
+
+static std::vector<std::pair<std::string, Button*>> layer_midi_buttons(Layer *lay) {
+    return {{"lm_mute", lay->mutebut}, {"lm_solo", lay->solobut}, {"lm_keepeff", lay->keepeffbut},
+            {"lm_keepmask", lay->keepmaskbut}, {"lm_queue", lay->queuebut}, {"lm_beatdet", lay->beatdetbut},
+            {"lm_play", lay->playbut}, {"lm_reverse", lay->revbut}, {"lm_bounce", lay->bouncebut},
+            {"lm_stop", lay->stopbut}, {"lm_loop", lay->lpbut}, {"lm_frameforward", lay->frameforward},
+            {"lm_framebackward", lay->framebackward}, {"lm_genmidi", lay->genmidibut},
+            {"lm_chdir", lay->chdir}, {"lm_chinv", lay->chinv}, {"lm_laymasked", lay->laymasked},
+            {"lm_transpars", lay->transparsbut}};
+}
+
 Layer* Mixer::read_layers(std::istream &rfile, const std::string result, std::vector<Layer*> &to_layers, bool deck, bool isdeck, int type, bool doclips, bool concat, bool load, bool loadevents, bool save, bool keepeff, bool masks, bool keepmask) {
     Layer *lay = nullptr;
     Layer *layend = nullptr;
@@ -16395,6 +16522,7 @@ Layer* Mixer::read_layers(std::istream &rfile, const std::string result, std::ve
     int ffglmixernr = -1;
     int isfnr = -1;
     int isfmixernr = -1;
+    bool mixfacv2 = false;  // the layer's file was written with the MIXFACV2 marker
     bool sourceset = false;
     bool ffglsourcedenied = false;
     bool ffglmixerdenied = false;
@@ -17137,9 +17265,21 @@ Layer* Mixer::read_layers(std::istream &rfile, const std::string result, std::ve
                         layend->blendnode->set_isfmixer(isfmixernr);
                     }
 				}
+				if (istring == "MIXFACV2") {
+					safegetline(rfile, istring);
+					mixfacv2 = true;
+				}
 				if (istring == "MIXFACVAL") {
 					safegetline(rfile, istring);
 					layend->blendnode->mixfac->value = std::stof(istring);
+					if (!mixfacv2 && layend->blendnode->ffglmixernr == -1 && layend->blendnode->isfmixernr == -1 &&
+						layend->blendnode->blendtype >= ALPHAOVER && layend->blendnode->blendtype <= DISPLACEMENT) {
+						// saved before the Factor slider worked for this mode: its value meant nothing then, so the
+						// mode's default keeps the look the file had
+						layend->blendnode->mixfac->value = blendtype_mixfac_default(layend->blendnode->blendtype);
+					}
+					layend->blendnode->mixfac->oldvalue = layend->blendnode->mixfac->value;
+					mixfacv2 = false;
 				}
 				if (istring == "CHRED") {
 					safegetline(rfile, istring);
@@ -17497,6 +17637,33 @@ Layer* Mixer::read_layers(std::istream &rfile, const std::string result, std::ve
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if (istring == "LAYERMIDI") {
+            // MIDI controls of the layer's own params and buttons, see write_layer()
+            auto params = layer_midi_params(layend);
+            auto buttons = layer_midi_buttons(layend);
+            while (safegetline(rfile, istring) && istring != "ENDOFLAYERMIDI") {
+                const std::string name = istring;
+                std::string midi0, midi1, midiport;
+                safegetline(rfile, midi0);
+                safegetline(rfile, midi1);
+                safegetline(rfile, midiport);
+                for (auto &[parname, par] : params) {
+                    if (parname != name) continue;
+                    par->midi[0] = std::stoi(midi0);
+                    par->midi[1] = std::stoi(midi1);
+                    par->midiport = midiport;
+                    par->register_midi();
+                }
+                for (auto &[butname, but] : buttons) {
+                    if (butname != name) continue;
+                    but->midi[0] = std::stoi(midi0);
+                    but->midi[1] = std::stoi(midi1);
+                    but->midiport = midiport;
+                    but->register_midi();
                 }
             }
         }
@@ -18661,6 +18828,9 @@ std::vector<std::string> Mixer::write_layer(Layer* lay, std::ostream& wfile, boo
 	wfile << "MIXMODE\n";
 	wfile << std::to_string(lay->blendnode->blendtype);
 	wfile << "\n";
+	// (marks files in which the Factor slider also works for the other native mixmodes than MIX: see the loading)
+	wfile << "MIXFACV2\n";
+	wfile << "1\n";
 	wfile << "MIXFACVAL\n";
 	wfile << std::to_string(lay->blendnode->mixfac->value);
 	wfile << "\n";
@@ -18839,6 +19009,18 @@ std::vector<std::string> Mixer::write_layer(Layer* lay, std::ostream& wfile, boo
         }
     }
     wfile << "ENDOFCOMPPARAMS\n";
+
+    // MIDI controls of the layer's own params and buttons (effect and plugin params store theirs with their values)
+    wfile << "LAYERMIDI\n";
+    for (auto &[name, par] : layer_midi_params(lay)) {
+        if (par->midiport == "") continue;
+        wfile << name << "\n" << par->midi[0] << "\n" << par->midi[1] << "\n" << par->midiport << "\n";
+    }
+    for (auto &[name, but] : layer_midi_buttons(lay)) {
+        if (but->midiport == "") continue;
+        wfile << name << "\n" << but->midi[0] << "\n" << but->midi[1] << "\n" << but->midiport << "\n";
+    }
+    wfile << "ENDOFLAYERMIDI\n";
 
     wfile << "EDITINGMASK\n";
     wfile << std::to_string((this->editedmask[!mainprogram->prevmodus][lay->deck] == lay));
@@ -21201,8 +21383,7 @@ Layer* Layer::transfer(bool clones, bool dontdeleffs, bool exchange, bool image)
                     par->lpst_replace_with(cpar);
                 }
 
-                eff->drywet->value = this->effects[m][j]->drywet->value;
-                eff->drywet->lpst_replace_with(this->effects[m][j]->drywet);
+                this->effects[m][j]->drywet->lpst_replace_with(eff->drywet);
 
                 Button *but = this->effects[m][j]->onoffbutton;
                 Button *cbut = eff->onoffbutton;
@@ -22738,10 +22919,12 @@ void Layer::set_ffglsource(int sourcenr) {
 }
 
 void BlendNode::set_ffglmixer(int mixernr) {
+    int oldbt = (this->ffglmixernr != -1 || this->isfmixernr != -1) ? -1 : this->blendtype;
     this->blendtype = FFGL_MIXER;
 
     int old_ffglmixernr = this->ffglmixernr;
     this->ffglmixernr = mixernr;
+    this->mixfac_switched_from(oldbt);
 
     int w = mainprogram->ow[!mainprogram->prevmodus];
     int h = mainprogram->oh[!mainprogram->prevmodus];
@@ -23308,11 +23491,13 @@ void Layer::set_compsource(int compnr) {
 }
 
 void BlendNode::set_isfmixer(int mixernr) {
+    int oldbt = (this->ffglmixernr != -1 || this->isfmixernr != -1) ? -1 : this->blendtype;
     this->blendtype = ISF_MIXER;
     int old_isfmixernr = this->isfmixernr;
     int old_isfpluginnr = this->isfpluginnr;
     int old_isfinstancenr = this->isfinstancenr;
     this->isfmixernr = mixernr;
+    this->mixfac_switched_from(oldbt);
     std::string sourcename = mainprogram->isfmixernames[this->isfmixernr];
     for (int i = 0; i < mainprogram->isfloader.getShaderCount(); i++) {
         if (mainprogram->isfloader.findShader(sourcename) == mainprogram->isfloader.getShader(i)) {

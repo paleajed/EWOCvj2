@@ -109,9 +109,10 @@ struct frame_result {
     bool hap = false;
 };
 
+// everything one MIDI control drives: any number of buttons and params, and at most one general MIDI element
 struct registered_midi {
-    Button *but = nullptr;
-    Param *par = nullptr;
+    std::vector<Button*> buts;
+    std::vector<Param*> pars;
     MidiElement *midielem = nullptr;
 };
 
@@ -636,6 +637,15 @@ class Layer {
         void drop_masks_unless_kept();      // same for the masks (keep masks)
         void release_compsource();    // drops the compute generator source, if any
 		bool handle_loopbox();
+        bool has_transport();   // false for media without multiple frames: speed, transport, loop and scrub boxes are then not shown
+        int visefflines();      // number of effect stack lines visible before scrolling (2 more without the transport rows)
+        float headshift();      // how far (in vertex units) everything under the transport rows moves up when they are not shown
+        // a mask that is a clone of the layer it masks shares that layer's shift and scale (cloneset), but is looked up
+        // in the layer's own space: it must not be shifted/scaled itself, or both are applied twice
+        bool follows_masked_layer();
+        float render_shiftx();  // shift and scale to render with (neutral when follows_masked_layer())
+        float render_shifty();
+        float render_scale();
         Layer* next();
 		Layer* prev();
         Layer();
@@ -913,7 +923,7 @@ class Mixer {
         int prevmidi0 = -1;
         int prevmidi1 = -1;
 		Button *midibutton = nullptr;
-		Button *midishelfbutton = nullptr;
+		std::vector<Button*> midishelfbuttons;  // shelf launches waiting their turn: one control can trigger several
 		Param *midiparam = nullptr;
 		Param *adaptparam = nullptr;
 		Param *prepadaptparam = nullptr;
@@ -979,7 +989,8 @@ class Mixer {
 
 		std::unordered_map<bool, std::unordered_map<int, std::unordered_map<int, std::unordered_map<std::string, registered_midi>>>> midi_registrations;
 		registered_midi *find_midi_registration(bool comp, int midi0, int midi1, const std::string &midiport);
-		void forget_midi_target(const void *target);
+		void forget_midi_target(const void *target);   // target is destroyed or gets another control
+		void unlink_midi_target(bool comp, const void *target);   // removes its registrations in one comp mode
 
 		std::vector<GLuint> fbotexes;
 

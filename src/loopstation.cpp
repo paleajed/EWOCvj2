@@ -1482,9 +1482,13 @@ void Param::lpst_replace_with(Param *cpar) {
     if (this->type == ISFLoader::PARAM_COLOR) {
         memcpy(cpar->colvalue, this->colvalue, sizeof(this->colvalue));
     }
-    cpar->midi[0] = this->midi[0];
-    cpar->midi[1] = this->midi[1];
-    cpar->register_midi();
+    // the MIDI control goes along (a param without one leaves the replacement's own alone)
+    if (this->midiport != "") {
+        cpar->midi[0] = this->midi[0];
+        cpar->midi[1] = this->midi[1];
+        cpar->midiport = this->midiport;
+        cpar->register_midi();
+    }
 }
 
 void Button::lpst_replace_with(Button *cbut) {
@@ -1508,9 +1512,12 @@ void Button::lpst_replace_with(Button *cbut) {
         loopstation->allbuttons.emplace(cbut);
     }
     cbut->value = this->value;
-    cbut->midi[0] = this->midi[0];
-    cbut->midi[1] = this->midi[1];
-    cbut->register_midi();
+    if (this->midiport != "") {
+        cbut->midi[0] = this->midi[0];
+        cbut->midi[1] = this->midi[1];
+        cbut->midiport = this->midiport;
+        cbut->register_midi();
+    }
 }
 
 

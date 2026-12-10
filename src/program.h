@@ -347,6 +347,8 @@ public:
 };
 
 
+class Layer;
+
 class Shelf {
 public:
 	bool side;
@@ -359,6 +361,16 @@ public:
 	bool ret;
 	ShelfElement* prevpartner = nullptr;    // element (maybe in the other shelf) showing the swap preview
     void clear_preview();
+    // mousewheel walking through the content (video, multi-frame image, layer file) of the hovered element: the
+    // element's thumbnail becomes the frame shown (see open_preview_layer() / step_preview_layer() in bins.cpp)
+    Layer *walklay = nullptr;       // preview layer of the element being walked
+    int walkidx = -1;               // element being walked (-1 = none); walklay stays null when it has nothing to walk
+    int walktype = 0;
+    GLuint walktex = -1;            // texture of a walked video's current frame
+    GLuint walksrc = -1;            // texture showing the walked content (drawn as a popup by draw_walk_popup())
+    void walk_thumb(ShelfElement *elem, int idx);
+    void draw_walk_popup();
+    void end_walk();
     void handle();
 	void erase();
 	void save(std::string path, bool undo = false, bool startsolo = true);
@@ -427,6 +439,7 @@ public:
 	Boxx* pbox;
 	Boxx* cbox;
 	int launchtype = 0;
+    float thumbframe = 0.0f;  // frame the thumbnail shows after mousewheel walking (Shelf::walk_thumb()); walking continues from there
     float quantbeats = 0.0f;  // "Quantize launch": a launch starts on the next multiple of this many beats (0 = at once)
     bool needframeset = false;
     bool thumbpending = false;  // jpegpath thumbnail still has to be loaded into tex (Shelf::open_jpegpaths_shelf)
@@ -908,6 +921,7 @@ class Program {
         float mainwindx = 0.0f;
         float mainwindy = 0.0f;
         bool mouse_exited_mainwindow_top();
+#define FULLSCREEN_GENPREVIEW 6     // fullscreen value: the generation room's preview (0-3 monitors, 5 a layer)
 		int fullscreen = -1;
 		Layer *fullscreenlay = nullptr;
 		bool test = false;
@@ -1204,7 +1218,8 @@ class Program {
         double audiobarorigin = 0.0;    // raw beat position of the audio beat detection that the user set as the start of a bar
         double midibarorigin = 0.0;     // the same for MIDI clock: where the user said a bar starts, forgotten when a Start message comes in
         unsigned midistartseen = 0;     // MidiClockState::startcount at the last get_beat_info()
-        bool beatsyncreset = false;    // restart the beat sync's interval counting at the next tick (the bar start was moved)
+        bool beatsyncreset = false;    // restart the beat sync's interval counting at the next tick (the bar start was moved
+                                       // to the nearest beat: synced things jump to their position for that bar start)
         int effective_beatsource();     // beatsource, or the next one that is available (Link and MIDI clock need to be on)
         int latsrc = -1;                // which offset the latency slider next to the status box shows: 0 Link, 1 MIDI clock, -1 reload
         bool external_beat_source();    // Link or MIDI clock in is enabled: process_link() does the beat sync instead of the audio thread
@@ -2133,6 +2148,8 @@ extern void enddrag();
 extern void open_files_bin();
 extern void save_bin(std::string path);
 extern void save_thumb(std::string path, GLuint tex);
+extern Layer *open_preview_layer(const std::string &path, int &type, GLuint &videotex, bool allowsingle = false);   // bins.cpp
+extern GLuint step_preview_layer(Layer *pl, int type, GLuint &videotex, float wheel);     // bins.cpp
 extern void open_thumb(std::string path, GLuint tex);
 extern void new_state();
 extern GLuint copy_tex(GLuint tex);
@@ -2193,8 +2210,11 @@ extern void drag_into_layerstack(std::vector<Layer*>& layers, bool deck);
 
 extern void do_text_input(float x, float y, float sx, float sy, int mx, int my, float width, int smflag, PrefItem* item);
 extern void do_text_input(float x, float y, float sx, float sy, int mx, int my, float width, int smflag, PrefItem* item, bool directdraw);
-extern std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item);
-extern std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item, bool directdraw);
+// scroll (optional) keeps the box's scroll position between edits
+extern std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item, int *scroll = nullptr);
+extern std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item, bool directdraw, int *scroll = nullptr);
+// the lines of a multi-line text box that is not being edited, scrolled with the mousewheel while box is hovered
+extern void render_scrolled_lines(const std::vector<std::string> &lines, Boxx *box, int &scroll, int maxLines, float x, float y, float sx, float sy, float lineHeight);
 extern void end_input();
 
 extern void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLuint prevfbo);

@@ -100,7 +100,7 @@ struct VideoUpscalingInstallConfig {
     std::string tempDir = "";                 // Temporary download directory
     bool setSystemEnvVar = true;              // Set EWOCVJ2_PYTHON as system environment variable
     bool installCudaSupport = true;           // Install PyTorch with CUDA support
-    std::string cudaVersion = "12.8";         // CUDA version (12.8, 12.6, 11.8)
+    std::string cudaVersion = "12.8";         // unused: the CUDA build comes from ComfyUIInstaller::torchCudaBuilds()
     bool installEDVR = true;                  // Install EDVR models
     bool installFlashVSR = true;              // Install FlashVSR tiny models
     bool verifyDownloads = true;              // Verify file sizes
@@ -362,14 +362,6 @@ private:
     static constexpr int64_t PYTHON_MACOS_ARM64_SIZE = 15676873LL;
     static constexpr int64_t PYTHON_MACOS_X86_64_SIZE = 15859636LL;
 
-    // PyTorch pip index for CUDA versions
-    static constexpr const char* PYTORCH_INDEX_CU128 =
-        "https://download.pytorch.org/whl/cu128";
-    static constexpr const char* PYTORCH_INDEX_CU126 =
-        "https://download.pytorch.org/whl/cu126";
-    static constexpr const char* PYTORCH_INDEX_CU118 =
-        "https://download.pytorch.org/whl/cu118";
-
     // EDVR models from Google Drive (xinntao's official repository)
     // Using gdown for download since GitHub releases URLs are no longer available
 
@@ -491,8 +483,15 @@ private:
     void updateProgress(const VideoUpscalingInstallProgress& newProgress);
     void setError(const std::string& error);
 
-    // Get pip index URL for CUDA version
-    std::string getPyTorchIndexUrl(const std::string& cudaVersion);
+    // PyTorch with the CUDA build ComfyUIInstaller::torchCudaBuilds() picks for this machine (the same
+    // build every installer uses), falling back to lower builds if pip can't get it; macOS: PyPI (MPS).
+    // A torch already there with another build is uninstalled first (pip sees a different build of the
+    // same version as already satisfied).
+    bool installPyTorchCuda(const std::string& pythonPath);
+
+    // The torch in pythonPath runs on the GPU and is at least the picked CUDA build (macOS: MPS available).
+    // Decides whether the PyTorch install step can be skipped.
+    static bool isPyTorchCudaCurrent(const std::string& pythonPath);
 
     // Build file lists
     std::vector<VideoUpscalingModelFile> getEDVRFiles();

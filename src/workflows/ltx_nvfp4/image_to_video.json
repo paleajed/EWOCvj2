@@ -81,30 +81,63 @@
       "title": "Load Start Image"
     }
   },
-  "8": {
-    "class_type": "LTXVImgToVideo",
+  "20": {
+    "class_type": "ResizeImageMaskNode",
     "inputs": {
-      "positive": [
-        "6",
+      "input": [
+        "7",
         0
       ],
-      "negative": [
-        "6",
-        1
+      "resize_type": "scale longer dimension",
+      "resize_type.longer_size": 1536,
+      "scale_method": "lanczos"
+    },
+    "_meta": {
+      "title": "Resize Start Image"
+    }
+  },
+  "21": {
+    "class_type": "LTXVPreprocess",
+    "inputs": {
+      "image": [
+        "20",
+        0
       ],
+      "img_compression": 42
+    },
+    "_meta": {
+      "title": "Preprocess Start Image"
+    }
+  },
+  "22": {
+    "class_type": "EmptyLTXVLatentVideo",
+    "inputs": {
+      "width": "${WIDTH}",
+      "height": "${HEIGHT}",
+      "length": "${FRAMES}",
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Empty Video Latent"
+    }
+  },
+  "8": {
+    "class_type": "LTXVImgToVideoInplace",
+    "inputs": {
       "vae": [
         "3",
         0
       ],
       "image": [
-        "7",
+        "21",
         0
       ],
-      "width": "${WIDTH}",
-      "height": "${HEIGHT}",
-      "length": "${FRAMES}",
-      "batch_size": 1,
-      "strength": "${DENOISE_STRENGTH}"
+      "latent": [
+        "22",
+        0
+      ],
+      "strength": "${DENOISE_STRENGTH}",
+      "bypass": false
     },
     "_meta": {
       "title": "Image to Video"
@@ -145,11 +178,11 @@
         0
       ],
       "positive": [
-        "8",
+        "6",
         0
       ],
       "negative": [
-        "8",
+        "6",
         1
       ],
       "cfg": 1.0
@@ -179,7 +212,7 @@
       ],
       "latent_image": [
         "8",
-        2
+        0
       ]
     },
     "_meta": {

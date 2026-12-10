@@ -1048,15 +1048,9 @@ void VideoUpscalingInstaller::installPyTorchThread(VideoUpscalingInstallConfig c
 
         bool torchResult = installPrerequisiteWithLock(
             PrerequisiteIds::PYTORCH_CUDA,
-            [pythonPathCopy]() { return isPyTorchInstalled(pythonPathCopy); },
+            [pythonPathCopy]() { return isPyTorchCudaCurrent(pythonPathCopy); },
             [self, pythonPathCopy, configCopy]() -> bool {
-                std::vector<std::string> packages = {"torch", "torchvision", "torchaudio"};
-#ifdef __APPLE__
-                return self->runPipInstallMultiple(pythonPathCopy, packages, "");
-#else
-                return self->runPipInstallMultiple(pythonPathCopy, packages,
-                                                  self->getPyTorchIndexUrl(configCopy.cudaVersion));
-#endif
+                return self->installPyTorchCuda(pythonPathCopy);
             },
             5000,
             [self, progPtr](const std::string&) {
@@ -1357,7 +1351,7 @@ bool VideoUpscalingInstaller::installPythonAndPackages(
         std::string pythonPathCopy = pythonPath;
 
         auto isInstalledFn = [pythonPathCopy]() {
-            return isPyTorchInstalled(pythonPathCopy);
+            return isPyTorchCudaCurrent(pythonPathCopy);
         };
 
         auto installFn = [self, pythonPathCopy, configCopy, cancelFlag, progPtr]() -> bool {
@@ -1370,13 +1364,7 @@ bool VideoUpscalingInstaller::installPythonAndPackages(
             progPtr->currentItem = "torch, torchvision, torchaudio";
             self->updateProgress(*progPtr);
             if (cancelFlag->load()) return false;
-            std::vector<std::string> packages = {"torch", "torchvision", "torchaudio"};
-#ifdef __APPLE__
-            return self->runPipInstallMultiple(pythonPathCopy, packages, "");
-#else
-            std::string indexUrl = self->getPyTorchIndexUrl(configCopy.cudaVersion);
-            return self->runPipInstallMultiple(pythonPathCopy, packages, indexUrl);
-#endif
+            return self->installPyTorchCuda(pythonPathCopy);
         };
 
         bool pytorchReady = installPrerequisiteWithLock(
@@ -1993,7 +1981,7 @@ void VideoUpscalingInstaller::installAllThread(VideoUpscalingInstallConfig confi
             int stepTotal = totalSteps;
 
             auto isInstalledFn = [pythonPathCopy]() {
-                return isPyTorchInstalled(pythonPathCopy);
+                return isPyTorchCudaCurrent(pythonPathCopy);
             };
 
             auto installFn = [self, pythonPathCopy, configCopy, cancelFlag, progPtr, stepNum, stepTotal]() -> bool {
@@ -2006,14 +1994,7 @@ void VideoUpscalingInstaller::installAllThread(VideoUpscalingInstallConfig confi
                     return false;
                 }
 
-                std::string indexUrl = self->getPyTorchIndexUrl(configCopy.cudaVersion);
-                std::vector<std::string> packages = {"torch", "torchvision", "torchaudio"};
-
-                if (!self->runPipInstallMultiple(pythonPathCopy, packages, indexUrl)) {
-                    return false;
-                }
-
-                return true;
+                return self->installPyTorchCuda(pythonPathCopy);
             };
 
             bool pytorchReady = installPrerequisiteWithLock(
@@ -3114,15 +3095,31 @@ void VideoUpscalingInstaller::setError(const std::string& error) {
     lastError = error;
 }
 
-std::string VideoUpscalingInstaller::getPyTorchIndexUrl(const std::string& cudaVersion) {
-    if (cudaVersion == "12.8" || cudaVersion == "12.8.1") {
-        return PYTORCH_INDEX_CU128;
-    } else if (cudaVersion == "12.6") {
-        return PYTORCH_INDEX_CU126;
-    } else if (cudaVersion == "11.8") {
-        return PYTORCH_INDEX_CU118;
+bool VideoUpscalingInstaller::installPyTorchCuda(const std::string& pythonPath) {
+    std::vector<std::string> packages = {"torch", "torchvision", "torchaudio"};
+#ifdef __APPLE__
+    return runPipInstallMultiple(pythonPath, packages, "");
+#else
+    bool works = false;
+    if (ComfyUIInstaller::torchCudaOf(pythonPath, works) != 0) {
+        std::string output;
+        int exitCode = 0;
+        runCommand("\"" + pythonPath + "\" -m pip uninstall -y torch torchvision torchaudio", output, exitCode, 600000);
     }
-    return PYTORCH_INDEX_CU128;  // Default to latest
+    for (int cuda : ComfyUIInstaller::torchCudaBuilds()) {
+        InstallerLog::step("VideoUpscalingInstaller", "Installing PyTorch " + ComfyUIInstaller::torchCudaLabel(cuda));
+        if (runPipInstallMultiple(pythonPath, packages, ComfyUIInstaller::torchIndexUrl(cuda))) return true;
+    }
+    return false;
+#endif
+}
+
+bool VideoUpscalingInstaller::isPyTorchCudaCurrent(const std::string& pythonPath) {
+#ifdef __APPLE__
+    return isPyTorchInstalled(pythonPath);
+#else
+    return ComfyUIInstaller::torchCudaCurrent(pythonPath);
+#endif
 }
 
 // ============================================================================

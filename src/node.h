@@ -55,6 +55,22 @@ typedef enum
 
 } BLEND_TYPE;
 
+// The layer's Factor slider (BlendNode::mixfac) for the native mixmodes (shader.fs applies it):
+// - MIX: the mix of the two layers (0.5 = half/half)
+// - "fade" modes: 0 = the left (lower) layer only, 0.5 = the full mixmode result, 1 = the right (upper) layer only
+// - "amount" modes: 0 = the left layer unaffected, 1 = the full mixmode result
+// - WIPE: the wipe position
+inline bool blendtype_fades(int bt) {
+    return bt == ALPHAOVER || bt == MULTIPLY || bt == SCREEN || bt == ADD || bt == DIFF ||
+           bt == DARKEN_ONLY || bt == LIGHTEN_ONLY;
+}
+inline bool blendtype_amount(int bt) {
+    return bt >= ALPHAOVER && bt <= DISPLACEMENT && !blendtype_fades(bt);
+}
+inline float blendtype_mixfac_default(int bt) {
+    return blendtype_amount(bt) ? 1.0f : 0.5f;
+}
+
 class NodePage;
 
 class Node {
@@ -182,6 +198,8 @@ class BlendNode: public Node {
         Boxx* mixerbox = nullptr;
         void set_ffglmixer(int mixernr);
         void set_isfmixer(int mixernr);
+        void set_native_blendtype(BLEND_TYPE bt);
+        void mixfac_switched_from(int oldbt);  // oldbt: previous native blendtype, -1 when it was a plugin mixer
 		BlendNode();
 		~BlendNode();
 };

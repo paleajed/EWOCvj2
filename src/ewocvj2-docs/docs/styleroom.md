@@ -33,7 +33,7 @@ When installed you can reach the style room by either selecting the style room f
 
 ### Inspiration images
 
-In the top left area of the styleroom screen there are 12 slots for putting inspiration images.  Rightmouse menu on a box: you can either open (multiple) file(s), insert a snapshot of the deck A or B monitor, or insert a snapshot of the entire current mix.   Do note that one good inspiration image is often enough to get a decent style.  Adding more is always possible.
+In the top left area of the styleroom screen there are 12 slots for putting inspiration images.  Rightmouse menu on a box: you can either open (multiple) media, insert a snapshot of the deck A or B monitor, or insert a snapshot of the entire current mix.   Do note that one good inspiration image is often enough to get a decent style.  Adding more is always possible.
 
 ### 
 

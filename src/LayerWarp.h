@@ -95,7 +95,11 @@ struct LayerWarpData {
     bool handle_available(int i, int j, int which) const;
 
     float tsc = 1.0f, tox = 0.0f, toy = 0.0f;   // the shift/scale transform the mesh was built with
-    void build_mesh(float sc, float ox, float oy);
+    float tax = 1.0f, tay = 1.0f;               // and the half extents of the image (the network sits on its outer edges)
+    // the transform of the layer's last render (the texture the editor shows was made with it)
+    float rsc = 1.0f, rox = 0.0f, roy = 0.0f, rax = 1.0f, ray = 1.0f;
+    bool tscreen = false;                       // built for a source that already has shift and scale applied
+    void build_mesh(float sc, float ox, float oy, float ax, float ay, bool screen);
     void release_gl();
 
     void write(std::ostream &w) const;
@@ -108,6 +112,7 @@ struct LayerWarpData {
 extern void layerwarp_enter();
 extern void layerwarp_leave();
 extern void layerwarp_cancel();
+extern void layerwarp_forget(Layer *lay);   // the layer is being destroyed: drop it from the warp session (and its undo)
 extern void layerwarp_undo();   // ctrl-z (cmd-z) in warp mode: the warp has its own undo, separate from the global one
 extern void layerwarp_redo();   // ctrl-y (cmd-y)
 class Param;
@@ -119,8 +124,13 @@ extern unsigned int layerwarp_tex(Layer *lay, unsigned int raw);
 
 // Render pass: warp the layer's finished texture; false when the layer isn't warped.
 // Shift/scale of a layer as a transform of warp (layer) space to world space: world = sc * layer + (ox, oy)
-struct WarpXf { float sc = 1.0f, ox = 0.0f, oy = 0.0f; };
+// ax, ay: the half extents of the image in the frame (a letterboxed layer is smaller than the frame): the network spans the image
+struct WarpXf { float sc = 1.0f, ox = 0.0f, oy = 0.0f, ax = 1.0f, ay = 1.0f; };
 extern WarpXf layerwarp_xf(Layer *lay);
+// true: the warp's source is the finished frame, the effects keep applying the layer's shift and scale (POST with a MIRROR);
+// the network still sits on the unshifted, unscaled image like on any layer
+extern bool layerwarp_screenspace(Layer *lay);
+extern void layerwarp_note_render(Layer *lay);   // remember the transform a render of the layer is made with
 
 // noxf: don't apply the layer's shift/scale in the mesh (PRE warp of a layer with effects: they apply it later)
 extern bool layerwarp_pass(Layer *lay, unsigned int src, bool stage, unsigned int &outtex, unsigned int &outfbo, bool noxf = false);

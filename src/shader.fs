@@ -2576,6 +2576,30 @@ void main()
          fc.rgb /= max(blendOutAlpha, 0.0001f);
          fc.a = blendOutAlpha;
      }
+     if (mixmode >= 2 && mixmode <= 22) {
+         // The layer's Factor slider (see blendtype_fades() in node.h for the modes):
+         // fade modes: 0 = the left (lower) layer only, 0.5 = the full mixmode result, 1 = the right (upper) layer only;
+         // other modes: the amount of the mixmode, 0 = the left layer unaffected, 1 = the full result.
+         // Interpolated premultiplied, so transparent areas don't bring in their (meaningless) colour.
+         bool fades = (mixmode == 2 || mixmode == 3 || mixmode == 4 || mixmode == 9 || mixmode == 11 ||
+                       mixmode == 17 || mixmode == 18);
+         vec4 mfrom = tex0_orig;
+         vec4 mto = fc;
+         float mt = mixfac;
+         if (fades) {
+             if (mixfac <= 0.5) {
+                 mt = mixfac * 2.0;
+             }
+             else {
+                 mfrom = fc;
+                 mto = tex1;
+                 mt = mixfac * 2.0 - 1.0;
+             }
+         }
+         float ma = mix(mfrom.a, mto.a, mt);
+         vec3 mrgb = mix(mfrom.rgb * mfrom.a, mto.rgb * mto.a, mt);
+         fc = vec4(ma > 0.0001 ? mrgb / ma : vec3(0.0), ma);
+     }
      if (mixmode > 0) {
          //alpha demultiplying
          FragColor = vec4(fc.rgb, fc.a * opacity);

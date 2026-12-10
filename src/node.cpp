@@ -105,6 +105,7 @@ BlendNode::BlendNode() {
     this->mixfac = new Param;
     this->mixfac->name = "Factor";
     this->mixfac->value = 0.5f;
+    this->mixfac->deflt = 0.5f;
     this->mixfac->range[0] = 0.0f;
     this->mixfac->range[1] = 1.0f;
     this->mixfac->shadervar = "mixfac";
@@ -126,6 +127,33 @@ Node::~Node() {
 
 VideoNode::~VideoNode() {
     delete this->vidbox;
+}
+
+void BlendNode::set_native_blendtype(BLEND_TYPE bt) {
+    // a native mixmode chosen by the user: the Factor slider starts at that mode's default
+    // (the middle for MIX and the fade modes, the full effect for the amount modes; a wipe keeps its position)
+    bool changed = (bt != this->blendtype || this->ffglmixernr != -1 || this->isfmixernr != -1);
+    int oldbt = (this->ffglmixernr != -1 || this->isfmixernr != -1) ? -1 : this->blendtype;
+    this->blendtype = bt;
+    this->ffglmixernr = -1;
+    this->isfmixernr = -1;
+    if (changed && bt != WIPE) {
+        this->mixfac->value = blendtype_mixfac_default(bt);
+        this->mixfac->oldvalue = this->mixfac->value;
+    }
+    this->mixfac_switched_from(oldbt);
+}
+
+void BlendNode::mixfac_switched_from(int oldbt) {
+    // leaving an amount mode (Factor default 1.0) for any other mixmode (wipes and plugin mixers included):
+    // the Factor goes back to the middle
+    bool nownative = (this->ffglmixernr == -1 && this->isfmixernr == -1);
+    bool nowamount = nownative && blendtype_amount(this->blendtype);
+    this->mixfac->deflt = nowamount ? 1.0f : 0.5f;
+    if (oldbt != -1 && blendtype_amount(oldbt) && !nowamount) {
+        this->mixfac->value = 0.5f;
+        this->mixfac->oldvalue = 0.5f;
+    }
 }
 
 BlendNode::~BlendNode() {
