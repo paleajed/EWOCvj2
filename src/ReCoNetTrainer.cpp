@@ -175,6 +175,11 @@ bool ReCoNetTrainer::initialize() {
 #ifdef _WIN32
     // Try common Python 3.12 locations (prioritize 3.12, no 3.11 or 3.13)
     std::vector<std::string> pythonPaths;
+    {
+        // where the ReCoNet packages are: our private environment (older installs: the user's Python)
+        const std::string installed = ReCoNetInstaller::getPythonPath();
+        if (!installed.empty()) pythonPaths.push_back(installed);
+    }
     if (!envPythonStr.empty()) {
         pythonPaths.push_back(envPythonStr);
         std::cerr << "[ReCoNetTrainer] Using Python from EWOCVJ2_PYTHON: " << envPythonStr << std::endl;
@@ -192,6 +197,10 @@ bool ReCoNetTrainer::initialize() {
     }
 #else
     std::vector<std::string> pythonPaths;
+    {
+        const std::string installed = ReCoNetInstaller::getPythonPath();
+        if (!installed.empty()) pythonPaths.push_back(installed);
+    }
     if (!envPythonStr.empty()) {
         pythonPaths.push_back(envPythonStr);
     }

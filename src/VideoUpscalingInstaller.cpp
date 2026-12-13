@@ -256,7 +256,9 @@ bool VideoUpscalingInstaller::isPythonInstalled(std::string& pythonPath) {
         si.hStdError = hWritePipe;
         ZeroMemory(&pi, sizeof(pi));
 
-        std::string cmd = "\"" + path + "\" --version";
+        // (a 32-bit 3.12 is not usable: there is no 32-bit PyTorch)
+        std::string cmd = "\"" + path + "\" -c \"import sys,struct;print('Python %d.%d' % sys.version_info[:2] "
+                          "if struct.calcsize('P') == 8 else '32-bit')\"";
         std::string cmdCopy = cmd;
 
         if (!CreateProcessA(NULL, (LPSTR)cmdCopy.c_str(), NULL, NULL, TRUE,
@@ -516,8 +518,8 @@ bool VideoUpscalingInstaller::isFlashVSRInstalled(const std::string& modelsDir) 
 }
 
 bool VideoUpscalingInstaller::isFullyInstalled(const std::string& modelsDir) {
-    std::string pythonPath;
-    if (!isPythonInstalled(pythonPath)) return false;
+    const std::string pythonPath = getPythonPath();
+    if (pythonPath.empty()) return false;
     if (!isPyTorchInstalled(pythonPath)) return false;
     if (!arePythonPackagesInstalled(pythonPath)) return false;
     if (!isEDVRInstalled(modelsDir)) return false;
@@ -526,6 +528,14 @@ bool VideoUpscalingInstaller::isFullyInstalled(const std::string& modelsDir) {
 }
 
 std::string VideoUpscalingInstaller::getPythonPath() {
+    // our private environment when the upscaler packages are in it (older installs: the user's own Python)
+    const std::string venvPython = ComfyUIInstaller::aiPythonPath();
+    if (fs::exists(venvPython)) {
+        VideoUpscalingInstaller temp;
+        if (temp.checkPackageInstalled(venvPython, "einops") && temp.checkPackageInstalled(venvPython, "safetensors")) {
+            return venvPython;
+        }
+    }
     std::string path;
     isPythonInstalled(path);
     return path;
@@ -1010,6 +1020,19 @@ void VideoUpscalingInstaller::installPyTorchThread(VideoUpscalingInstallConfig c
         return;
     }
 
+    // packages go into our private environment, not into the user's Python
+    {
+        std::string venvError;
+        if (!ComfyUIInstaller::useAiPython(pythonPath, venvError)) {
+            prog.state = VideoUpscalingInstallProgress::State::FAILED;
+            prog.errorMessage = venvError;
+            prog.status = "FAILED: " + venvError;
+            updateProgress(prog);
+            installing.store(false);
+            return;
+        }
+    }
+
     // Check if PyTorch already installed
     if (isPyTorchInstalled(pythonPath)) {
         prog.state = VideoUpscalingInstallProgress::State::COMPLETE;
@@ -1115,6 +1138,18 @@ void VideoUpscalingInstaller::installPythonPackagesThread(VideoUpscalingInstallC
         updateProgress(prog);
         installing.store(false);
         return;
+    }
+
+    {
+        std::string venvError;
+        if (!ComfyUIInstaller::useAiPython(pythonPath, venvError)) {
+            prog.state = VideoUpscalingInstallProgress::State::FAILED;
+            prog.errorMessage = venvError;
+            prog.status = "FAILED: " + venvError;
+            updateProgress(prog);
+            installing.store(false);
+            return;
+        }
     }
 
     // Count packages to install
@@ -1345,6 +1380,15 @@ bool VideoUpscalingInstaller::installPythonAndPackages(
     }
 
     if (shouldCancel.load()) return false;
+
+    // packages go into our private environment, not into the user's Python
+    {
+        std::string venvError;
+        if (!ComfyUIInstaller::useAiPython(pythonPath, venvError)) {
+            setError(venvError);
+            return false;
+        }
+    }
 
     // --- PyTorch ---
     {
@@ -1954,6 +1998,17 @@ void VideoUpscalingInstaller::installAllThread(VideoUpscalingInstallConfig confi
             // Re-check pythonPath if it wasn't set (another installer might have installed it)
             if (pythonPath.empty()) {
                 isPythonInstalled(pythonPath);
+            }
+
+            // packages go into our private environment, not into the user's Python
+            std::string venvError;
+            if (!ComfyUIInstaller::useAiPython(pythonPath, venvError)) {
+                prog.state = VideoUpscalingInstallProgress::State::FAILED;
+                prog.errorMessage = venvError;
+                prog.status = "FAILED: " + venvError;
+                updateProgress(prog);
+                installing.store(false);
+                return;
             }
 
         }

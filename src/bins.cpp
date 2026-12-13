@@ -264,6 +264,19 @@ Layer *open_preview_layer(const std::string &path, int &type, GLuint &videotex, 
             type = ELEM_IMAGE;
             return open_preview_layer(imgpath, type, videotex, allowsingle);
         }
+        if (pl->filename != "" && pl->type != ELEM_LIVE && pl->type != ELEM_NDI) {
+            // the video of the layer file opens in its own thread: numf is only known when that is done
+            // (with a time limit, for a layer that did not start an open, e.g. a clone).  The opened flag is left set:
+            // iterate_masks() below waits for it too and clears it
+            std::unique_lock<std::mutex> olock(pl->endopenlock);
+            pl->endopenvar.wait_for(olock, std::chrono::seconds(3), [&] { return pl->opened; });
+            olock.unlock();
+            if (mainprogram->openerr) {
+                mainprogram->openerr = false;
+                pl->close();
+                return nullptr;
+            }
+        }
         if (pl->numf <= 1 && !allowsingle) {
             pl->close();
             return nullptr;
@@ -359,6 +372,16 @@ GLuint step_preview_layer(Layer *pl, int type, GLuint &videotex, float wheel) {
         return pl->effects[0][pl->effects[0].size() - 1]->fbotex;
     }
     return pl->fbotex;
+}
+
+// Puts a video preview layer on an exact frame.  videotex receives the frame's texture.
+void seek_preview_layer(Layer *pl, GLuint &videotex, int frame) {
+    pl->frame = (float)frame;
+    // far from any frame number: makes the decoder seek to the keyframe before the wanted frame, where the walking
+    // step (prevframe == frame - 1) would just decode the next frame in the file
+    pl->prevframe = -1000.0f;
+    decode_preview_frame(pl, true);
+    upload_preview_video(pl, videotex);
 }
 
 void BinElement::erase(bool deletetex) {
@@ -2845,7 +2868,13 @@ void BinsMain::handle(bool draw) {
 								GLuint previewsrc = step_preview_layer(mainprogram->prelay, this->previewtype, this->binelpreviewtex, mainprogram->mousewheel);
 								mainprogram->mousewheel = 0.0f;
 								auto svec = mainprogram->prelay->get_inside_offsets();
-								draw_box(red, black, 0.52f + 0.4f * svec[0], 0.5f + 0.4f * svec[1] * yfac, 0.4f - 0.8f * svec[0], (0.4f - 0.8f * svec[1]) * yfac, previewsrc);
+								float px = 0.52f + 0.4f * svec[0];
+								float py = 0.5f + 0.4f * svec[1] * yfac;
+								float pw = 0.4f - 0.8f * svec[0];
+								float ph = (0.4f - 0.8f * svec[1]) * yfac;
+								// (black backing under the content: transparent pixels show black, not the border color)
+								draw_box(red, black, px, py, pw, ph, -1);
+								draw_box(nullptr, black, px + 0.001f, py + 0.00185f, pw - 0.002f, ph - 0.0037f, previewsrc);
 								if (this->previewtype == ELEM_IMAGE) {
 									int w = 0, h = 0;
 									if (mainprogram->prelay->loadedImage) {

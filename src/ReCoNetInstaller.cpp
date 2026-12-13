@@ -245,7 +245,9 @@ bool ReCoNetInstaller::isPythonInstalled(std::string& pythonPath) {
         si.hStdError = hWritePipe;
         ZeroMemory(&pi, sizeof(pi));
 
-        std::string cmd = "\"" + path + "\" --version";
+        // (a 32-bit 3.12 is not usable: there is no 32-bit PyTorch)
+        std::string cmd = "\"" + path + "\" -c \"import sys,struct;print('Python %d.%d' % sys.version_info[:2] "
+                          "if struct.calcsize('P') == 8 else '32-bit')\"";
         std::string cmdCopy = cmd;
 
         if (!CreateProcessA(NULL, (LPSTR)cmdCopy.c_str(), NULL, NULL, TRUE,
@@ -512,6 +514,15 @@ bool ReCoNetInstaller::arePackagesInstalled(const std::string& pythonPath) {
 }
 
 bool ReCoNetInstaller::isFullyInstalled() {
+    // our private environment first (by manifest: this is also called while video is running, so no python runs).
+    // Older installs have the packages in the user's own Python (checked below)
+    {
+        const fs::path venvDir = fs::path(ComfyUIInstaller::aiPythonPath()).parent_path().parent_path();
+        if (InstallVerification::verifyInstallation(venvDir.string(), "reconet_environment").isValid()) {
+            return true;
+        }
+    }
+
     // First check manifest for verified installation
     std::string pythonDir = getDefaultPythonDir();
     auto result = InstallVerification::verifyInstallation(pythonDir, "reconet_environment");
@@ -610,6 +621,10 @@ bool ReCoNetInstaller::isDatasetDownloaded() {
 }
 
 std::string ReCoNetInstaller::getPythonPath() {
+    const std::string venvPython = ComfyUIInstaller::aiPythonPath();
+    if (fs::exists(venvPython) && arePackagesInstalled(venvPython)) {
+        return venvPython;
+    }
     std::string path;
     if (isPythonInstalled(path)) {
         return path;
@@ -1048,6 +1063,19 @@ void ReCoNetInstaller::installPyTorchThread(ReCoNetInstallConfig config) {
         return;
     }
 
+    // packages go into our private environment, not into the user's Python
+    {
+        std::string venvError;
+        if (!ComfyUIInstaller::useAiPython(pythonPath, venvError)) {
+            prog.state = ReCoNetInstallProgress::State::FAILED;
+            prog.errorMessage = venvError;
+            prog.status = "FAILED: " + venvError;
+            updateProgress(prog);
+            installing.store(false);
+            return;
+        }
+    }
+
     // Check if PyTorch already installed
     if (isPyTorchInstalled(pythonPath)) {
         prog.state = ReCoNetInstallProgress::State::COMPLETE;
@@ -1167,6 +1195,18 @@ void ReCoNetInstaller::installPythonPackagesThread(ReCoNetInstallConfig config) 
         updateProgress(prog);
         installing.store(false);
         return;
+    }
+
+    {
+        std::string venvError;
+        if (!ComfyUIInstaller::useAiPython(pythonPath, venvError)) {
+            prog.state = ReCoNetInstallProgress::State::FAILED;
+            prog.errorMessage = venvError;
+            prog.status = "FAILED: " + venvError;
+            updateProgress(prog);
+            installing.store(false);
+            return;
+        }
     }
 
     std::vector<std::string> packages = {"numpy", "Pillow", "scikit-image", "opencv-python", "onnx"};
@@ -1430,6 +1470,19 @@ void ReCoNetInstaller::installAllThread(ReCoNetInstallConfig config) {
     updateProgress(prog);
     setEnvironmentVariable(pythonPath, config.setSystemEnvVar);
 
+    // packages go into our private environment, not into the user's Python
+    {
+        std::string venvError;
+        if (!ComfyUIInstaller::useAiPython(pythonPath, venvError)) {
+            prog.state = ReCoNetInstallProgress::State::FAILED;
+            prog.errorMessage = venvError;
+            prog.status = "FAILED: " + venvError;
+            updateProgress(prog);
+            installing.store(false);
+            return;
+        }
+    }
+
     if (shouldCancel.load()) {
         prog.state = ReCoNetInstallProgress::State::CANCELLED;
         prog.status = "Installation cancelled";
@@ -1655,6 +1708,20 @@ void ReCoNetInstaller::installAllThread(ReCoNetInstallConfig config) {
         manifest.addFile(fs::path(pythonPath).filename().string(), 0);
         manifest.addDirectory("Lib/site-packages/torch");
         manifest.addDirectory("Lib/site-packages/numpy");
+        if (pythonPath == ComfyUIInstaller::aiPythonPath()) {
+            // a virtual environment is laid out differently: python sits one folder down
+            pythonDir = pythonDir.parent_path();
+            manifest.files.clear();
+            manifest.directories.clear();
+            manifest.addFile(fs::path(pythonPath).lexically_relative(pythonDir).generic_string(), 0);
+#ifdef _WIN32
+            const std::string sitePackages = "Lib/site-packages/";
+#else
+            const std::string sitePackages = "lib/python3.12/site-packages/";
+#endif
+            manifest.addDirectory(sitePackages + "torch");
+            manifest.addDirectory(sitePackages + "numpy");
+        }
         InstallVerification::writeManifest(pythonDir.string(), manifest);
 
         prog.state = ReCoNetInstallProgress::State::COMPLETE;
@@ -1988,7 +2055,7 @@ bool ReCoNetInstaller::verifyPythonInstallation(const std::string& installDir) {
 
 bool ReCoNetInstaller::runPipInstall(const std::string& pythonPath, const std::string& package,
                                       const std::string& indexUrl) {
-    std::string cmd = "\"" + pythonPath + "\" -m pip install --user --no-cache-dir --upgrade " + package;
+    std::string cmd = "\"" + pythonPath + "\" -m pip install --no-cache-dir --upgrade " + package;
     if (!indexUrl.empty()) {
         cmd += " --index-url " + indexUrl;
     }
@@ -2013,7 +2080,7 @@ bool ReCoNetInstaller::runPipInstallMultiple(const std::string& pythonPath,
         pkgList += pkg;
     }
 
-    std::string cmd = "\"" + pythonPath + "\" -m pip install --user --no-cache-dir --upgrade " + pkgList;
+    std::string cmd = "\"" + pythonPath + "\" -m pip install --no-cache-dir --upgrade " + pkgList;
     if (!indexUrl.empty()) {
         cmd += " --index-url " + indexUrl;
     }

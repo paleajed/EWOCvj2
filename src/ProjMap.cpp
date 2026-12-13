@@ -5006,7 +5006,7 @@ void nline(float *col, float x1, float y1, float x2, float y2) {
 void end_prompt_edit() {
     if (mainprogram->renaming == EDIT_SEGPROMPT) {
         mainprogram->renaming = EDIT_NONE;
-        SDL_StopTextInput(mainprogram->mainwindow);
+        end_input();    // also drops the cursor and selection
     }
     P.promptEditing = false;
     if (P.promptstr.empty()) P.promptOn = false;

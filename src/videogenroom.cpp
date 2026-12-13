@@ -1309,6 +1309,143 @@ static std::string resolveImageInput(const std::string& path) {
     return extractFirstFramePNG(path, outPath) ? outPath : path;
 }
 
+std::string VideoGenRoom::selectedFramePath(const GLuint& tex, const std::string& path) {
+    if (path.empty() || isimage(path)) return path;
+    {
+        std::lock_guard<std::mutex> lock(this->frameselmutex);
+        auto it = this->framesel.find(&tex);
+        if (it != this->framesel.end() && !it->second.png.empty()) return it->second.png;
+    }
+    return resolveImageInput(path);
+}
+
+void VideoGenRoom::handleFrameLoop(Boxx* box, GLuint& tex, const std::string& path) {
+    // vertical loopbox to the right of an image box that holds a video
+    if (path.empty() || isimage(path) || !isvideo(path)) return;
+
+    Boxx loop;
+    loop.vtxcoords->x1 = box->vtxcoords->x1 + box->vtxcoords->w;
+    loop.vtxcoords->y1 = box->vtxcoords->y1;
+    loop.vtxcoords->w = 0.01f;     // the gap between the style reference boxes
+    loop.vtxcoords->h = box->vtxcoords->h;
+    loop.upvtxtoscr();
+    loop.tooltiptitle = "Frame selection ";
+    loop.tooltip = "Drag to choose which frame of the video is used as image. Bottom is the first frame, top the last. ";
+
+    float pos = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(this->frameselmutex);
+        auto it = this->framesel.find(&tex);
+        if (it != this->framesel.end()) pos = it->second.pos;
+    }
+    const float lineh = 0.008f;
+    draw_box(grey, green, loop.vtxcoords->x1, loop.vtxcoords->y1, loop.vtxcoords->w, loop.vtxcoords->h, -1);
+    draw_box(white, white, loop.vtxcoords->x1, loop.vtxcoords->y1 + pos * (loop.vtxcoords->h - lineh),
+             loop.vtxcoords->w, lineh, -1);
+
+    if (loop.in() && mainprogram->leftmousedown && !this->framelay) {
+        mainprogram->leftmousedown = false;
+        int type = ELEM_FILE;
+        this->framelay = open_preview_layer(path, type, this->framevideotex, true);
+        if (!this->framelay) return;
+        this->framebox = box;
+        this->frameboxtex = &tex;
+        this->framevideopath = path;
+        this->framenr = -1;
+    }
+}
+
+void VideoGenRoom::updateFrameDrag() {
+    if (!this->framelay) return;
+
+    float my = 1.0f - mainprogram->yscrtovtx(mainprogram->my);
+    float pos = std::min(std::max((my - this->framebox->vtxcoords->y1) / this->framebox->vtxcoords->h, 0.0f), 1.0f);
+    int frame = (int)std::lround(pos * std::max(this->framelay->numf - 1.0f, 0.0f));
+    {
+        std::lock_guard<std::mutex> lock(this->frameselmutex);
+        FrameSel& sel = this->framesel[this->frameboxtex];
+        sel.pos = pos;
+        sel.png = "";
+    }
+    if (frame != this->framenr) {
+        this->framenr = frame;
+        seek_preview_layer(this->framelay, this->framevideotex, frame);
+        // the thumbnail in the box becomes the frame shown
+        int w, h;
+        {
+            std::lock_guard<std::mutex> lock(this->framelay->decresult_mutex);
+            w = this->framelay->decresult->width;
+            h = this->framelay->decresult->height;
+        }
+        if (*this->frameboxtex != (GLuint)-1) {
+            mainprogram->texsizemap.erase(*this->frameboxtex);
+            glDeleteTextures(1, this->frameboxtex);
+        }
+        *this->frameboxtex = copy_tex(this->framevideotex, w, h, false, 0, 0);
+    }
+
+    if (mainprogram->leftmouse) this->endFrameDrag();
+    // the drag owns the mouse: nothing under the pointer reacts to it
+    mainprogram->leftmouse = false;
+    mainprogram->leftmousedown = false;
+    mainprogram->menuactivation = false;
+    mainprogram->mousewheel = 0.0f;
+}
+
+void VideoGenRoom::endFrameDrag() {
+    // write the selected frame to disk: exactly what the thumbnail shows becomes the generation input
+    if (*this->frameboxtex != (GLuint)-1) {
+        int w = 0, h = 0;
+        gl_get_tex_size(*this->frameboxtex, &w, &h);
+        std::vector<uint8_t> pixels((size_t)w * h * 4);
+        GLuint fbo;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *this->frameboxtex, 0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDrawBuffer_Back();
+        glDeleteFramebuffers(1, &fbo);
+        for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
+
+        std::string png = mainprogram->temppath + "frame_" +
+                          std::filesystem::path(this->framevideopath).stem().string() + "_" +
+                          std::to_string(this->framenr) + ".png";
+        if (ImageLoader::saveImagePNG(png, pixels.data(), w, h, 4)) {
+            std::lock_guard<std::mutex> lock(this->frameselmutex);
+            this->framesel[this->frameboxtex].png = png;
+        } else {
+            std::cerr << "[VideoGenRoom] Failed to save the selected frame: " << png << std::endl;
+        }
+    }
+
+    this->framelay->close();
+    this->framelay = nullptr;
+    if (this->framevideotex != (GLuint)-1 && this->framevideotex != 0) {
+        glDeleteTextures(1, &this->framevideotex);
+    }
+    this->framevideotex = -1;
+}
+
+void VideoGenRoom::drawFramePopup() {
+    // the frame being scrubbed as a popup, like when walking a shelf element (pointer at its bottom left)
+    if (!this->framelay || this->framevideotex == (GLuint)-1 || this->framevideotex == 0) return;
+    const float bw = 0.3f;
+    float px = mainprogram->xscrtovtx(mainprogram->mx) - 1.0f;
+    float py = 1.0f - mainprogram->yscrtovtx(mainprogram->my);
+    float y1 = std::min(py, 1.0f - bw);
+    auto svec = this->framelay->get_inside_offsets();
+    mainprogram->frontbatch = true;
+    float x = px + bw * svec[0];
+    float y = y1 + bw * svec[1];
+    float w = bw * (1.0f - 2.0f * svec[0]);
+    float h = bw * (1.0f - 2.0f * svec[1]);
+    draw_box(red, black, x, y, w, h, -1);
+    draw_box(nullptr, black, x + 0.001f, y + 0.00185f, w - 0.002f, h - 0.0037f, this->framevideotex);
+    mainprogram->frontbatch = false;
+}
+
 /**
  * Renumber/copy frames to start at a given index
  * Used to append generated frames after source frames
@@ -1890,7 +2027,41 @@ VideoGenHistoryItem::VideoGenHistoryItem() {
 VideoGenHistoryItem::~VideoGenHistoryItem() {
     if (this->box) delete this->box;
     if (this->tex != (GLuint)-1) glDeleteTextures(1, &this->tex);
-    this->layer->close();
+    if (this->layer) this->layer->close();
+}
+
+// Opens the video of a history item again after it was closed for being out of view.  It starts at the first frame.
+static bool reopenHistoryVideo(VideoGenHistoryItem* item) {
+    Layer* lay = new Layer(true);
+    lay->dummy = true;
+    lay->transfered = true;
+    lay->open_video(0, item->path, true);
+
+    // wait for video open
+    std::unique_lock<std::mutex> olock(lay->endopenlock);
+    lay->endopenvar.wait(olock, [&] { return lay->opened; });
+    lay->opened = false;
+    olock.unlock();
+    if (mainprogram->openerr) {
+        mainprogram->openerr = false;
+        lay->close();
+        return false;
+    }
+
+    lay->frame = 0.0f;
+    lay->prevframe = -1;
+    lay->ready = true;
+    while (lay->ready) {
+        lay->startdecode.notify_all();
+    }
+    std::unique_lock<std::mutex> lock(lay->enddecodelock);
+    lay->enddecodevar.wait(lock, [&] { return lay->processed; });
+    lay->processed = false;
+    lock.unlock();
+
+    lay->initialize(lay->decresult->width, lay->decresult->height);
+    item->layer = lay;
+    return true;
 }
 
 VideoGenRoom::VideoGenRoom() {
@@ -3351,6 +3522,9 @@ void VideoGenRoom::handle() {
 
     float border = 0.05f;
 
+    // a frame loopbox being dragged gets the mouse before anything else in the room
+    this->updateFrameDrag();
+
     // Check if current preset needs prompts (frame interpolation doesn't)
     bool needsPrompt = (this->selectedPreset != PresetType::FRAME_INTERPOLATION);
     GenerationBackend currentBackendEnum = getSelectedBackend();
@@ -3504,6 +3678,7 @@ void VideoGenRoom::handle() {
                 this->oldpromptstr = this->promptstr;
                 mainprogram->inputtext = this->promptstr;
                 mainprogram->cursorpos0 = mainprogram->inputtext.length();
+                mainprogram->textclickplace = true;
                 SDL_StartTextInput(mainprogram->mainwindow);
                 mainprogram->leftmouse = false;
                 mainprogram->recundo = false;
@@ -3513,7 +3688,7 @@ void VideoGenRoom::handle() {
             if (mainprogram->renaming == EDIT_PROMPT) {
                 if (mainprogram->leftmouse) {
                     mainprogram->renaming = EDIT_NONE;
-                    SDL_StopTextInput(mainprogram->mainwindow);
+                    end_input();    // also drops the cursor and selection
                     mainprogram->rightmouse = false;
                     mainprogram->menuactivation = false;
                 }
@@ -3605,17 +3780,9 @@ void VideoGenRoom::handle() {
     int startIdx = this->historyScroll;
     int endIdx = std::min(startIdx + maxVisible, (int)this->historyItems.size());
 
-    float curX = thumbX;
-    for (int i = startIdx; i < endIdx; i++) {
-        VideoGenHistoryItem* item = this->historyItems[i];
-        item->box->vtxcoords->x1 = curX;
-        item->box->vtxcoords->y1 = thumbY;
-        item->box->vtxcoords->w = thumbW;
-        item->box->vtxcoords->h = thumbH;
-        item->box->upvtxtoscr();
-        curX += thumbW + 0.02f;
-
-        if (!item->isImg && (item->box->in() || item == this->currentPreviewItem)) {
+    // advances a history video by a frame and updates its texture
+    auto playItem = [](VideoGenHistoryItem* item) {
+             if (!item->layer && !reopenHistoryVideo(item)) return;
              item->layer->progress(0, false, false);
 
             // Mark for new decode
@@ -3673,6 +3840,36 @@ void VideoGenRoom::handle() {
                              item->layer->decresult->data);
             }
             mainprogram->texsizemap[item->tex] = {item->layer->decresult->width, item->layer->decresult->height};
+    };
+
+    // only videos that are playing stay open: the previewed one and one hovered in the list (opening is fast)
+    auto closeItem = [](VideoGenHistoryItem* item) {
+        // (not while it is being dragged: draglay points at it)
+        if (item->isImg || !item->layer || mainprogram->draglay == item->layer) return;
+        item->layer->close();
+        item->layer = nullptr;
+    };
+    for (int i = 0; i < (int)this->historyItems.size(); i++) {
+        VideoGenHistoryItem* item = this->historyItems[i];
+        if (i >= startIdx && i < endIdx) continue;     // visible ones are handled below
+        if (item != this->currentPreviewItem) closeItem(item);
+        else if (!item->isImg) playItem(item);         // the previewed video plays on when scrolled out of the list
+    }
+
+    float curX = thumbX;
+    for (int i = startIdx; i < endIdx; i++) {
+        VideoGenHistoryItem* item = this->historyItems[i];
+        item->box->vtxcoords->x1 = curX;
+        item->box->vtxcoords->y1 = thumbY;
+        item->box->vtxcoords->w = thumbW;
+        item->box->vtxcoords->h = thumbH;
+        item->box->upvtxtoscr();
+        curX += thumbW + 0.02f;
+
+        if (!item->isImg && (item->box->in() || item == this->currentPreviewItem)) {
+            playItem(item);
+        } else {
+            closeItem(item);
         }
 
         if (item->tex != (GLuint)-1) {
@@ -3684,7 +3881,7 @@ void VideoGenRoom::handle() {
             draw_box(item->box, -1);
         }
 
-        render_text(std::to_string(i + 1), white, item->box->vtxcoords->x1 + item->box->vtxcoords->w - 0.02f,
+        render_text(std::to_string(item->number), white, item->box->vtxcoords->x1 + item->box->vtxcoords->w - 0.02f,
                     this->historyBox->vtxcoords->y1 + this->historyBox->vtxcoords->h - 0.04f,
                     0.00045f, 0.00075f);
 
@@ -3951,6 +4148,10 @@ void VideoGenRoom::handle() {
     } else {
         draw_box(this->inputImageBox, this->inputImageTex);
     }
+    if (ComfyUIManager::getPresetInfo(this->selectedPreset).requiresImage &&
+        !ComfyUIManager::getPresetInfo(this->selectedPreset).requiresVideo) {
+        this->handleFrameLoop(this->inputImageBox, this->inputImageTex, this->inputImagePath);
+    }
     if (this->inputImageBox->in()) {
         // "Everything draggable" consistency - drag the loaded content OUT to a bin/mixer layer/
         // another box, same as history items (videogenroom.cpp's historyItems loop). Only reads
@@ -4095,11 +4296,12 @@ void VideoGenRoom::handle() {
         } else {
             draw_box(this->lastFrameImageBox, this->lastFrameImageTex);
         }
+        this->handleFrameLoop(this->lastFrameImageBox, this->lastFrameImageTex, this->lastFrameImagePath);
         if (this->lastFrameImageBox->in()) {
             // "Everything draggable" consistency - see the main input box's own comment above.
             if (mainprogram->leftmousedown && !this->lastFrameImagePath.empty()) {
                 mainprogram->dragbinel = new BinElement;
-                mainprogram->dragbinel->type = ELEM_IMAGE;
+                mainprogram->dragbinel->type = isimage(this->lastFrameImagePath) ? ELEM_IMAGE : ELEM_FILE;
                 mainprogram->dragbinel->path = this->lastFrameImagePath;
                 mainprogram->dragbinel->tex = this->lastFrameImageTex;
                 int dragW = 0, dragH = 0;
@@ -4111,19 +4313,9 @@ void VideoGenRoom::handle() {
             if (mainprogram->dropfiles.size()) {
                 for (char* df : mainprogram->dropfiles) {
                     std::string path = df;
-                    if (isimage(path)) {
+                    if (isimage(path) || isvideo(path)) {
                         this->lastFrameImagePath = path;
-                        int w, h;
-                        auto imgData = ImageLoader::loadImageRGBA(path, &w, &h);
-                        if (!imgData.empty()) {
-                            if (this->lastFrameImageTex == (GLuint)-1) glGenTextures(1, &this->lastFrameImageTex);
-                            glBindTexture(GL_TEXTURE_2D, this->lastFrameImageTex);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                            glBindTexture(GL_TEXTURE_2D, 0);
-                            mainprogram->texsizemap[this->lastFrameImageTex] = {w, h};
-                        }
+                        this->loadFirstFramePreview(path, this->lastFrameImageTex);
                         break;
                     }
                 }
@@ -4131,19 +4323,9 @@ void VideoGenRoom::handle() {
             if (mainprogram->lmover && (mainprogram->dragbinel || mainmix->moving)) {
                 std::string src = mainmix->moving ? mainprogram->draglay->filename
                                                    : mainprogram->dragbinel->path;
-                if (isimage(src)) {
+                if (isimage(src) || isvideo(src)) {
                     this->lastFrameImagePath = src;
-                    int w, h;
-                    auto imgData = ImageLoader::loadImageRGBA(src, &w, &h);
-                    if (!imgData.empty()) {
-                        if (this->lastFrameImageTex == (GLuint)-1) glGenTextures(1, &this->lastFrameImageTex);
-                        glBindTexture(GL_TEXTURE_2D, this->lastFrameImageTex);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                        glBindTexture(GL_TEXTURE_2D, 0);
-                        mainprogram->texsizemap[this->lastFrameImageTex] = {w, h};
-                    }
+                    this->loadFirstFramePreview(src, this->lastFrameImageTex);
                     mainprogram->rightmouse = true;
                     binsmain->handle(0);
                     enddrag();
@@ -4552,11 +4734,12 @@ void VideoGenRoom::handle() {
             } else {
                 draw_box(e.box, e.tex);
             }
+            this->handleFrameLoop(e.box, e.tex, e.path);
             if (e.box->in()) {
                 // "Everything draggable" consistency - see the main input box's own comment.
                 if (mainprogram->leftmousedown && !e.path.empty()) {
                     mainprogram->dragbinel = new BinElement;
-                    mainprogram->dragbinel->type = ELEM_IMAGE;
+                    mainprogram->dragbinel->type = isimage(e.path) ? ELEM_IMAGE : ELEM_FILE;
                     mainprogram->dragbinel->path = e.path;
                     mainprogram->dragbinel->tex = e.tex;
                     int dragW = 0, dragH = 0;
@@ -4568,19 +4751,9 @@ void VideoGenRoom::handle() {
                 if (mainprogram->dropfiles.size()) {
                     for (char* df : mainprogram->dropfiles) {
                         std::string path = df;
-                        if (isimage(path)) {
+                        if (isimage(path) || isvideo(path)) {
                             e.path = path;
-                            int w, h;
-                            auto imgData = ImageLoader::loadImageRGBA(path, &w, &h);
-                            if (!imgData.empty()) {
-                                if (e.tex == (GLuint)-1) glGenTextures(1, &e.tex);
-                                glBindTexture(GL_TEXTURE_2D, e.tex);
-                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                                glBindTexture(GL_TEXTURE_2D, 0);
-                                mainprogram->texsizemap[e.tex] = {w, h};
-                            }
+                            this->loadFirstFramePreview(path, e.tex);
                             break;
                         }
                     }
@@ -4588,19 +4761,9 @@ void VideoGenRoom::handle() {
                 if (mainprogram->lmover && (mainprogram->dragbinel || mainmix->moving)) {
                     std::string src = mainmix->moving ? mainprogram->draglay->filename
                                                        : mainprogram->dragbinel->path;
-                    if (isimage(src)) {
+                    if (isimage(src) || isvideo(src)) {
                         e.path = src;
-                        int w, h;
-                        auto imgData = ImageLoader::loadImageRGBA(src, &w, &h);
-                        if (!imgData.empty()) {
-                            if (e.tex == (GLuint)-1) glGenTextures(1, &e.tex);
-                            glBindTexture(GL_TEXTURE_2D, e.tex);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                            glBindTexture(GL_TEXTURE_2D, 0);
-                            mainprogram->texsizemap[e.tex] = {w, h};
-                        }
+                        this->loadFirstFramePreview(src, e.tex);
                         mainprogram->rightmouse = true;
                         binsmain->handle(0);
                         enddrag();
@@ -4947,11 +5110,12 @@ void VideoGenRoom::handle() {
         } else {
             draw_box(this->contentBox, this->contentImageTex);
         }
+        this->handleFrameLoop(this->contentBox, this->contentImageTex, this->contentImagePath);
         if (this->contentBox->in()) {
             // "Everything draggable" consistency - see the main input box's own comment above.
             if (mainprogram->leftmousedown && !this->contentImagePath.empty()) {
                 mainprogram->dragbinel = new BinElement;
-                mainprogram->dragbinel->type = ELEM_IMAGE;
+                mainprogram->dragbinel->type = isimage(this->contentImagePath) ? ELEM_IMAGE : ELEM_FILE;
                 mainprogram->dragbinel->path = this->contentImagePath;
                 mainprogram->dragbinel->tex = this->contentImageTex;
                 int dragW = 0, dragH = 0;
@@ -4963,23 +5127,9 @@ void VideoGenRoom::handle() {
             if (mainprogram->dropfiles.size()) {
                 for (char* df : mainprogram->dropfiles) {
                     std::string path = df;
-                    if (isimage(path)) {
+                    if (isimage(path) || isvideo(path)) {
                         this->contentImagePath = path;
-                        int w, h;
-                        auto imgData = ImageLoader::loadImageRGBA(path, &w, &h);
-                        if (!imgData.empty()) {
-                            if (this->contentImageTex != (GLuint)-1) {
-                                glDeleteTextures(1, &this->contentImageTex);
-                                this->contentImageTex = (GLuint)-1;
-                            }
-                            glGenTextures(1, &this->contentImageTex);
-                            glBindTexture(GL_TEXTURE_2D, this->contentImageTex);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                            glBindTexture(GL_TEXTURE_2D, 0);
-                            mainprogram->texsizemap[this->contentImageTex] = {w, h};
-                        }
+                        this->loadFirstFramePreview(path, this->contentImageTex);
                         break;
                     }
                 }
@@ -4987,23 +5137,9 @@ void VideoGenRoom::handle() {
             if (mainprogram->lmover && (mainprogram->dragbinel || mainmix->moving)) {
                 std::string src = mainmix->moving ? mainprogram->draglay->filename
                                                    : mainprogram->dragbinel->path;
-                if (isimage(src)) {
+                if (isimage(src) || isvideo(src)) {
                     this->contentImagePath = src;
-                    int w, h;
-                    auto imgData = ImageLoader::loadImageRGBA(src, &w, &h);
-                    if (!imgData.empty()) {
-                        if (this->contentImageTex != (GLuint)-1) {
-                            glDeleteTextures(1, &this->contentImageTex);
-                            this->contentImageTex = (GLuint)-1;
-                        }
-                        glGenTextures(1, &this->contentImageTex);
-                        glBindTexture(GL_TEXTURE_2D, this->contentImageTex);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                        glBindTexture(GL_TEXTURE_2D, 0);
-                        mainprogram->texsizemap[this->contentImageTex] = {w, h};
-                    }
+                    this->loadFirstFramePreview(src, this->contentImageTex);
                     mainprogram->rightmouse = true;
                     binsmain->handle(0);
                     enddrag();
@@ -5203,6 +5339,9 @@ void VideoGenRoom::handle() {
         this->videogenmenu->menuy = mainprogram->my;
         mainprogram->menuactivation = false;
     }
+
+    // on top of everything else in the room
+    this->drawFramePopup();
 }
 
 void VideoGenRoom::startGeneration() {
@@ -5731,13 +5870,8 @@ skip_encoding:
     item->negpromptlines = mainvideogenroom->negpromptlines;
     item->tex = -1;
 
+    item->number = ++room->historyCount;
     room->historyItems.insert(room->historyItems.begin(), item);
-
-    // Keep history limited
-    while (room->historyItems.size() > 20) {
-        delete room->historyItems.back();
-        room->historyItems.pop_back();
-    }
 
     // Set as preview path
     room->currentPreviewItem = item;
@@ -5906,6 +6040,7 @@ void VideoGenRoom::handleMsrPromptBoxes(bool enhanceBusy) {
                 mainprogram->inputtext = this->msrDescStr[hover - 1];
             }
             mainprogram->cursorpos0 = mainprogram->inputtext.length();
+            mainprogram->textclickplace = true;
             SDL_StartTextInput(mainprogram->mainwindow);
             mainprogram->leftmouse = false;
             mainprogram->recundo = false;
@@ -6104,14 +6239,18 @@ GenerationParams VideoGenRoom::buildGenerationParams() {
     params.height = (int)this->height->value;
     params.fps = this->fps->value;
 
-    params.inputImagePath = this->inputImagePath;
+    // boxes that expect an image turn a video into its selected frame; video presets get the video itself
+    const PresetInfo& inputInfo = ComfyUIManager::getPresetInfo(params.preset);
+    params.inputImagePath = (inputInfo.requiresImage && !inputInfo.requiresVideo)
+                                ? selectedFramePath(this->inputImageTex, this->inputImagePath)
+                                : this->inputImagePath;
     params.controlNetImagePath = this->controlNetImagePath;
     params.styleImagePath = this->styleImagePath;
-    params.lastFrameImagePath = this->lastFrameImagePath;
+    params.lastFrameImagePath = selectedFramePath(this->lastFrameImageTex, this->lastFrameImagePath);
 
     // Single shared Content box + main input box's own Strength slider - see
     // PresetInfo::requiresContentImage/requiresInputStrengthSlider.
-    params.contentImagePath = this->contentImagePath;
+    params.contentImagePath = selectedFramePath(this->contentImageTex, this->contentImagePath);
     params.contentStrength = this->contentStrengthParam->value;
     params.inputStrength = this->inputStrengthParam->value;
 
@@ -6195,16 +6334,16 @@ GenerationParams VideoGenRoom::buildGenerationParams() {
     params.loraStrength4 = this->loraStrength4->value;
 
     // FLUX.2 Klein style references
-    params.styleImage1Path = this->style1ImagePath;
-    params.styleImage2Path = this->style2ImagePath;
-    params.styleImage3Path = this->style3ImagePath;
-    params.styleImage4Path = this->style4ImagePath;
-    params.styleImage5Path = this->style5ImagePath;
-    params.styleImage6Path = this->style6ImagePath;
-    params.styleImage7Path = this->style7ImagePath;
-    params.styleImage8Path = this->style8ImagePath;
-    params.styleImage9Path = this->style9ImagePath;
-    params.styleImage10Path = this->style10ImagePath;
+    params.styleImage1Path = selectedFramePath(this->style1ImageTex, this->style1ImagePath);
+    params.styleImage2Path = selectedFramePath(this->style2ImageTex, this->style2ImagePath);
+    params.styleImage3Path = selectedFramePath(this->style3ImageTex, this->style3ImagePath);
+    params.styleImage4Path = selectedFramePath(this->style4ImageTex, this->style4ImagePath);
+    params.styleImage5Path = selectedFramePath(this->style5ImageTex, this->style5ImagePath);
+    params.styleImage6Path = selectedFramePath(this->style6ImageTex, this->style6ImagePath);
+    params.styleImage7Path = selectedFramePath(this->style7ImageTex, this->style7ImagePath);
+    params.styleImage8Path = selectedFramePath(this->style8ImageTex, this->style8ImagePath);
+    params.styleImage9Path = selectedFramePath(this->style9ImageTex, this->style9ImagePath);
+    params.styleImage10Path = selectedFramePath(this->style10ImageTex, this->style10ImagePath);
     params.styleImage1Strength = this->style1Strength->value;
     params.styleImage2Strength = this->style2Strength->value;
     params.styleImage3Strength = this->style3Strength->value;
@@ -6258,6 +6397,11 @@ GenerationParams VideoGenRoom::buildGenerationParams() {
 
 void VideoGenRoom::loadFirstFramePreview(const std::string& path, GLuint& outTex) {
     if (path.empty()) return;
+    {
+        // new content: the frame selection of this box starts again at the first frame
+        std::lock_guard<std::mutex> lock(this->frameselmutex);
+        this->framesel.erase(&outTex);
+    }
 
     if (isimage(path)) {
         int w, h;

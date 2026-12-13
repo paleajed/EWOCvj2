@@ -1364,6 +1364,47 @@ bool ComfyUIInstaller::isGitInstalled() {
 #endif
 }
 
+extern std::string getProgramDataPath();
+
+std::string ComfyUIInstaller::aiPythonPath() {
+#ifdef _WIN32
+    return getProgramDataPath() + "\\EWOCvj2\\pyenv\\Scripts\\python.exe";
+#else
+    return getProgramDataPath() + "/EWOCvj2/pyenv/bin/python3";
+#endif
+}
+
+bool ComfyUIInstaller::useAiPython(std::string& pythonPath, std::string& error) {
+    // (ReCoNet and the upscalers can install at the same time)
+    static std::mutex venvMutex;
+    std::lock_guard<std::mutex> lock(venvMutex);
+
+    const std::string venvPython = aiPythonPath();
+    auto works = [&venvPython]() {
+        return fs::exists(venvPython) &&
+               runCommandCapture("\"" + venvPython + "\" -c \"import sys, pip\"", nullptr) == 0;
+    };
+    if (!works()) {
+        // not there yet, or broken (for instance because the Python it was made from has been uninstalled)
+        const std::string venvDir = getProgramDataPath() + "/EWOCvj2/pyenv";
+        InstallerLog::step("ComfyUIInstaller", "creating the private Python environment " + venvDir + " from " + pythonPath);
+        std::vector<std::string> output;
+        const int r = runCommandCapture("\"" + pythonPath + "\" -m venv --clear \"" + venvDir + "\"",
+                                        [&output](const std::string& line) {
+                                            output.push_back(line);
+                                            printf("[ComfyUIInstaller] venv: %s\n", line.c_str());
+                                        });
+        if (r != 0 || !works()) {
+            error = "Failed to create a Python environment in " + venvDir + " (python: " + pythonPath +
+                    ", exit code " + std::to_string(r) + ")";
+            if (!output.empty()) error += ": " + output.back();
+            return false;
+        }
+    }
+    pythonPath = venvPython;
+    return true;
+}
+
 bool ComfyUIInstaller::isPython312Installed(std::string& pythonPath) {
     // Helper to verify a path actually runs Python 3.12
     auto isPy312 = [](const std::string& path) -> bool {
@@ -1386,7 +1427,9 @@ bool ComfyUIInstaller::isPython312Installed(std::string& pythonPath) {
         si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
 
         PROCESS_INFORMATION pi = {};
-        std::string cmdCopy = "\"" + path + "\" --version";
+        // (a 32-bit 3.12 is not usable: there is no 32-bit PyTorch)
+        std::string cmdCopy = "\"" + path + "\" -c \"import sys,struct;print('Python %d.%d' % sys.version_info[:2] "
+                              "if struct.calcsize('P') == 8 else '32-bit')\"";
         if (!CreateProcessA(NULL, &cmdCopy[0], NULL, NULL, TRUE,
                             CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
             CloseHandle(hRead); CloseHandle(hWrite);
@@ -1409,7 +1452,9 @@ bool ComfyUIInstaller::isPython312Installed(std::string& pythonPath) {
         // "~/Library/Application Support/...", which contains a space; an
         // unquoted path here makes the shell split it into two tokens and
         // the version check silently, permanently fails.
-        FILE* pipe = popen(("\"" + path + "\" --version 2>&1").c_str(), "r");
+        // (a 32-bit 3.12 is not usable: there is no 32-bit PyTorch)
+        FILE* pipe = popen(("\"" + path + "\" -c \"import sys,struct;print('Python %d.%d' % sys.version_info[:2] "
+                            "if struct.calcsize('P') == 8 else '32-bit')\" 2>&1").c_str(), "r");
         if (!pipe) return false;
         char buf[128] = {};
         fgets(buf, sizeof(buf), pipe);

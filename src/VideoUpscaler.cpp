@@ -162,7 +162,11 @@ bool VideoUpscaler::initialize() {
     // Find Python executable — ComfyUI venv is always first choice (has all AI packages)
 #ifdef _WIN32
     std::vector<std::string> pythonPaths;
-    // ComfyUI venv takes priority: it has PyTorch + all AI packages at the right versions
+    // the private environment the upscaler installers put their packages in comes first
+    if (VideoUpscalingInstaller::getPythonPath() == ComfyUIInstaller::aiPythonPath()) {
+        pythonPaths.push_back(ComfyUIInstaller::aiPythonPath());
+    }
+    // then the ComfyUI venv: it has PyTorch + all AI packages at the right versions
     {
         std::string comfyVenv = getProgramDataPath() + "\\EWOCvj2\\ComfyUI\\ComfyUI\\venv\\Scripts\\python.exe";
         if (fs::exists(comfyVenv)) pythonPaths.push_back(comfyVenv);
@@ -190,6 +194,9 @@ bool VideoUpscaler::initialize() {
     pythonPaths.push_back("python3");
 #else
     std::vector<std::string> pythonPaths;
+    if (VideoUpscalingInstaller::getPythonPath() == ComfyUIInstaller::aiPythonPath()) {
+        pythonPaths.push_back(ComfyUIInstaller::aiPythonPath());
+    }
     // ComfyUI venv takes priority: it has PyTorch + all AI packages at the right versions
     {
         std::string comfyVenv = getProgramDataPath() + "/EWOCvj2/ComfyUI/ComfyUI/venv/bin/python3";

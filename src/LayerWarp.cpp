@@ -445,12 +445,19 @@ static void fill_polygon_cov(std::vector<uint8_t> &cov, int mw, int mh, const st
     }
 }
 
-// (a chamfer distance, as for the outlines; the border of the image is not an edge: a shape reaching over the frame keeps doing so)
+// (a chamfer distance, as for the outlines; unlike there the border of the frame is an edge too: the shape of an unwarped
+// layer lies exactly on it, and where the network reaches over it that is where the visible layer ends)
 static void feather_coverage(std::vector<uint8_t> &cov, int mw, int mh, float feather) {
     const int INF = 1 << 28;
     std::vector<int> dist((size_t) mw * mh);
-    for (size_t i = 0; i < dist.size(); i++) dist[i] = cov[i] ? INF : 0;
     auto at = [&](int x, int y) -> int & { return dist[(size_t) y * mw + x]; };
+    for (int y = 0; y < mh; y++) {
+        for (int x = 0; x < mw; x++) {
+            const bool border = x == 0 || y == 0 || x == mw - 1 || y == mh - 1;
+            // (a pixel on the border is one step away from the outside)
+            at(x, y) = !cov[(size_t) y * mw + x] ? 0 : (border ? 3 : INF);
+        }
+    }
     for (int y = 0; y < mh; y++) {
         for (int x = 0; x < mw; x++) {
             int &v = at(x, y);
@@ -990,7 +997,7 @@ void init_ui() {
     wui.feather = mk("Feather", 0.0f, 0.0f, 100.0f);
     wui.feather->sliding = true;
     wui.feather->box->tooltiptitle = "Feather ";
-    wui.feather->box->tooltip = "How deep the warped layer fades out at the edge of its shape, growing inwards (like the Feather of a projection mapping outline, but as a percentage of half the frame: 100 fades all the way to the middle). 0 = a sharp edge. ";
+    wui.feather->box->tooltip = "How deep the warped layer fades out at the edge of its shape, or at the edge of the frame where the shape reaches it, growing inwards (like the Feather of a projection mapping outline, but as a percentage of half the frame: 100 fades all the way to the middle). 0 = a sharp edge. ";
 
     wui.cancelbox = new Boxx;
     wui.cancelbox->lcolor[0] = 0.7f; wui.cancelbox->lcolor[1] = 0.7f; wui.cancelbox->lcolor[2] = 0.7f;
@@ -1468,7 +1475,8 @@ void layerwarp_ui() {
     float pxw = wui.hx * glob->w * 0.5f;   // pixels per world unit (x)
 
     if (incanvas && !inpanel && mainprogram->mousewheel != 0.0f && nomenu) {
-        wui.zoom = std::clamp(wui.zoom * (1.0f + 0.1f * mainprogram->mousewheel), 0.05f, 1.0f);
+        // (zooming in has no limit; the minimum keeps the number of grid lines in hand)
+        wui.zoom = std::max(wui.zoom * std::pow(1.1f, (float) mainprogram->mousewheel), 0.05f);
         mainprogram->mousewheel = 0.0f;
         compute_geometry();
         n2w(mnx, mny, mwx, mwy);
@@ -1491,7 +1499,7 @@ void layerwarp_ui() {
             // (the content follows the mouse: the point shown at the centre moves the other way)
             wui.panx -= (mpx - wui.panlastx) * 2.0f / glob->w / wui.hx;
             wui.pany += (mpy - wui.panlasty) * 2.0f / glob->h / wui.hy;
-            const float lim = 1.0f / wui.zoom + 1.0f;
+            const float lim = std::max(1.0f / wui.zoom, 1.0f) + 1.0f;
             wui.panx = std::clamp(wui.panx, -lim, lim);
             wui.pany = std::clamp(wui.pany, -lim, lim);
             wui.panlastx = mpx;
@@ -1749,23 +1757,7 @@ void layerwarp_ui() {
         // canvas background
         draw_box(grey, black, wui.bx, wui.by, wui.bw, wui.bh, -1);
 
-        // main grid (world space, fixed cell size)
-        int gxn = std::max(1, (int) (wui.gridx->value + 0.5f));
-        int gyn = std::max(1, (int) (wui.gridy->value + 0.5f));
-        float stepx = 2.0f / gxn, stepy = 2.0f / gyn;
-        float wxmin, wymin, wxmax, wymax;
-        n2w(wui.bx, wui.by, wxmin, wymin);
-        n2w(wui.bx + wui.bw, wui.by + wui.bh, wxmax, wymax);
-        for (int k = (int) std::ceil((wxmin + 1.0f) / stepx); k * stepx - 1.0f <= wxmax; k++) {
-            float x = k * stepx - 1.0f;
-            wline(grey, x, wymin, x, wymax, true);
-        }
-        for (int k = (int) std::ceil((wymin + 1.0f) / stepy); k * stepy - 1.0f <= wymax; k++) {
-            float y = k * stepy - 1.0f;
-            wline(grey, wxmin, y, wxmax, y, true);
-        }
-
-        // layers: background ones at 30%, current at 70%
+        // the selected layers
         float rx = wui.cx - wui.hx, ry = wui.cy - wui.hy, rw = wui.hx * 2.0f, rh = wui.hy * 2.0f;
         // (clipped to the canvas: a panned or zoomed layer reaches over its edges)
         const GLboolean wasscissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -1778,7 +1770,8 @@ void layerwarp_ui() {
             if (!l->node || !l->node->vidbox) continue;
             GLuint t = l->node->vidbox->tex;
             if (t == (GLuint) -1) continue;
-            float op = (l == cur) ? 0.5f : 0.35f;
+            // (a single layer is shown as it is; several shine through each other)
+            float op = wui.order.size() > 1 ? 0.5f : 1.0f;
             // (the layer's texture is the output frame with the layer's shift and scale applied: it is drawn in the editor's
             // space, where the network sits on the unscaled image, so the frame becomes the cutout of the image that the
             // output shows.  The transform is the one the texture was rendered with, not the current one: no lag while
@@ -1791,6 +1784,28 @@ void layerwarp_ui() {
         }
         glScissor(oldscissor[0], oldscissor[1], oldscissor[2], oldscissor[3]);
         if (!wasscissor) glDisable(GL_SCISSOR_TEST);
+        // main grid (world space, fixed cell size), over the layers so an opaque one doesn't hide it
+        {
+            int gxn = std::max(1, (int) (wui.gridx->value + 0.5f));
+            int gyn = std::max(1, (int) (wui.gridy->value + 0.5f));
+            float stepx = 2.0f / gxn, stepy = 2.0f / gyn;
+            float wxmin, wymin, wxmax, wymax;
+            n2w(wui.bx, wui.by, wxmin, wymin);
+            n2w(wui.bx + wui.bw, wui.by + wui.bh, wxmax, wymax);
+            // (partly transparent, so it doesn't compete with the network.  Lines are drawn without blending: switch it on)
+            float gridcol[4] = {grey[0], grey[1], grey[2], grey[3] * 0.6f};
+            glEnable(GL_BLEND);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            for (int k = (int) std::ceil((wxmin + 1.0f) / stepx); k * stepx - 1.0f <= wxmax; k++) {
+                float x = k * stepx - 1.0f;
+                wline(gridcol, x, wymin, x, wymax, true);
+            }
+            for (int k = (int) std::ceil((wymin + 1.0f) / stepy); k * stepy - 1.0f <= wymax; k++) {
+                float y = k * stepy - 1.0f;
+                wline(gridcol, wxmin, y, wxmax, y, true);
+            }
+            glDisable(GL_BLEND);
+        }
         // the output frame (the cutout of the current layer's image that the mix shows): a border when it isn't the canvas
         {
             const LayerWarpData &cw = cur->warp;

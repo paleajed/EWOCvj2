@@ -590,6 +590,10 @@ void Param::handle(bool smallxpad) {
                 thisstr = this->valuestr;
             }
         }
+        // this param's text edit can have been ended from elsewhere (rightclick, ...): forget it, or it would take over
+        // the next text being edited (a prompt box, ...)
+        if (this == mainmix->adaptnumparam && mainprogram->renaming != EDIT_FLOATPARAM) mainmix->adaptnumparam = nullptr;
+        if (this == mainmix->adapttextparam && mainprogram->renaming != EDIT_TEXTPARAM) mainmix->adapttextparam = nullptr;
         if (this != mainmix->adaptnumparam && this != mainmix->adapttextparam) {
             if (this->name != "drywet") {
             	// (centered vertically; for the standard box height of 0.075 this is the old y1 + 0.03)
@@ -5612,12 +5616,13 @@ void make_layboxes(bool post_walk) {
                 // shift effectboxes and parameterboxes according to position in stack and scrollposition of stack
                 if (testlay->ffglsourcenr != -1 || testlay->isfsourcenr != -1 || testlay->compsourcenr != -1) {
                     testlay->sourcebox->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.075f;
-                    testlay->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + testlay->headshift() + (0.075f *
+                    // (the stack starts 0.0105 under the opacity row, the gap that is above the "Add effect" box)
+                    testlay->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.4455f + testlay->headshift() + (0.075f *
                                                                                             (testlay->effscroll[mainprogram->effcat[testlay->deck]->value] + testlay->transextra));
                 }
                 if (testlay->blendnode->ffglmixernr != -1 || testlay->blendnode->isfmixernr != -1) {
                     testlay->blendnode->mixerbox->vtxcoords->x1 = testlay->mixbox->vtxcoords->x1 + 0.075f;
-                    testlay->blendnode->mixerbox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + testlay->headshift() + (0.075f *
+                    testlay->blendnode->mixerbox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.4455f +testlay->headshift() + (0.075f *
                                                                                             (testlay->effscroll[mainprogram->effcat[testlay->deck]->value] + testlay->transextra)) - (testlay->numrows) * 0.075f;
                 }
                 std::vector<Effect*> &evec = testlay->choose_effects();
@@ -5634,7 +5639,7 @@ void make_layboxes(bool post_walk) {
                         eff->box->vtxcoords->y1 = preveff->box->vtxcoords->y1 - 0.075f;
                     }
                     else {
-                        eff->box->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + testlay->headshift() + (0.075f *
+                        eff->box->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.4455f +testlay->headshift() + (0.075f *
                                                                                       (testlay->effscroll[mainprogram->effcat[testlay->deck]->value] + testlay->transextra));
                         eff->box->vtxcoords->y1 -= (testlay->blendnode->numrows) * (testlay->blendnode->ffglmixernr != -1) * 0.075f;
                         eff->box->vtxcoords->y1 -= (testlay->blendnode->numrows) * (testlay->blendnode->isfmixernr != -1) * 0.075f;
@@ -9042,7 +9047,7 @@ void Layer::display() {
 				int sp = *scrollpos;
             	if (this->pos - sp == 2 && this->deck == 1) xoffset -= 0.167f;
             	this->sourcebox->vtxcoords->x1 = this->mixbox->vtxcoords->x1 + 0.075f;;
-            	this->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.435f + this->headshift() + (0.075f *
+            	this->sourcebox->vtxcoords->y1 = 1.0 - mainprogram->layh - 0.4455f +this->headshift() + (0.075f *
 																						(this->effscroll[mainprogram->effcat[this->deck]->value] + this->transextraused));
             	box = this->sourcebox;
                 if (box->vtxcoords->y1 >=
@@ -9366,7 +9371,7 @@ void Layer::display() {
                     sx1 = box->scrcoords->x1 + mainprogram->xvtxtoscr(0.0375f);
                     sy1 = this->opacity->box->scrcoords->y1;
                     vx1 = box->vtxcoords->x1 + 0.0375f;
-                    vy1 = 1 - mainprogram->layh - 0.375f + this->headshift();
+                    vy1 = 1 - mainprogram->layh - 0.3475f + this->headshift();
                     if (this->ffglsourcenr != -1) {
                         vy1 = this->sourcebox->vtxcoords->y1 -
                               (this->numrows - 1) * (this->ffglsourcenr != -1) * 0.075f;
@@ -9507,7 +9512,7 @@ void Layer::display() {
             mainprogram->inserteffectbox->vtxcoords->x1 = 1.0f; // shove inserteffectbox offscreen
             if (!mainprogram->queueing) {
                 if (vy1 < 1.0 - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1)) {
-                    vy1 = 1.0 - mainprogram->layh - 0.135f - 0.3f - 0.075f * (mainprogram->efflines - 1);
+                    vy1 = 1.0 - mainprogram->layh - 0.135f - 0.298f - 0.075f * (mainprogram->efflines - 1);
                 }
 
                 mainprogram->addeffectbox->vtxcoords->x1 = vx1;
@@ -9558,7 +9563,7 @@ void Layer::display() {
                                     this->compsourcenr != -1 || this->blendnode->ffglmixernr != -1 ||
                                     this->blendnode->isfmixernr != -1)) {
                         const float fl1 = 1.0f - mainprogram->layh - 0.135f - 0.33f - 0.075f * (mainprogram->efflines - 1);
-                        const float fl2 = 1.0f - mainprogram->layh - 0.135f - 0.3f - 0.075f * (mainprogram->efflines - 1);
+                        const float fl2 = 1.0f - mainprogram->layh - 0.135f - 0.298f - 0.075f * (mainprogram->efflines - 1);
                         const float limit = greenbox.vtxcoords->y1 + 0.005f;
                         const float vyn = vyraw - this->transextraused * 0.075f;   // the bottom of the stack without extra scrolling
                         const int maxextra = std::max(0, this->numefflines[cat]);
@@ -19993,61 +19998,49 @@ static enum AVPixelFormat first_supported_pix_fmt(const AVCodec *codec, enum AVP
     return fallback;
 }
 
-void Mixer::record_video(std::string reccod) {
+void Mixer::record_video(std::shared_ptr<RecordSession> session, std::string reccod) {
 	// Use thread-safe configuration copied at recording start
-	const RecordConfig& config = this->recordConfig[this->reckind];
-	bool cbool = config.useCompOutput;
+	const RecordConfig config = this->recordConfig[session->kind];
 
-	AVFormatContext* dest = avformat_alloc_context();
-	AVStream* dest_stream;
-	const AVCodec *codec = nullptr;
-    AVCodecContext *c = nullptr;
-    int i, ret, x, y;
-    AVFrame *frame;
-    AVPacket *pkt;
-    uint8_t endcode[] = { 0, 0, 1, 0xb7 };
-    codec = avcodec_find_encoder_by_name(reccodec.c_str());
-    c = avcodec_alloc_context3(codec);
-    pkt = av_packet_alloc();
-    c->width = config.outputWidth;
-	int rem = c->width % 32;
-	c->width = c->width + (32 - rem) * (rem > 0);
-    c->height = config.outputHeight;
-	rem = c->height % 4;
-	c->height = c->height + (4 - rem) * (rem > 0);
-	/* frames per second */
-    c->time_base = {1, 25};
-    c->framerate = {25, 1};
-	c->pix_fmt = first_supported_pix_fmt(codec, AV_PIX_FMT_RGBA);
-    /* open it */
-	AVDictionary* opts = nullptr;
-	av_dict_set_int(&opts, "compressor", 0xB0, 0);  // 176 = Snappy compression
-	// Recordings need alpha (DXT5): masks and layer opacity live in the alpha channel, and the
-	// default HAP format (DXT1) has none, so they would be lost.  Used for both layer and output recordings.
-	av_dict_set(&opts, "format", "hap_alpha", 0);
-	// HAP compresses each frame in independent chunks on its own thread pool
-	// (sized from this "chunks" option, capped at 64 by the encoder) rather
-	// than through AVCodecContext's generic frame/slice threading, so
-	// thread_count alone would leave it single-threaded. get_hap_frame() now
-	// parses the multi-chunk "Decode Instructions Container" bitstream this
-	// produces, so it's safe to enable.
-	int nthreads = (int)std::thread::hardware_concurrency();
-	if (nthreads < 1) nthreads = 1;
-	if (nthreads > 64) nthreads = 64;
-	av_dict_set_int(&opts, "chunks", nthreads, 0);
-	c->thread_count = nthreads;
+	const AVCodec *codec = avcodec_find_encoder_by_name(reccod.c_str());
+	int width = (config.outputWidth + 31) / 32 * 32;
+	int height = (config.outputHeight + 3) / 4 * 4;
+	int cores = std::max(1, (int)std::thread::hardware_concurrency());
+	// HAP frames are independent of each other, so several are encoded at once, each by its own encoder
+	int nworkers = std::clamp(cores / 2, 2, 6);
 
-	int openRet = avcodec_open2(c, codec, &opts);
-	av_dict_free(&opts);
-
-	if (openRet < 0) {
+	std::vector<AVCodecContext*> encoders;
+	for (int i = 0; codec && i < nworkers; i++) {
+		AVCodecContext *c = avcodec_alloc_context3(codec);
+		c->width = width;
+		c->height = height;
+		c->time_base = {1, RecordSession::TIMEBASE};
+		c->framerate = {RecordSession::TIMEBASE, session->framedur};
+		c->pix_fmt = first_supported_pix_fmt(codec, AV_PIX_FMT_RGBA);
+		AVDictionary* opts = nullptr;
+		av_dict_set_int(&opts, "compressor", 0xB0, 0);  // 176 = Snappy compression
+		// Recordings need alpha (DXT5): masks and layer opacity live in the alpha channel, and the
+		// default HAP format (DXT1) has none, so they would be lost.  Used for both layer and output recordings.
+		av_dict_set(&opts, "format", "hap_alpha", 0);
+		// the chunks of a frame can be decompressed in parallel at playback (see get_hap_frame())
+		av_dict_set_int(&opts, "chunks", std::min(cores, 64), 0);
+		c->thread_count = 1;
+		int openRet = avcodec_open2(c, codec, &opts);
+		av_dict_free(&opts);
+		if (openRet < 0) {
+			avcodec_free_context(&c);
+			break;
+		}
+		encoders.push_back(c);
+	}
+	if (encoders.empty()) {
 		std::cerr << "[HAP Encode] Failed to open HAP encoder" << std::endl;
-		avcodec_free_context(&c);
+		session->failed = true;
 		return;
 	}
 
     std::string path;
-    if (this->reckind) {
+    if (session->kind) {
         path = find_unused_filename("recording_0", config.recdir, "_hap.mov");
     }
     else {
@@ -20060,149 +20053,114 @@ void Mixer::record_video(std::string reccod) {
     		path = find_unused_filename(basename(config.layerFilename), config.recdir, "_REC_hap.mov");
     	}
     }
+	AVFormatContext* dest = nullptr;
     avformat_alloc_output_context2(&dest, av_guess_format("mov", nullptr, "video/mov"), nullptr, path.c_str());
-    dest_stream = avformat_new_stream(dest, codec);
-    dest_stream->time_base = {1, 25};
-	int r = avcodec_parameters_from_context(dest_stream->codecpar, c);
-	if (r < 0) {
+    AVStream *dest_stream = avformat_new_stream(dest, codec);
+    dest_stream->time_base = {1, RecordSession::TIMEBASE};
+	if (avcodec_parameters_from_context(dest_stream->codecpar, encoders[0]) < 0) {
 		av_log(nullptr, AV_LOG_ERROR, "Copying stream context failed\n");
-		av_log(nullptr, AV_LOG_ERROR, "Copying parameters for stream #%u failed\n");
 	}
-	dest_stream->r_frame_rate = c->framerate;
-	dest_stream->avg_frame_rate = c->framerate;
-	//dest_stream->first_pts = 0;
-    //((AVOutputFormat*)(dest->oformat))->flags |= AVFMT_NOFILE;
-	//avformat_init_output(dest, nullptr);
-	r = avio_open(&dest->pb, path.c_str(), AVIO_FLAG_WRITE);
-	r = avformat_write_header(dest, nullptr);
+	dest_stream->r_frame_rate = encoders[0]->framerate;
+	dest_stream->avg_frame_rate = encoders[0]->framerate;
+	if (avio_open(&dest->pb, path.c_str(), AVIO_FLAG_WRITE) < 0 || avformat_write_header(dest, nullptr) < 0) {
+		std::cerr << "[HAP Encode] Failed to create " << path << std::endl;
+		if (dest->pb) avio_closep(&dest->pb);
+		avformat_free_context(dest);
+		for (AVCodecContext *c : encoders) avcodec_free_context(&c);
+		session->failed = true;
+		return;
+	}
 
-	//ret = av_frame_get_buffer(frame, 32);
-    //if (ret < 0) {
-    //    fprintf(stdout, "Could not allocate the video frame data\n");
-    //    exit(0);
-    //}
+	// encoded frames are written in capture order: a frame that is ready early waits here for the ones before it
+	std::mutex writelock;
+	std::map<int64_t, AVPacket*> encoded;
+	int64_t nextwrite = 0;
+	int64_t written = 0;
 
-	// Determine required buffer size and allocate buffer
-    AVFrame *yuvframe = av_frame_alloc();
-    yuvframe->format = c->pix_fmt;
-    yuvframe->width  = c->width;
-    yuvframe->height = c->height;
+	auto work = [&](AVCodecContext *c) {
+		struct SwsContext *sws_ctx = sws_getContext(c->width, c->height, AV_PIX_FMT_BGRA, c->width, c->height,
+		                                            c->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+		AVFrame *texframe = av_frame_alloc();
+		texframe->format = c->pix_fmt;
+		texframe->width = c->width;
+		texframe->height = c->height;
+		av_image_alloc(texframe->data, texframe->linesize, c->width, c->height, c->pix_fmt, 32);
 
-    struct SwsContext *sws_ctx = sws_getContext
-    (
-        c->width,
-       	c->height,
-        AV_PIX_FMT_BGRA,
-        c->width,
-        c->height,
-        c->pix_fmt,
-        SWS_BILINEAR,
-        nullptr,
-        nullptr,
-        nullptr);
+		while (true) {
+			RecordSession::Frame frame;
+			{
+				std::unique_lock<std::mutex> lock(session->m);
+				session->cv.wait(lock, [&] { return session->stop || !session->queue.empty(); });
+				if (session->queue.empty()) break;		// stopped and everything is encoded
+				frame = std::move(session->queue.front());
+				session->queue.pop_front();
+			}
 
-	/* record */
-	int64_t lastpts = -1;
-	std::chrono::steady_clock::time_point recstart;
-	bool timingstarted = false;
-    if (this->reclay) {
-        this->reclay->checkre = true;
-    }
-    bool started = false;
-    while (this->recording[this->reckind]) {
-        std::unique_lock<std::mutex> lock(this->recordlock[this->reckind]);
-        this->startrecord[this->reckind].wait(lock, [&] { return this->recordnow[this->reckind]; });
-        lock.unlock();
-        this->recordnow[this->reckind] = false;
-        if (this->recrep) {
-            if (!started) {
-                if (!this->reclay->recstarted) {
-                    continue;
-                }
-                started = true;
-            }
-        }
+			const uint8_t *srcdata[4] = {frame.pixels.data(), nullptr, nullptr, nullptr};
+			const int srclinesize[4] = {config.outputWidth * 4, 0, 0, 0};
+			sws_scale(sws_ctx, srcdata, srclinesize, 0, c->height, texframe->data, texframe->linesize);
+			texframe->pts = frame.pts;
 
-		if (!timingstarted) {
-			// pts is derived from real elapsed time (below) rather than frame
-			// count, so a slow encode cycle stretches a frame's on-screen
-			// duration instead of silently compressing the recording's
-			// timeline (which used to play back at up to 2x speed when HAP
-			// encoding couldn't keep up with the 40ms capture cadence).
-			recstart = std::chrono::steady_clock::now();
-			timingstarted = true;
+			AVPacket *pkt = av_packet_alloc();
+			if (avcodec_send_frame(c, texframe) < 0 || avcodec_receive_packet(c, pkt) < 0) {
+				av_packet_free(&pkt);		// (a null entry keeps the order going)
+			}
+			else {
+				pkt->pts = frame.pts;
+				pkt->dts = frame.pts;
+				pkt->duration = session->framedur;
+				pkt->stream_index = 0;
+			}
+			{
+				std::lock_guard<std::mutex> lock(session->m);
+				session->freebufs.push_back(std::move(frame.pixels));
+			}
+
+			std::lock_guard<std::mutex> lock(writelock);
+			encoded[frame.seq] = pkt;
+			for (auto it = encoded.find(nextwrite); it != encoded.end(); it = encoded.find(nextwrite)) {
+				AVPacket *next = it->second;
+				encoded.erase(it);
+				nextwrite++;
+				if (!next) continue;
+				av_packet_rescale_ts(next, {1, RecordSession::TIMEBASE}, dest_stream->time_base);
+				if (av_interleaved_write_frame(dest, next) >= 0) written++;
+				av_packet_free(&next);
+			}
 		}
 
-		AVFrame *rgbaframe;
-		rgbaframe = av_frame_alloc();
-		rgbaframe->data[0] = (uint8_t *)mainmix->rgbdata;
-		rgbaframe->format = c->pix_fmt;
-		rgbaframe->width  = c->width;
-		rgbaframe->height = c->height;
+		av_freep(&texframe->data[0]);
+		av_frame_free(&texframe);
+		sws_freeContext(sws_ctx);
+	};
 
-		//av_image_fill_arrays(picture->data, picture->linesize,
-                               // ptr, pix_fmt, width, height, 1);		avpicture_fill(&rgbaframe, (uint8_t *)mainmix->rgbdata, AV_PIX_FMT_BGRA, c->width, c->height);
-        rgbaframe->linesize[0] = config.outputWidth * 4;
-		int storage = av_image_alloc(yuvframe->data, yuvframe->linesize, yuvframe->width, yuvframe->height, c->pix_fmt, 32);
-		sws_scale
-		(
-			sws_ctx,
-            rgbaframe->data,
-			rgbaframe->linesize,
-			0,
-			c->height,
-			yuvframe->data,
-			yuvframe->linesize
-		);
-		int64_t elapsedms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - recstart).count();
-		int64_t framepts = elapsedms * c->time_base.den / (1000 * c->time_base.num);
-		if (framepts <= lastpts) framepts = lastpts + 1;
-		lastpts = framepts;
-		yuvframe->pts = framepts;
+	std::vector<std::thread> workers;
+	for (AVCodecContext *c : encoders) workers.emplace_back(work, c);
+	for (std::thread &worker : workers) worker.join();
 
-        /* encode the image */
-        encode_frame(dest, nullptr, c, yuvframe, pkt, nullptr, framepts);
-
-		av_packet_unref(pkt);
-        av_freep(yuvframe->data);
-    	av_frame_free(&rgbaframe);
-
-        if (this->reclay) {
-            if (this->reclay->recended) {
-                // break when recrepping at end of video
-                this->reclay->recstarted = false;
-                this->reclay->recended = false;
-                this->reclay->checkre = false;
-                break;
-            }
-        }
-	}
-    /* flush the encoder */
- //   encode_frame(dest, nullptr, c, nullptr, pkt, nullptr, 0);
-    /* add sequence end code to have a real MPEG file */
-	dest_stream->duration = (lastpts + 1) * av_rescale_q(1, c->time_base, dest_stream->time_base);
 	av_write_trailer(dest);
-	avio_close(dest->pb);
-    avcodec_free_context(&c);
-    av_frame_free(&yuvframe);
-    av_packet_free(&pkt);
+	avio_closep(&dest->pb);
+	avformat_free_context(dest);
+	for (AVCodecContext *c : encoders) avcodec_free_context(&c);
 
-    this->timer->stop();
-    this->donerec[this->reckind] = true;
-    this->recordnow[this->reckind] = false;
-    if (this->reclay) {
-        this->reclay->filename = path;
-    }
-    this->recswitch[this->reckind] = true;
-    this->recpath[this->reckind] = path;
+	if (session->dropped) {
+		printf("recording: the encoders could not keep up, %d frames dropped\n", session->dropped);
+	}
+	if (!written) {
+		std::error_code ec;
+		std::filesystem::remove(path, ec);
+		return;
+	}
+	this->recpath[session->kind] = path;
+	if (session->kind == 0) {
+		if (this->reclay != session->lay) return;
+		this->reclay->filename = path;
+	}
+    this->recswitch[session->kind] = true;
 }
 
 void Mixer::start_recording() {
-	// start recording main output or layer
-    this->timer = new PreciseTimerController(*mainprogram->io, std::chrono::milliseconds(40));
-    this->timer->start();
-
-    std::string reccod = this->reccodec;
+	// start recording main output or layer.  The frames come from rec_frames()
 
 	// Copy configuration for thread-safe access in record_video()
 	bool useCompOutput;
@@ -20225,14 +20183,36 @@ void Mixer::start_recording() {
 		this->recordConfig[this->reckind].layerFilename = this->reclay->filename;
 	}
 
-    this->donerec[this->reckind] = false;
+	auto session = std::make_shared<RecordSession>();
+	session->kind = this->reckind;
+	session->lay = this->reckind ? nullptr : this->reclay;
+	session->width = this->recordConfig[this->reckind].outputWidth;
+	session->height = this->recordConfig[this->reckind].outputHeight;
+	// the encoder works on a width of a multiple of 32 and a height of a multiple of 4
+	session->bufsize = (size_t)session->width * 4 * ((session->height + 3) / 4 * 4) + (size_t)(session->width + 31) / 32 * 32 * 4;
+	float fps = mainprogram->project->targetframerate;
+	if (fps <= 0.0f) fps = 30.0f;
+	session->framedur = (int)(RecordSession::TIMEBASE / fps);
+	if (session->lay) {
+		session->lay->recstarted = false;
+		session->lay->recended = false;
+		session->lay->checkre = true;
+	}
+	if (auto old = this->recsession[this->reckind]) {
+		// stopped and started again within one frame: let the previous recording finish its file
+		{
+			std::lock_guard<std::mutex> lock(old->m);
+			old->stop = true;
+		}
+		old->cv.notify_all();
+	}
+	this->recsession[this->reckind] = session;
     this->recording[this->reckind] = true;
-	// recording is done in separate thread
-	this->recording_video[this->reckind] = std::thread{&Mixer::record_video, this, reccod};
-	this->recording_video[this->reckind].detach();
+	// encoding is done in separate threads
+	std::thread(&Mixer::record_video, this, session, this->reccodec).detach();
 
 	// make a thumbnail for display afterwards
-    if (this->reckind && !this->recordnow[this->reckind]) {
+    if (this->reckind) {
         if (this->recQthumb != -1) glDeleteTextures(1, &this->recQthumb);
         this->recQthumb = copy_tex(mainprogram->nodesmain->mixnodes[1][2]->mixtex);
     }

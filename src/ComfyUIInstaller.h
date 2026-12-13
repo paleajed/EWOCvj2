@@ -603,6 +603,18 @@ public:
     static bool isPython312Installed(std::string& pythonPath);
 
     /**
+     * The private virtual environment that ReCoNet and the video upscalers install their packages into, so that
+     * the user's own Python is left alone.  The path of its python (which may not exist yet).
+     */
+    static std::string aiPythonPath();
+
+    /**
+     * Switch pythonPath (a base Python 3.12) over to the private environment, creating it from that Python first
+     * when needed.  Returns false with error set when that fails.
+     */
+    static bool useAiPython(std::string& pythonPath, std::string& error);
+
+    /**
      * Install missing prerequisites automatically
      * Downloads and installs Git and Python 3.12 (Windows) if not present
      * @param config Installation configuration (uses tempDir for downloads)

@@ -830,14 +830,14 @@ Program::Program() : ndimanager(NDIManager::getInstance()), upnpMapper(nullptr) 
     this->addeffectbox->vtxcoords->w = this->layw * 1.5f;
     this->addeffectbox->vtxcoords->h = 0.057f;
     this->addeffectbox->tooltiptitle = "Add effect ";
-    this->addeffectbox->tooltip = "Add effect to end of layer effect queue ";
+    this->addeffectbox->tooltip = "Add effect or AI style to end of layer effect queue ";
 
     // box that pops up between effects entries of effects list: allows inserting effects
 	this->inserteffectbox = new Boxx;
 	this->inserteffectbox->vtxcoords->w = 0.24f;
 	this->inserteffectbox->vtxcoords->h = 0.057f;
 	this->inserteffectbox->tooltiptitle = "Add effect ";
-	this->inserteffectbox->tooltip = "Add effect to end of layer effect queue ";
+	this->inserteffectbox->tooltip = "Add effect or AI style to end of layer effect queue ";
 
     // the category of MIDI config that is being set: see tooltiptitles
     this->tmcat[0] = new Boxx;
@@ -3121,6 +3121,9 @@ int Program::quit_requester() {
 				break;
 			}
 		}
+	}
+	if (mainprogram->aiinstalling) {
+		render_text("!!! Optional AI modules are still being installed !!!", red, -0.5f, -0.2f, 0.0024f, 0.004f, 1, 0);
 	}
 
 
@@ -5739,7 +5742,22 @@ static int prepare_param_curve_menu(Menu *menu, const std::vector<std::string> &
     Param *par = mainmix->learnparam;
     Button *but = par ? nullptr : mainmix->learnbutton;
     opts.clear();
-    if ((par && par != mainprogram->beatthres) || (!par && button_curvable(but))) {
+    // the controls of an empty loopstation line get no curve or FFT automation
+    // (only pointers are compared, see below)
+    bool emptyline = false;
+    for (LoopStationElement *e : loopstation->elements) {
+        if (!e->eventlist.empty()) continue;
+        if ((par && (par == e->speed || par == e->scritch)) ||
+            (but && (but == e->recbut || but == e->loopbut || but == e->playbut))) {
+            emptyline = true;
+            break;
+        }
+    }
+    if (emptyline) {
+        par = nullptr;
+        but = nullptr;
+    }
+    if ((par && par != mainprogram->beatthres) || (!par && but && button_curvable(but))) {
         opts.push_back(0);
         if (target_has_curve(par, but)) opts.push_back(1);
         if (lpcurveclipvalid) opts.push_back(2);
@@ -7850,6 +7868,12 @@ void Program::handle_mainmenu() {
         }
     }
     else if (k == 9) {
+        // the optional AI install screen, drawn over the running program by the_loop()
+        this->displayplugins = 1;
+        this->aiinstallscroll = 0;
+        this->leftmouse = false;
+    }
+    else if (k == 10) {
         this->quitting = "quitted";
     }
 
@@ -8255,6 +8279,12 @@ void Program::handle_editmenu() {
             }
             this->prefs->save();
         }
+    }
+    else if (k == 3) {
+        // the optional AI install screen, drawn over the running program by the_loop()
+        this->displayplugins = 1;
+        this->aiinstallscroll = 0;
+        this->leftmouse = false;
     }
 
     if (mainprogram->menuchosen) {
@@ -14492,6 +14522,7 @@ void Program::define_menus() {
     generic.push_back("Configure general MIDI");
     generic.push_back("submenu auinmenu");
     generic.push_back("Beatmatch device");
+    generic.push_back("Install AI modules");
     generic.push_back("Quit");
     this->make_menu("mainmenu", this->mainmenu, generic);
 
@@ -14576,6 +14607,7 @@ void Program::define_menus() {
     edit.push_back("Configure general MIDI");
     edit.push_back("submenu auinmenu");
     edit.push_back("Beatmatch device");
+    edit.push_back("Install AI modules");
     this->make_menu("editmenu", this->editmenu, edit);
 
     std::vector<std::string> help;
@@ -18784,7 +18816,14 @@ void Shelf::draw_walk_popup() {
     float y1 = std::min(py, 1.0f - bw);
     auto svec = this->walklay->get_inside_offsets();
     mainprogram->frontbatch = true;
-    draw_box(red, black, x1 + bw * svec[0], y1 + bw * svec[1], bw * (1.0f - 2.0f * svec[0]), bw * (1.0f - 2.0f * svec[1]), this->walksrc);
+    float x = x1 + bw * svec[0];
+    float y = y1 + bw * svec[1];
+    float w = bw * (1.0f - 2.0f * svec[0]);
+    float h = bw * (1.0f - 2.0f * svec[1]);
+    // border and black backing first, then the content inside the border: transparent pixels show black, not the
+    // border color
+    draw_box(red, black, x, y, w, h, -1);
+    draw_box(nullptr, black, x + 0.001f, y + 0.00185f, w - 0.002f, h - 0.0037f, this->walksrc);
     mainprogram->frontbatch = false;
 }
 
@@ -19810,15 +19849,17 @@ void Program::register_curve_undo(int oldstate, int newstate, uint64_t session) 
 }
 
 void Program::register_curve_open(uint64_t session) {
-    // opening the curve editor is an undo step of its own (state -1): undoing back to it cancels the edit
+    // opening the curve editor is an undo step of its own (state -1): undoing back to it cancels the edit.
+    // It is followed by state 0, the curve as it was when the editor was opened, so the first edit can be undone.
     if (!mainprogram->undoon || loopstation->foundrec) return;
     if (this->undomapvec.empty() || this->undopos < 1) return;
     auto& vec = this->undomapvec[this->undopos - 1];
     while ((int)vec.size() > this->undopbpos) vec.pop_back();
     std::tuple tup1 = std::make_tuple((Param*)nullptr, (Button*)nullptr, -1, -1, -1, -1, -1, std::string(curveundoname), session);
     vec.push_back(std::make_tuple(tup1, std::variant<float, std::string>(-1.0f)));
+    vec.push_back(std::make_tuple(tup1, std::variant<float, std::string>(0.0f)));
     this->currundoelem = (void*)lpcurveeditor();
-    this->undopbpos++;
+    this->undopbpos += 2;
     this->recundo = false;
 }
 
@@ -20201,7 +20242,25 @@ void Program::undo_redo_save() {
 
             std::vector<std::tuple<std::tuple<Param*, Button*, int, int, int, int, int, std::string, uint64_t>, std::variant<float, std::string>>> uvec;
             this->undomapvec.push_back(uvec);
-            this->undopbpos = 0;
+            int curvepos = 0;
+            if (lpcurveeditor()->active && this->undopos > 0 && this->undopos < (int)this->undomapvec.size()) {
+                // the steps of a running curve edit move along to the new list.  Without this they stay behind:
+                // opening the editor through a menu makes a snapshot right after the opening steps are registered
+                auto& oldvec = this->undomapvec[this->undopos - 1];
+                auto& newvec = this->undomapvec[this->undopos];  // the list in use after undopos++
+                newvec.clear();
+                int oldpbpos = this->undopbpos;
+                for (int i = 0, org = 0; i < (int)oldvec.size(); org++) {
+                    if (!is_curve_undo(std::get<0>(oldvec[i]))) {
+                        i++;
+                        continue;
+                    }
+                    if (org < oldpbpos) curvepos++;
+                    newvec.push_back(oldvec[i]);
+                    oldvec.erase(oldvec.begin() + i);
+                }
+            }
+            this->undopbpos = curvepos;
             this->undopos++;
             this->recundo = false;
             this->undowaiting = 0;

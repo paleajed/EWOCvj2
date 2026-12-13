@@ -17,6 +17,8 @@
 #include <thread>
 #include <atomic>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include "ComfyUIManager.h"
 #include "ComfyUIInstaller.h"  // for LoraCatalogEntry, InstallProgress::State
 #include "CameraPathEditor.h"
@@ -50,6 +52,7 @@ public:
     bool isImg = false;
     Boxx* box = nullptr;
     Layer* layer = nullptr;
+    int number = 0;     // shown in the history list, kept for the item's whole life
 
     VideoGenHistoryItem();
     ~VideoGenHistoryItem();
@@ -100,6 +103,7 @@ public:
     Boxx* historyBox = nullptr;                         // History container
     std::vector<VideoGenHistoryItem*> historyItems;     // Generated outputs history
     int historyScroll = 0;
+    int historyCount = 0;                               // generations added so far (numbers the history items)
     Boxx* historyScrollLeft = nullptr;
     Boxx* historyScrollRight = nullptr;
 
@@ -393,6 +397,27 @@ public:
     float savedLtxFps = 24.0f;  // this->fps defaults to 8.0f generically; LTX needs its own sensible default
 
     bool dragging = false;
+
+    // A video in a box that expects an image: the vertical loopbox next to the box picks the frame that is used
+    // (bottom = first frame, top = last).  Keyed on the box's texture member, forgotten when the box is (re)loaded.
+    struct FrameSel {
+        float pos = 0.0f;       // pointer position, 0 = bottom
+        std::string png;        // the selected frame, written to disk when the pointer is released
+    };
+    std::map<const GLuint*, FrameSel> framesel;
+    std::mutex frameselmutex;               // the generation startup thread reads framesel
+    Layer* framelay = nullptr;              // preview layer of the video being scrubbed, null when not dragging
+    GLuint framevideotex = -1;              // its current frame
+    Boxx* framebox = nullptr;               // image box, texture and video of the loopbox being dragged
+    GLuint* frameboxtex = nullptr;
+    std::string framevideopath;
+    int framenr = -1;                       // frame shown while dragging
+    void handleFrameLoop(Boxx* box, GLuint& tex, const std::string& path);
+    void updateFrameDrag();
+    void endFrameDrag();
+    void drawFramePopup();
+    // the image to generate with for a box: the image itself, or the selected (default first) frame of its video
+    std::string selectedFramePath(const GLuint& tex, const std::string& path);
 
     // Methods
     void startGeneration();

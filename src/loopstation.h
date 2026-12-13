@@ -26,6 +26,9 @@ class LoopCurve {
 		void set_type(int knotnr, int type);
 		float eval(float t) const;
 		void sample(std::vector<std::pair<long long, float>>& out) const;
+		// points (time in seconds, value) for drawing from 0 to tmax: steps+1 samples, plus the exact start and end
+		// of the jump between knots sharing an x
+		void polyline(int steps, float tmax, std::vector<std::pair<float, float>>& pts) const;
 		void set_totalsize(float ts);    // rescales knot x positions
 };
 

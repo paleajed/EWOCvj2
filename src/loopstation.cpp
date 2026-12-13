@@ -688,12 +688,12 @@ void LoopStationElement::visualize() {
             float span = std::min(this->curve->totalsize * 1000.0f, this->totaltime);
             float rr = this->curve->rmax - this->curve->rmin;
             const int steps = 48;
+            std::vector<std::pair<float, float>> pts;
+            this->curve->polyline(steps, span / 1000.0f, pts);
             float lx = 0.0f, ly = 0.0f;
-            for (int s = 0; s <= steps; s++) {
-                float ms = span * (float) s / (float) steps;
-                float v = this->curve->eval(ms / 1000.0f);
-                float x = sb->vtxcoords->x1 + ms / this->totaltime * sb->vtxcoords->w;
-                float y = sb->vtxcoords->y1 + 0.005f + (rr > 0.0f ? (v - this->curve->rmin) / rr : 0.0f) * (sb->vtxcoords->h - 0.01f);
+            for (int s = 0; s < (int)pts.size(); s++) {
+                float x = sb->vtxcoords->x1 + pts[s].first * 1000.0f / this->totaltime * sb->vtxcoords->w;
+                float y = sb->vtxcoords->y1 + 0.005f + (rr > 0.0f ? (pts[s].second - this->curve->rmin) / rr : 0.0f) * (sb->vtxcoords->h - 0.01f);
                 if (s > 0) register_line_draw(white, lx, ly, x, y);
                 lx = x;
                 ly = y;
@@ -1645,6 +1645,32 @@ float LoopCurve::eval(float t) const {
     float m = 1.0f - u;
     float by = m * m * m * y0 + 3.0f * m * m * u * y1 + 3.0f * m * u * u * y2 + u * u * u * y3;
     return std::clamp(by, this->rmin, this->rmax);
+}
+
+void LoopCurve::polyline(int steps, float tmax, std::vector<std::pair<float, float>>& pts) const {
+    pts.clear();
+    int n = this->knots.size();
+    int j = 0;   // next knot that may start a jump
+    auto flush = [&](float upto) {
+        // jumps lying before (or at) the next sample: a vertical step at the shared x
+        while (j + 1 < n) {
+            const CurveKnot& a = this->knots[j];
+            const CurveKnot& b = this->knots[j + 1];
+            if (a.x > upto) break;
+            if (b.x - a.x <= 1e-6f) {
+                if (a.x <= tmax) {
+                    if (pts.empty() || pts.back().first != a.x || pts.back().second != a.y) pts.push_back(std::make_pair(a.x, a.y));
+                    pts.push_back(std::make_pair(b.x, b.y));
+                }
+            }
+            j++;
+        }
+    };
+    for (int s = 0; s <= steps; s++) {
+        float t = s == steps ? tmax : tmax * (float)s / (float)steps;
+        flush(t);
+        pts.push_back(std::make_pair(t, this->eval(t)));
+    }
 }
 
 void LoopCurve::sample(std::vector<std::pair<long long, float>>& out) const {
@@ -2620,26 +2646,24 @@ float LoopCurveEditor::fromy(float vy) const {
 void LoopCurveEditor::shift_selected(const std::vector<float>& ox, const std::vector<float>& oy, float dx, float dy) {
     int n = this->curve.knots.size();
     if ((int)ox.size() != n || (int)oy.size() != n) return;
-    const float eps = this->curve.totalsize * 0.002f;
     // the end knots never move in x; knots that are not selected stay where they are
     auto moves = [&](int i) { return this->selset.count(i) && i > 0 && i < n - 1; };
     for (int i = 0; i < n; i++) {
-        if (moves(i)) {
-            // stay between the nearest knots that do not move
-            int l = i - 1;
-            while (l > 0 && moves(l)) l--;
-            int r = i + 1;
-            while (r < n - 1 && moves(r)) r++;
-            dx = std::max(dx, this->curve.knots[l].x + eps - ox[i]);
-            dx = std::min(dx, this->curve.knots[r].x - eps - ox[i]);
-        }
         if (this->selset.count(i)) {
             dy = std::max(dy, this->curve.rmin - oy[i]);
             dy = std::min(dy, this->curve.rmax - oy[i]);
         }
     }
     for (int i = 0; i < n; i++) {
-        if (moves(i)) this->curve.knots[i].x = ox[i] + dx;
+        if (moves(i)) {
+            // each knot stays between the nearest knots that do not move, but may share an x with them and with
+            // the other moving knots (the group piles up against them instead of stopping as a block)
+            int l = i - 1;
+            while (l > 0 && moves(l)) l--;
+            int r = i + 1;
+            while (r < n - 1 && moves(r)) r++;
+            this->curve.knots[i].x = std::clamp(ox[i] + dx, this->curve.knots[l].x, this->curve.knots[r].x);
+        }
         if (this->selset.count(i)) this->curve.knots[i].y = oy[i] + dy;
     }
 }
@@ -2654,13 +2678,12 @@ void LoopCurveEditor::set_current_type(int type) {
 
 void LoopCurveEditor::draw_curve() {
     const int steps = 160;
-    float px = this->tox(0.0f), py = this->toy(this->curve.eval(0.0f));
-    for (int s = 1; s <= steps; s++) {
-        float t = this->curve.totalsize * (float)s / (float)steps;
-        float x = this->tox(t), y = this->toy(this->curve.eval(t));
-        register_line_draw(lightblue, px, py, x, y);
-        px = x;
-        py = y;
+    // (knots sharing an x get an exact vertical step instead of a slanted line between two samples)
+    std::vector<std::pair<float, float>> pts;
+    this->curve.polyline(steps, this->curve.totalsize, pts);
+    for (int s = 1; s < (int)pts.size(); s++) {
+        register_line_draw(lightblue, this->tox(pts[s - 1].first), this->toy(pts[s - 1].second),
+                           this->tox(pts[s].first), this->toy(pts[s].second));
     }
 }
 
@@ -3047,24 +3070,49 @@ void LoopCurveEditor::handle_impl() {
     else if (this->dragging && down) {
         if (this->dragging == 1 && valid() && this->selset.size() > 1) {
             // the selected knots move together
-            this->shift_selected(this->dragox, this->dragoy, this->fromx(mvx) - this->dragstartx, this->fromy(mvy) - this->dragstarty);
+            // (the pointer reaching or passing a border pushes the group as far as it goes, whatever the grab offset)
+            float rawy = this->fromy(mvy);
+            float gdy = this->fromy(mvy) - this->dragstarty;
+            if (rawy >= this->curve.rmax) gdy = 1e9f;
+            else if (rawy <= this->curve.rmin) gdy = -1e9f;
+            float rawx = this->fromx(mvx);
+            float gdx = rawx - this->dragstartx;
+            if (rawx >= this->curve.totalsize) gdx = 1e9f;
+            else if (rawx <= 0.0f) gdx = -1e9f;
+            this->shift_selected(this->dragox, this->dragoy, gdx, gdy);
             this->curve.normalize();
         }
         else if (this->dragging != 3 && valid()) {
             CurveKnot& k = this->curve.knots[this->selknot];
             int last = this->curve.knots.size() - 1;
             if (this->dragging == 1) {
-                float eps = this->curve.totalsize * 0.002f;
+                const float eps = 0.0f;  // (knots may share an x: eval() handles a zero span)
                 if (this->selknot != 0 && this->selknot != last) {
                     // relative to where the knot was grabbed, so a click off its center doesn't move it
-                    k.x = std::clamp(this->dragox[this->selknot] + this->fromx(mvx) - this->dragstartx, this->curve.knots[this->selknot - 1].x + eps, this->curve.knots[this->selknot + 1].x - eps);
+                    float lo = this->curve.knots[this->selknot - 1].x + eps, hi = this->curve.knots[this->selknot + 1].x - eps;
+                    float rawx = this->fromx(mvx);
+                    // the pointer reaching or passing a border puts the knot as far as it can go
+                    if (rawx >= this->curve.totalsize) k.x = hi;
+                    else if (rawx <= 0.0f) k.x = lo;
+                    else k.x = std::clamp(this->dragox[this->selknot] + rawx - this->dragstartx, lo, hi);
                 }
                 k.y = this->dragoy[this->selknot] + this->fromy(mvy) - this->dragstarty;
+                // the pointer reaching or passing the border puts the knot on the border value, whatever
+                // the grab offset
+                float rawy = this->fromy(mvy);
+                if (rawy >= this->curve.rmax) k.y = this->curve.rmax;
+                else if (rawy <= this->curve.rmin) k.y = this->curve.rmin;
             }
             else {
                 // the dragged (half length) end stays inside the plot, the real handle is twice as long
                 float hx = 2.0f * (this->fromx(mvx) + this->grabx - k.x);
                 float hy = 2.0f * (this->fromy(mvy) + this->graby - k.y);
+                // the pointer reaching or passing a border puts the handle end on the border, whatever the grab offset
+                float rawx = this->fromx(mvx), rawy = this->fromy(mvy);
+                if (rawx >= this->curve.totalsize) hx = 2.0f * (this->curve.totalsize - k.x);
+                else if (rawx <= 0.0f) hx = 2.0f * (0.0f - k.x);
+                if (rawy >= this->curve.rmax) hy = 2.0f * (this->curve.rmax - k.y);
+                else if (rawy <= this->curve.rmin) hy = 2.0f * (this->curve.rmin - k.y);
                 if (this->selhandle == 2) {
                     k.houtx = std::max(0.0f, hx);
                     k.houty = hy;
@@ -3175,8 +3223,8 @@ void LoopCurveEditor::handle_impl() {
             }
             else if (this->knotx->value != this->oldknotx) {
                 if (this->selknot > 0 && this->selknot < n - 1) {
-                    float eps = this->curve.totalsize * 0.002f;
-                    k.x = std::clamp(this->knotx->value, this->curve.knots[this->selknot - 1].x + eps, this->curve.knots[this->selknot + 1].x - eps);
+                    // (knots may share an x)
+                    k.x = std::clamp(this->knotx->value, this->curve.knots[this->selknot - 1].x, this->curve.knots[this->selknot + 1].x);
                     this->curve.normalize();
                 }
             }

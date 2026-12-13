@@ -121,6 +121,8 @@ How far you can push the camera, and how much each range can be trusted:
 
 In this box, you can put an image or video that serves as an input for one of the presets.  Depending on the preset this needs to be either video or image.  You can drag over content from other parts of the program (using the wormgates), or you can rightclick the box, which will allow you to either clear it ("Clear") or load content into it ("Browse") from a filebrowser.  
 
+A video can also be put in any box that expects an image (Input, Last Frame, Content/Scene and REF boxes).  A green vertical loop bar then appears to the right of the box, which selects the video frame that is used as image: the bottom of the bar (the default) is the first frame, the top is the last.  Drag on the bar to choose; the frame is shown in the box and in a larger popup while dragging.
+
 ##### REF images:
 
 ![](https://www.ewocprojects.com/build/img/REFbox.png)

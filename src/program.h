@@ -686,57 +686,6 @@ class Globals {
 
 extern void rec_frames();
 
-class PreciseTimerController {
-private:
-    std::shared_ptr<boost::asio::steady_timer> timer_;
-    std::atomic<bool> running_;
-    std::chrono::steady_clock::time_point start_time_;
-    std::chrono::milliseconds interval_;
-    int execution_count_;
-
-public:
-    PreciseTimerController(boost::asio::io_context& io, std::chrono::milliseconds interval)
-            : timer_(std::make_shared<boost::asio::steady_timer>(io)),
-              running_(false),
-              interval_(interval),
-              execution_count_(0) {}
-
-    void start() {
-        if (running_.exchange(true)) {
-            return; // Already running
-        }
-
-        start_time_ = std::chrono::steady_clock::now();
-        execution_count_ = 0;
-        schedule_next();
-    }
-
-    void stop() {
-        running_ = false;
-        timer_->cancel();
-    }
-
-private:
-    void schedule_next() {
-        if (!running_.load()) return;
-
-        // Calculate the absolute time for the next execution
-        auto next_time = start_time_ + (interval_ * (execution_count_ + 1));
-
-        timer_->expires_at(next_time);
-        timer_->async_wait([this](const boost::system::error_code& error) {
-            if (!error && running_.load()) {
-                execution_count_++;
-
-                rec_frames();
-
-                // Schedule next execution at precise interval regardless of how long this took
-                schedule_next();
-            }
-        });
-    }
-};
-
 
 // SDL3 replaced the old 0-based display-index API (SDL_GetDisplayBounds(int
 // displayIndex, ...), SDL_GetNumVideoDisplays(), etc.) with opaque
@@ -1078,6 +1027,7 @@ class Program {
         std::string LTXNVFP4installstatus = "";
         std::string LTXGGUFinstallstatus = "";
 		std::mutex installstatusMutex;
+		bool aiinstalling = false;		// an optional AI module install is underway (warned about on quitting)
 
         // LTX 2 Fast Blackwell (NVFP4) GPU gating - detected once and cached (shells out to
         // nvidia-smi), not re-checked every frame. Reset only when the install screen reopens.
@@ -1411,6 +1361,12 @@ class Program {
 		std::string choosedir = "";
 		std::string inputtext;
 		int cursorpos0 = 0;
+		// set by a click that starts a multiline text edit: the cursor goes to the clicked position (else the end)
+		bool textclickplace = false;
+		// a selection is being dragged in a multiline text edit; its button release is reported separately
+		// (textdragrelease) so that it doesn't count as a click on whatever is under the pointer
+		bool textdragging = false;
+		bool textdragrelease = false;
 		int cursorpos1 = -1;
 		int cursorpos2 = -1;
 		int cursortemp1 = -1;
@@ -1645,7 +1601,6 @@ class Program {
         std::unordered_map<GLuint, GLint> texintfmap;
         std::unordered_map<GLuint, std::pair<int,int>> texsizemap;
 
-        boost::asio::io_context *io;
 
         std::vector<std::string> ffgleffectnames;
         std::vector<std::string> ffglsourcenames;
@@ -2150,6 +2105,7 @@ extern void save_bin(std::string path);
 extern void save_thumb(std::string path, GLuint tex);
 extern Layer *open_preview_layer(const std::string &path, int &type, GLuint &videotex, bool allowsingle = false);   // bins.cpp
 extern GLuint step_preview_layer(Layer *pl, int type, GLuint &videotex, float wheel);     // bins.cpp
+extern void seek_preview_layer(Layer *pl, GLuint &videotex, int frame);     // bins.cpp
 extern void open_thumb(std::string path, GLuint tex);
 extern void new_state();
 extern GLuint copy_tex(GLuint tex);

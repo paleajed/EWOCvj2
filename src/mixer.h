@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <deque>
+#include <chrono>
 
 #include <SDL3/SDL.h>
 #include <AL/al.h>
@@ -91,11 +93,42 @@ class LoopStationElement;
 class BinElement;
 class MidiElement;
 class LoopStation;
-class PreciseTimerController;
 class StylePreparationElement;
 class BlendNode;
 class Layer;
 struct LayerTransition;
+
+// One running recording.  The main loop copies every rendered frame into the queue (rec_frames()), with the
+// time it was made; a pool of encoder threads compresses them and writes them to the file in capture order.
+struct RecordSession {
+    struct Frame {
+        std::vector<uint8_t> pixels;    // BGRA
+        int64_t seq = 0;                // capture order
+        int64_t pts = 0;                // capture time since the first frame, in 1/TIMEBASE seconds
+    };
+    static const int TIMEBASE = 90000;
+    static const int MAXQUEUE = 16;     // frames waiting for an encoder; further frames are dropped
+
+    int kind = 0;                       // 0: layer, 1: output
+    Layer *lay = nullptr;               // the recorded layer (kind 0)
+    int width = 0, height = 0;          // size of the captured frames
+    size_t bufsize = 0;                 // includes the room for the encoder's rounded up frame size
+    int framedur = 0;                   // nominal frame duration, used for the last frame of the file
+
+    // only used by the main thread
+    std::chrono::steady_clock::time_point start;
+    int64_t captured = 0;
+    int64_t lastpts = -1;
+
+    // shared with the encoder threads, guarded by m
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<Frame> queue;
+    std::vector<std::vector<uint8_t>> freebufs;
+    int dropped = 0;
+    bool stop = false;                  // no more frames will come
+    std::atomic<bool> failed{false};    // the file or the encoder could not be opened
+};
 
 
 struct frame_result {
@@ -783,8 +816,6 @@ class Mixer {
         int currclonesize = -1;
         std::unordered_map<int, int> csnrmap;
 
-        PreciseTimerController* timer;
-
         Layer *add_layer(std::vector<Layer*> &layers, int pos);
 		void delete_layer(std::vector<Layer*> &layers, Layer *lay, bool add);
 		void delete_ndi_layer(Layer *lay);
@@ -802,7 +833,7 @@ class Mixer {
 		void copy_effects(Layer* slay, Layer* dlay, bool comp);
         void handle_adaptparam();
 		void handle_clips();
-		void record_video(std::string reccod);
+		void record_video(std::shared_ptr<RecordSession> session, std::string reccod);
 		void new_file(int decks, bool alive, bool add, bool empty = true);
 		void save_layerfile(std::string path, Layer* lay, bool doclips, bool dojpeg);
 		void save_mix(std::string path);
@@ -864,12 +895,8 @@ class Mixer {
 			bool useCompOutput = false;  // true = comp output (ow[1]/oh[1]), false = deck output (ow[0]/oh[0])
 		} recordConfig[2];
 
-		std::mutex recordlock[2];
-		std::condition_variable startrecord[2];
-		std::thread recording_video[2];
-        bool recordnow[2] = {false, false};
+		std::shared_ptr<RecordSession> recsession[2];	// the running recordings (main thread only)
         bool recording[2] = {false, false};
-        bool donerec[2] = {true, true};
         std::string reccodec;
         bool reckind = 1;
         bool recrep = false;
@@ -883,7 +910,6 @@ class Mixer {
         std::string recpath[2];
         bool recswitch[2] = {false, false};
 		uint8_t *avbuffer = nullptr;
-		void *rgbdata = nullptr;
 		GLuint ioBuf;
 		
 		Boxx* decknamebox[2];

@@ -1466,64 +1466,100 @@ void make_searchbox(bool val) {
 }
 
 
-void rec_frames() {
-
-    if (!mainmix->donerec[0]) {
-        // layer recording:
-        // grab frames for in-place recording
-#define BUFFER_OFFSET(i) ((char *)nullptr + (i))
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, mainmix->ioBuf);
-        bool cbool;
-        if (!mainprogram->prevmodus) {
-            glBufferData(GL_PIXEL_PACK_BUFFER, (int)(mainprogram->ow[1] * mainprogram->oh[1]) * 4, nullptr, GL_DYNAMIC_READ);
-            cbool = 1;
+// copies the frame in fbo to the queue of the recording, stamped with the current time.  Never waits for the
+// encoders: when they are too far behind the frame is dropped, and the previous one stays on screen longer
+static void grab_record_frame(RecordSession &s, GLuint fbo) {
+    RecordSession::Frame frame;
+    {
+        std::lock_guard<std::mutex> lock(s.m);
+        if ((int)s.queue.size() >= RecordSession::MAXQUEUE) {
+            s.dropped++;
+            return;
         }
-        else {
-            glBufferData(GL_PIXEL_PACK_BUFFER, (int)(mainprogram->ow[0] * mainprogram->oh[0]) * 4, nullptr, GL_DYNAMIC_READ);
-            cbool = 0;
+        if (!s.freebufs.empty()) {
+            frame.pixels = std::move(s.freebufs.back());
+            s.freebufs.pop_back();
         }
-        if (mainmix->reclay->effects[0].size() == 0) {
-            glBindFramebuffer(GL_FRAMEBUFFER, mainmix->reclay->fbo);
-        }
-        else {
-            glBindFramebuffer(GL_FRAMEBUFFER, mainmix->reclay->effects[0][mainmix->reclay->effects[0].size() - 1]->fbo);
-        }
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        if (cbool) glReadPixels(0, 0, mainprogram->ow[1], (int)mainprogram->oh[1], GL_BGRA_COMPAT, GL_UNSIGNED_BYTE, BUFFER_OFFSET(0));
-        else glReadPixels(0, 0, mainprogram->ow[0], (int)mainprogram->oh[0], GL_BGRA_COMPAT, GL_UNSIGNED_BYTE, BUFFER_OFFSET(0));
-        mainmix->rgbdata = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, cbool ? (int)(mainprogram->ow[1] * mainprogram->oh[1]) * 4 : (int)(mainprogram->ow[0] * mainprogram->oh[0]) * 4, GL_MAP_READ_BIT);
-        assert(mainmix->rgbdata);
-
-        if (mainmix->recording[0]) {
-            mainmix->recordnow[0] = true;
-            while (mainmix->recordnow[0] && !mainmix->donerec[0]) {
-                mainmix->startrecord[0].notify_all();
-            }
-        }
-
-        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
-    if (!mainmix->donerec[1]) {
-        // output recording:
-        // grab frames for output recording
-#define BUFFER_OFFSET(i) ((char *)nullptr + (i))
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, mainmix->ioBuf);
-        glBufferData(GL_PIXEL_PACK_BUFFER, (int) (mainprogram->ow[1] * mainprogram->oh[1]) * 4, nullptr,
-                     GL_DYNAMIC_READ);
-        glBindFramebuffer(GL_FRAMEBUFFER, ((MixNode *) mainprogram->nodesmain->mixnodes[1][2])->mixfbo);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glReadPixels(0, 0, mainprogram->ow[1], (int)mainprogram->oh[1], GL_BGRA_COMPAT, GL_UNSIGNED_BYTE, BUFFER_OFFSET(0));
-        mainmix->rgbdata = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (int)(mainprogram->ow[1] * mainprogram->oh[1]) * 4, GL_MAP_READ_BIT);
-        assert(mainmix->rgbdata);
-        if (mainmix->recording[1]) {
-            mainmix->recordnow[1] = true;
-            while (mainmix->recordnow[1] && !mainmix->donerec[1]) {
-                mainmix->startrecord[1].notify_all();
+    auto now = std::chrono::steady_clock::now();
+    frame.pixels.resize(s.bufsize);
+    size_t bytes = (size_t)s.width * s.height * 4;
+
+    GLint prevfbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevfbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, mainmix->ioBuf);
+    glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_DYNAMIC_READ);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0, 0, s.width, s.height, GL_BGRA_COMPAT, GL_UNSIGNED_BYTE, nullptr);
+    void *data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT);
+    if (data) {
+        memcpy(frame.pixels.data(), data, bytes);
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, prevfbo);
+    if (!data) return;
+
+    // the timestamp is the real time of the frame, so the recording follows the actual framerate
+    if (s.captured == 0) s.start = now;
+    int64_t pts = std::chrono::duration_cast<std::chrono::microseconds>(now - s.start).count()
+                  * RecordSession::TIMEBASE / 1000000;
+    if (pts <= s.lastpts) pts = s.lastpts + 1;
+    s.lastpts = pts;
+    frame.pts = pts;
+    frame.seq = s.captured++;
+    {
+        std::lock_guard<std::mutex> lock(s.m);
+        s.queue.push_back(std::move(frame));
+    }
+    s.cv.notify_one();
+}
+
+// called once after every rendered frame: feeds the running recordings and ends the stopped ones
+void rec_frames() {
+    for (int kind = 0; kind < 2; kind++) {
+        std::shared_ptr<RecordSession> s = mainmix->recsession[kind];
+        if (!s) continue;
+        Layer *lay = s->lay;
+        // the recorded layer was replaced
+        if (kind == 0 && mainmix->reclay != lay) mainmix->recording[0] = false;
+
+        bool videoend = false;
+        if (mainmix->recording[kind] && !s->failed) {
+            if (kind == 0) {
+                // in place recording of a layer starts when its video starts over
+                if (!mainmix->recrep || lay->recstarted) {
+                    GLuint fbo = lay->effects[0].empty() ? lay->fbo : lay->effects[0].back()->fbo;
+                    grab_record_frame(*s, fbo);
+                    videoend = lay->recended;
+                }
+            }
+            else {
+                grab_record_frame(*s, ((MixNode *) mainprogram->nodesmain->mixnodes[1][2])->mixfbo);
             }
         }
-        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+        if (!mainmix->recording[kind] || s->failed || videoend) {
+            // stop: the encoder threads finish the queued frames and close the file
+            mainmix->recording[kind] = false;
+            if (kind == 0 && mainmix->reclay == lay) {
+                lay->recstarted = false;
+                lay->recended = false;
+                lay->checkre = false;
+                if (s->captured == 0 || s->failed) {
+                    // nothing to replace the layer with
+                    mainmix->reclay = nullptr;
+                    mainmix->recrep = false;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(s->m);
+                s->stop = true;
+            }
+            s->cv.notify_all();
+            mainmix->recsession[kind] = nullptr;
+        }
     }
 }
 
@@ -7006,6 +7042,17 @@ static std::vector<float> render_text_tracked(const std::string& stext, const ch
     return render_text(stext, ctext, textc, x, y, sx, sy, smflag, display, vertical, save);
 }
 
+// The cursor and selection are positions in mainprogram->inputtext: a selection left over from an earlier, longer text
+// would make the substr() calls on it throw
+static void clamp_text_cursor() {
+    const int len = (int)mainprogram->inputtext.length();
+    if (mainprogram->cursorpos0 > len) mainprogram->cursorpos0 = len;
+    if (mainprogram->cursorpos1 > len || mainprogram->cursorpos2 > len) {
+        mainprogram->cursorpos1 = -1;
+        mainprogram->cursorpos2 = -1;
+    }
+}
+
 void do_text_input(float x, float y, float sx, float sy, int mx, int my, float width, int smflag, PrefItem* item) {
     do_text_input(x, y, sx, sy, mx, my, width, smflag, item, false);
 }
@@ -7014,6 +7061,7 @@ void do_text_input(float x, float y, float sx, float sy, int mx, int my, float w
 		// handle display and mouse selection of keyboard input
 	bool bufb = mainprogram->frontbatch;
     mainprogram->tooltipmilli = 0.0f;
+    clamp_text_cursor();
 	float textw;
 	std::vector<float> textwvec;
 	std::vector<float> totvec = render_text_tracked(mainprogram->inputtext, nullptr, white, x, y, sx, sy, smflag, 0, 0, "true");
@@ -7357,6 +7405,14 @@ void render_scrolled_lines(const std::vector<std::string> &lines, Boxx *box, int
     }
 }
 
+// The end of the last paragraph above line lineIdx (of lineIdx == lines.size() for below the text), or -1
+static int paragraph_end_before(const std::vector<TextLine>& lines, int lineIdx) {
+    for (int k = lineIdx - 1; k >= 0; k--) {
+        if (lines[k].endIdx > lines[k].startIdx) return lines[k].endIdx;
+    }
+    return -1;
+}
+
 std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx, float sy, int mx, int my, float width, float lineHeight, int maxLines, int smflag, PrefItem* item, int *scroll) {
     return do_text_input_multiple_lines(x, y, sx, sy, mx, my, width, lineHeight, maxLines, smflag, item, false, scroll);
 }
@@ -7366,6 +7422,7 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
     bool budm = mainprogram->directmode;
 
     mainprogram->tooltipmilli = 0.0f;
+    clamp_text_cursor();
 
     // Word-wrap text into lines
     std::vector<TextLine> lines = wrap_text_to_lines(mainprogram->inputtext, x, y, sx, sy, smflag, width);
@@ -7457,11 +7514,37 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
         multilineScrollOffset = 0;
     }
 
+    // Drag selection: the drag keeps going when the pointer leaves the text, and above or below it the view scrolls
+    const bool release = mainprogram->textdragrelease;
+    mainprogram->textdragrelease = false;
+    int hity = my;
+    if ((mainprogram->textdragging || release) && totalLines > 0) {
+        const int shown = std::min(visibleLines, totalLines - multilineScrollOffset);
+        auto line_screen_y = [&](int visIdx) {   // screen y of the middle of a shown line
+            float lineY = y - visIdx * glLineHeight;
+            return (mainprogram->yvtxtoscr(1.0f - (lineY - 0.005f)) +
+                    mainprogram->yvtxtoscr(1.0f - (lineY + (mainprogram->texth / 2.6f) / (2070.0f / glob->h)))) / 2.0f;
+        };
+        const float firsty = line_screen_y(0);
+        const float lasty = line_screen_y(shown - 1);
+        static Uint64 lastdragscroll = 0;
+        if (!release && maxLines > 0 && totalLines > maxLines && (my < firsty || my > lasty) &&
+            SDL_GetTicks() - lastdragscroll > 80) {
+            multilineScrollOffset = std::clamp(multilineScrollOffset + (my < firsty ? -1 : 1), 0, totalLines - maxLines);
+            lastdragscroll = SDL_GetTicks();
+        }
+        hity = (int)std::clamp((float)my, firsty, std::max(firsty, lasty));
+    }
+
     int firstVisibleLine = multilineScrollOffset;
     int lastVisibleLine = std::min(firstVisibleLine + visibleLines, totalLines);
 
     // Handle mouse clicks
-    if (mainprogram->leftmousedown || mainprogram->leftmouse || mainprogram->orderleftmousedown || mainprogram->orderleftmouse) {
+    // (textclickplace: the click that started this edit also puts the cursor where it landed)
+    const bool placeclick = mainprogram->textclickplace;
+    mainprogram->textclickplace = false;
+    const bool dragheld = mainprogram->textdragging && !release;
+    if (mainprogram->leftmousedown || mainprogram->leftmouse || mainprogram->orderleftmousedown || mainprogram->orderleftmouse || placeclick || dragheld || release) {
         bool found = false;
 
         // Check each visible line for click
@@ -7469,9 +7552,11 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
             int lineIdx = firstVisibleLine + visIdx;
             float lineY = y - visIdx * glLineHeight;  // Use visIdx for screen position
             float lineTop = mainprogram->yvtxtoscr(1.0f - (lineY - 0.005f));
-            float lineBottom = mainprogram->yvtxtoscr(1.0f - (lineY + (mainprogram->texth / 2.6f) / (2070.0f / glob->h)));
+            // (reaching up to the line above, so that a click between two lines doesn't miss both)
+            float lineBottom = mainprogram->yvtxtoscr(1.0f - (lineY + std::max((mainprogram->texth / 2.6f) / (2070.0f / glob->h),
+                                                                               glLineHeight - 0.005f)));
 
-            if (my < lineTop && my > lineBottom) {
+            if (hity <= lineTop && hity > lineBottom) {
                 // Click is on this line, find character position
                 const TextLine& line = lines[lineIdx];
                 std::string lineText = mainprogram->inputtext.substr(line.startIdx, line.endIdx - line.startIdx);
@@ -7489,14 +7574,30 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
                     if (j == (int)charWidths.size()) {
                         nextCharX = glob->w;
                     } else {
-                        nextCharX = mainprogram->xvtxtoscr(x + 1.0f + distin + charWidths[j] - corrx);
+                        // up to the middle of the next character, where the next position's range starts (no gaps
+                        // after a narrow character that follows a wide one)
+                        nextCharX = mainprogram->xvtxtoscr(x + 1.0f + distin + charWidths[j] / 2.0f);
                     }
 
                     if (mx >= (j == 0 ? 0 : charX) && mx < nextCharX) {
                         int absPos = line.startIdx + j;
                         found = true;
 
-                        if (mainprogram->leftmousedown || mainprogram->orderleftmousedown) {
+                        // a press on the text itself starts a drag (not one elsewhere on the same row)
+                        const float textleft = mainprogram->xvtxtoscr(x + 1.0f);
+                        if (mainprogram->leftmousedown && mx >= textleft - 10.0f && mx <= textleft + width + 10.0f) {
+                            if (!mainprogram->textdragging) {
+                                // a new press: whatever an earlier click or drag left behind is dropped
+                                mainprogram->cursorpos1 = -1;
+                                mainprogram->cursorpos2 = -1;
+                                mainprogram->cursortemp1 = -1;
+                                mainprogram->cursortemp2 = -1;
+                                mainprogram->cursorreset = true;
+                            }
+                            mainprogram->textdragging = true;
+                        }
+
+                        if (mainprogram->leftmousedown || mainprogram->orderleftmousedown || dragheld) {
                             if (!mainprogram->cursorreset) {
                                 if (mainprogram->cursorpos1 == -1) {
                                     mainprogram->cursorpos1 = absPos;
@@ -7518,7 +7619,7 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
                                 }
                             }
                         }
-                        if (mainprogram->leftmouse || mainprogram->orderleftmouse) {
+                        if (mainprogram->leftmouse || mainprogram->orderleftmouse || placeclick || release) {
                             mainprogram->cursorpos0 = absPos;
                             if (mainprogram->cursorreset) {
                                 mainprogram->cursorpos1 = -1;
@@ -7540,27 +7641,38 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
             }
         }
 
-        if (!found && (mainprogram->leftmouse || mainprogram->orderleftmouse)) {
-            // Clicked outside (on release) - cancel edit
-            if (mainprogram->renaming == EDIT_BINNAME) {
-                for (BinElement* elem : binsmain->currbin->elements) {
-                    if (elem->path != "") {
-                        elem->autosavejpegsaved = false;
-                    }
+        // a click on the empty space below the text puts the cursor at the end of the last paragraph.  (The click is
+        // not consumed: ending the edit on a click outside the box is done by the box's owner.)
+        if (!found && (mainprogram->leftmouse || mainprogram->orderleftmouse || placeclick) && lastVisibleLine > firstVisibleLine) {
+            const float textleft = mainprogram->xvtxtoscr(x + 1.0f);
+            const float lasty = y - (lastVisibleLine - firstVisibleLine - 1) * glLineHeight;
+            if (mx >= textleft - 10.0f && mx <= textleft + width + 10.0f &&
+                my >= mainprogram->yvtxtoscr(1.0f - (lasty - 0.005f))) {
+                const int before = paragraph_end_before(lines, lastVisibleLine);
+                if (before != -1) {
+                    mainprogram->cursorpos0 = before;
+                    mainprogram->cursorpos1 = -1;
+                    mainprogram->cursorpos2 = -1;
                 }
             }
-            mainmix->adaptnumparam = nullptr;
-            mainmix->adapttextparam = nullptr;
-            if (item) item->renaming = false;
-            if (mainmix->retargeting) {
-                mainmix->renaming = false;
-            }
-            mainprogram->renaming = EDIT_NONE;
-            end_input();
-            multilineScrollOffset = 0;  // Reset scroll on exit
         }
         mainprogram->recundo = false;
     }
+    // a selection of nothing is a cursor (a selection is drawn instead of the cursor, and this one is invisible)
+    if ((release || mainprogram->leftmouse || !mainprogram->leftmousedown) && !mainprogram->textdragging &&
+        mainprogram->cursorpos1 != -1 && mainprogram->cursorpos1 == mainprogram->cursorpos2) {
+        mainprogram->cursorpos1 = -1;
+        mainprogram->cursorpos2 = -1;
+    }
+    if (release) {
+        mainprogram->textdragging = false;
+        if (mainprogram->cursorpos1 == mainprogram->cursorpos2) {
+            mainprogram->cursorpos1 = -1;
+            mainprogram->cursorpos2 = -1;
+        }
+    }
+    // while dragging a selection, nothing the pointer passes over reacts to the held button
+    if (mainprogram->textdragging) mainprogram->leftmousedown = false;
 
     // Render text and cursor if still editing
     if (mainprogram->renaming != EDIT_NONE) {
@@ -7746,6 +7858,8 @@ void end_input() {
 	mainprogram->cursorpos1 = -1;
 	mainprogram->cursorpos2 = -1;
 	mainprogram->cursorpixels = -1;
+	mainprogram->textdragging = false;
+	mainprogram->textdragrelease = false;
 
 	// Free the textures render_text() cached for every string rendered during this edit
 	// session (do_text_input()/do_text_input_multiple_lines(), via render_text_tracked()) -
@@ -7792,9 +7906,35 @@ static std::chrono::high_resolution_clock::time_point g_mainLoopBeginTime;
 // roughly halving the achieved framerate.
 static bool g_suppressFrameDelay = false;
 
+// The optional AI install screen (set up by the main loop, which owns the installers).  Opened from the edit menu it
+// is drawn over the main window by the_loop(), while everything else keeps running underneath.
+static std::function<void()> aiInstallScreen;
+static bool aiInstallInProgram = false;
+
 void the_loop() {
     // Frame start time for training mode fps cap
     auto frameStart = std::chrono::high_resolution_clock::now();
+
+    // while the AI install screen covers the main window, the mouse belongs to it: hide it from everything else
+    const bool aiblock = mainprogram->displayplugins && mainprogram->infostr == "" &&
+                         SDL_GetMouseFocus() == mainprogram->mainwindow;
+    const int aimx = mainprogram->mx;
+    const int aimy = mainprogram->my;
+    const bool aileftmouse = mainprogram->leftmouse;
+    const bool aileftmousedown = mainprogram->leftmousedown;
+    const float aimousewheel = mainprogram->mousewheel;
+    if (aiblock) {
+        mainprogram->mx = -1;
+        mainprogram->my = 100;
+        mainprogram->leftmouse = false;
+        mainprogram->leftmousedown = false;
+        mainprogram->doubleleftmouse = false;
+        mainprogram->rightmouse = false;
+        mainprogram->middlemouse = false;
+        mainprogram->middlemousedown = false;
+        mainprogram->menuactivation = false;
+        mainprogram->mousewheel = 0.0f;
+    }
 
     // ComfyUI throttle: if fps was below target last frame and generation is running,
     // suspend the ComfyUI process now so our OpenGL render gets exclusive GPU access.
@@ -8100,7 +8240,8 @@ void the_loop() {
         mainprogram->lmover = true;
         mainprogram->fsmouse = true;
         mainprogram->leftmouse = false;
-    } else if (mainprogram->doubleleftmouse && mainmix->adaptparam) {
+    } else if (mainprogram->doubleleftmouse && (mainmix->adaptparam || mainmix->scrollon)) {
+        // (the same goes for the layer stack scrollbar: without this a doubleclick leaves it dragging)
         // the second click of a doubleclick can itself get promoted to a real
         // adaptparam drag if a motion event lands between its own down and up
         // (routine jitter with real mouse hardware). A doubleclick-up sets
@@ -8279,7 +8420,7 @@ void the_loop() {
                 float totalw = std::accumulate(wvec.begin(), wvec.end(), 0.0f);
                 render_text(s, white, cfbox->vtxcoords->x1 - 0.015f - totalw, cfbox->vtxcoords->y1 + 0.02f, 0.0006f, 0.001f);
             } else {
-                render_text(s, white, 0.92f, 0.37f, 0.0006f, 0.001f);
+                render_text(s, white, 0.91f, 0.37f, 0.0006f, 0.001f);
             }
         }
         mainmix->fpscount++;
@@ -10983,8 +11124,13 @@ void the_loop() {
 
             // empty autosave temp dir
             std::filesystem::path path_to_rem(mainprogram->project->autosavedir + "temp");
-            for (std::filesystem::directory_iterator end_dir_it, it(path_to_rem); it != end_dir_it; ++it) {
-                safe_remove_all(it->path());
+            // (the temp dir may not exist: the iterator would throw)
+            std::error_code tmpec;
+            if (std::filesystem::is_directory(path_to_rem, tmpec)) {
+                std::filesystem::directory_iterator end_dir_it, it(path_to_rem, tmpec);
+                for (; !tmpec && it != end_dir_it; it.increment(tmpec)) {
+                    safe_remove_all(it->path());
+                }
             }
 
             //save midi map
@@ -11520,6 +11666,31 @@ void the_loop() {
     }
 
 
+    if (mainprogram->displayplugins && aiInstallScreen) {
+        if (aiblock) {
+            mainprogram->mx = aimx;
+            mainprogram->my = aimy;
+            mainprogram->leftmouse = aileftmouse;
+            mainprogram->leftmousedown = aileftmousedown;
+            mainprogram->mousewheel = aimousewheel;
+            mainprogram->menuondisplay = false;
+        }
+        // drawn like before the main loop started: everything goes straight to the screen
+        const bool startloop = mainprogram->startloop;
+        mainprogram->startloop = false;
+        aiInstallInProgram = true;
+        glClearColor(0.2f, 0.2f, 0.2f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        aiInstallScreen();
+        aiInstallInProgram = false;
+        mainprogram->startloop = startloop;
+        // an unusable existing ComfyUI is reported in the info dialog
+        if (mainprogram->infostr == "") {
+            std::string comfyRejection = ComfyUILocation::takeRejection();
+            if (!comfyRejection.empty()) mainprogram->infostr = comfyRejection;
+        }
+    }
+
     //glFinish();
 #ifdef LINUX
     // On Linux, SDL_GL_SwapWindow doesn't block waiting for GPU work to complete
@@ -11779,6 +11950,7 @@ void pumpFrameDuringMenuTracking() {
 
     g_suppressFrameDelay = true;
     the_loop();
+    rec_frames();
     g_suppressFrameDelay = false;
 }
 } // namespace EWOCMenuActions
@@ -13904,11 +14076,6 @@ int main(int argc, char* argv[]) {
     // The Licon MSR node pack and LoRA are shared by all three LTX variants, so finishing any one
     // install can complete the update for the others too - re-check all three together.
     auto refreshLtxInstallState = [&]() {
-        // called every frame once an LTX installer has finished - don't rescan the disk each time
-        static std::chrono::steady_clock::time_point lastRefresh;
-        auto now = std::chrono::steady_clock::now();
-        if (now - lastRefresh < std::chrono::seconds(1)) return;
-        lastRefresh = now;
         std::string ltxDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
         isltxbf16installed = ComfyUIInstaller::isLtxBF16Installed(ltxDir);
         isltxnvfp4installed = ComfyUIInstaller::isLtxNVFP4Installed(ltxDir);
@@ -13938,8 +14105,6 @@ int main(int argc, char* argv[]) {
         }
     }
 #endif
-
-    mainprogram->io = new boost::asio::io_context();
 
 #ifndef MACOS
     // mainwindow was created hidden (see its SDL_CreateWindow); show it first, so it covers the splash without a gap
@@ -13975,8 +14140,6 @@ int main(int argc, char* argv[]) {
 
 
     while (!quit) {
-
-        mainprogram->io->poll();
 
         // Copy file dialog results with mutex protection
         std::string localPath;
@@ -14220,17 +14383,7 @@ int main(int argc, char* argv[]) {
                 switch (mainvideogenroom->menuboxnr) {
                     case 0:
                         mainvideogenroom->inputImagePath = localPath;
-                        if (isimage(localPath)) {
-                            Layer *lay = new Layer(true);
-                            get_imagetex(lay, localPath);
-                            mainvideogenroom->inputImageTex = mainprogram->get_tex(lay);
-                        }
-                        else if (isvideo(localPath)) {
-                            Layer *lay = new Layer(true);
-                            get_videotex(lay, localPath);
-                            lay->initialize(lay->decresult->width, lay->decresult->height);
-                            mainvideogenroom->inputImageTex = mainprogram->get_tex(lay);
-                        }
+                        mainvideogenroom->loadFirstFramePreview(localPath, mainvideogenroom->inputImageTex);
                         mainvideogenroom->syncEditImageDimensionsFromInput();
                         break;
                     case 1:
@@ -14259,42 +14412,30 @@ int main(int argc, char* argv[]) {
                     case 33:
                     case 34:
                     case 35: {
-                        if (isimage(localPath)) {
-                            int w, h;
-                            auto imgData = ImageLoader::loadImageRGBA(localPath, &w, &h);
-                            if (!imgData.empty()) {
-                                GLuint* texPtr = nullptr;
-                                std::string* pathPtr = nullptr;
-                                switch (mainvideogenroom->menuboxnr) {
-                                    case 10: texPtr = &mainvideogenroom->style1ImageTex;  pathPtr = &mainvideogenroom->style1ImagePath;  break;
-                                    case 11: texPtr = &mainvideogenroom->style2ImageTex;  pathPtr = &mainvideogenroom->style2ImagePath;  break;
-                                    case 12: texPtr = &mainvideogenroom->style3ImageTex;  pathPtr = &mainvideogenroom->style3ImagePath;  break;
-                                    case 13: texPtr = &mainvideogenroom->style4ImageTex;  pathPtr = &mainvideogenroom->style4ImagePath;  break;
-                                    case 30: texPtr = &mainvideogenroom->style5ImageTex;  pathPtr = &mainvideogenroom->style5ImagePath;  break;
-                                    case 31: texPtr = &mainvideogenroom->style6ImageTex;  pathPtr = &mainvideogenroom->style6ImagePath;  break;
-                                    case 32: texPtr = &mainvideogenroom->style7ImageTex;  pathPtr = &mainvideogenroom->style7ImagePath;  break;
-                                    case 33: texPtr = &mainvideogenroom->style8ImageTex;  pathPtr = &mainvideogenroom->style8ImagePath;  break;
-                                    case 34: texPtr = &mainvideogenroom->style9ImageTex;  pathPtr = &mainvideogenroom->style9ImagePath;  break;
-                                    default: texPtr = &mainvideogenroom->style10ImageTex; pathPtr = &mainvideogenroom->style10ImagePath; break;
-                                }
-                                *pathPtr = localPath;
-                                if (*texPtr == (GLuint)-1) glGenTextures(1, texPtr);
-                                glBindTexture(GL_TEXTURE_2D, *texPtr);
-                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                                glBindTexture(GL_TEXTURE_2D, 0);
-                                mainprogram->texsizemap[*texPtr] = {w, h};
+                        if (isimage(localPath) || isvideo(localPath)) {
+                            GLuint* texPtr = nullptr;
+                            std::string* pathPtr = nullptr;
+                            switch (mainvideogenroom->menuboxnr) {
+                                case 10: texPtr = &mainvideogenroom->style1ImageTex;  pathPtr = &mainvideogenroom->style1ImagePath;  break;
+                                case 11: texPtr = &mainvideogenroom->style2ImageTex;  pathPtr = &mainvideogenroom->style2ImagePath;  break;
+                                case 12: texPtr = &mainvideogenroom->style3ImageTex;  pathPtr = &mainvideogenroom->style3ImagePath;  break;
+                                case 13: texPtr = &mainvideogenroom->style4ImageTex;  pathPtr = &mainvideogenroom->style4ImagePath;  break;
+                                case 30: texPtr = &mainvideogenroom->style5ImageTex;  pathPtr = &mainvideogenroom->style5ImagePath;  break;
+                                case 31: texPtr = &mainvideogenroom->style6ImageTex;  pathPtr = &mainvideogenroom->style6ImagePath;  break;
+                                case 32: texPtr = &mainvideogenroom->style7ImageTex;  pathPtr = &mainvideogenroom->style7ImagePath;  break;
+                                case 33: texPtr = &mainvideogenroom->style8ImageTex;  pathPtr = &mainvideogenroom->style8ImagePath;  break;
+                                case 34: texPtr = &mainvideogenroom->style9ImageTex;  pathPtr = &mainvideogenroom->style9ImagePath;  break;
+                                default: texPtr = &mainvideogenroom->style10ImageTex; pathPtr = &mainvideogenroom->style10ImagePath; break;
                             }
+                            *pathPtr = localPath;
+                            mainvideogenroom->loadFirstFramePreview(localPath, *texPtr);
                         }
                         break;
                     }
                     case 14:
-                        mainvideogenroom->lastFrameImagePath = localPath;
-                        if (isimage(localPath)) {
-                            Layer *lay = new Layer(true);
-                            get_imagetex(lay, localPath);
-                            mainvideogenroom->lastFrameImageTex = mainprogram->get_tex(lay);
+                        if (isimage(localPath) || isvideo(localPath)) {
+                            mainvideogenroom->lastFrameImagePath = localPath;
+                            mainvideogenroom->loadFirstFramePreview(localPath, mainvideogenroom->lastFrameImageTex);
                         }
                         break;
                     case 20:
@@ -14361,23 +14502,9 @@ int main(int argc, char* argv[]) {
                         break;
                     }
                     case 28:
-                        if (isimage(localPath)) {
-                            int w, h;
-                            auto imgData = ImageLoader::loadImageRGBA(localPath, &w, &h);
-                            if (!imgData.empty()) {
-                                mainvideogenroom->contentImagePath = localPath;
-                                if (mainvideogenroom->contentImageTex != (GLuint)-1) {
-                                    glDeleteTextures(1, &mainvideogenroom->contentImageTex);
-                                    mainvideogenroom->contentImageTex = (GLuint)-1;
-                                }
-                                glGenTextures(1, &mainvideogenroom->contentImageTex);
-                                glBindTexture(GL_TEXTURE_2D, mainvideogenroom->contentImageTex);
-                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, imgData.data());
-                                glBindTexture(GL_TEXTURE_2D, 0);
-                                mainprogram->texsizemap[mainvideogenroom->contentImageTex] = {w, h};
-                            }
+                        if (isimage(localPath) || isvideo(localPath)) {
+                            mainvideogenroom->contentImagePath = localPath;
+                            mainvideogenroom->loadFirstFramePreview(localPath, mainvideogenroom->contentImageTex);
                         }
                         break;
                 }
@@ -14505,6 +14632,7 @@ int main(int argc, char* argv[]) {
 
                 if (mainprogram->renaming != EDIT_NONE) {
                     std::string old = mainprogram->inputtext;
+                    clamp_text_cursor();
                     int c1 = mainprogram->cursorpos1;
                     int c2 = mainprogram->cursorpos2;
                     if (c2 < c1) {
@@ -14528,6 +14656,17 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 if (e.type == SDL_EVENT_KEY_DOWN) {
+                    //Handle select all
+                    if (e.key.key == SDLK_A && SDL_GetModState() & EWOC_KMOD_CTRL_OR_CMD &&
+                        !mainprogram->inputtext.empty()) {
+                        mainprogram->cursorpos1 = 0;
+                        mainprogram->cursorpos2 = mainprogram->inputtext.length();
+                        mainprogram->cursorpos0 = mainprogram->inputtext.length();
+                        // the next click drops the selection (instead of extending it)
+                        mainprogram->cursorreset = true;
+                        mainprogram->cursortemp1 = -1;
+                        mainprogram->cursortemp2 = -1;
+                    }
                     //Handle cursor left/right
                     if (e.key.key == SDLK_LEFT && mainprogram->cursorpos0 > 0) {
                         mainprogram->cursorpos0--;
@@ -15203,7 +15342,11 @@ int main(int argc, char* argv[]) {
                     mainprogram->leftupevent = true;
                     mainprogram->leftupx = mainprogram->mx;
                     mainprogram->leftupy = mainprogram->my;
-                    if (e.button.clicks == 2 && !mainprogram->nodouble) {
+                    if (mainprogram->textdragging) {
+                        // end of a text selection drag: not a click for anything else
+                        mainprogram->textdragrelease = true;
+                    }
+                    else if (e.button.clicks == 2 && !mainprogram->nodouble) {
                         mainprogram->doubleleftmouse = true;
                         mainprogram->recundo = false;
                     }
@@ -15255,10 +15398,68 @@ int main(int argc, char* argv[]) {
 
         mainprogram->currprojdir = mainprogram->projdir;
 
-        if (!mainprogram->startloop) {
-        
-            if (mainprogram->displayplugins)
-            {
+        // AI module installs run on their own threads, whether or not the install screen is shown: finish them off here
+        {
+            bool done = false;
+            auto finished = [&done](bool &installing, auto *installer) {
+                if (!installing || !installer || installer->isInstalling()) return false;
+                installing = false;
+                done = true;
+                return true;
+            };
+            auto failed = [](const std::string &status) {
+                std::lock_guard<std::mutex> lock(mainprogram->installstatusMutex);
+                return (bool)caseInsensitiveSubstringSearch(status, "failed");
+            };
+            finished(RNinstalling, RNinstaller);
+            finished(FSinstalling, FSinstaller);
+            finished(SAMinstalling, SAMinstaller);
+            finished(LTXBF16installing, LTXBF16installer);
+            finished(LTXNVFP4installing, LTXNVFP4installer);
+            finished(LTXGGUFinstalling, LTXGGUFinstaller);
+            // (a failed installer is kept: the screen shows its status)
+            if (finished(REinstalling, REinstaller) && !failed(mainprogram->REinstallstatus)) {
+                delete REinstaller;
+                REinstaller = nullptr;
+            }
+            if (finished(EDVRinstalling, EDVRinstaller) && !failed(mainprogram->EDVRinstallstatus)) {
+                delete EDVRinstaller;
+                EDVRinstaller = nullptr;
+            }
+            if (finished(FVSRinstalling, FVSRinstaller) && !failed(mainprogram->FVSRinstallstatus)) {
+                delete FVSRinstaller;
+                FVSRinstaller = nullptr;
+            }
+            mainprogram->aiinstalling = RNinstalling || REinstalling || EDVRinstalling || FVSRinstalling || FSinstalling ||
+                    SAMinstalling || LTXBF16installing || LTXNVFP4installing || LTXGGUFinstalling;
+            if (done) {
+                // (modules that are still downloading keep reading as not installed)
+                const std::string upscaleDir = mainprogram->programData + "/EWOCvj2/models/upscale";
+                const std::string comfyDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
+                isreconetinstalled = !RNinstalling && ReCoNetInstaller::isFullyInstalled();
+                isrealesrganinstalled = !REinstalling && RealESRGANInstaller::isAllModelsInstalled(upscaleDir);
+                isedvrinstalled = !EDVRinstalling && VideoUpscalingInstaller::isEDVRInstalled(upscaleDir);
+                isflashvsrinstalled = !FVSRinstalling && VideoUpscalingInstaller::isFlashVSRInstalled(upscaleDir);
+                isfluxinstalled = !FSinstalling && ComfyUIInstaller::isFluxKleinInstalled(comfyDir);
+                issaminstalled = !SAMinstalling && SAMInstaller::isSAMInstalled(comfyDir);
+                refreshLtxInstallState();
+                if (LTXBF16installing) isltxbf16installed = false;
+                if (LTXNVFP4installing) isltxnvfp4installed = false;
+                if (LTXGGUFinstalling) isltxgguf_installed = false;
+
+                mainstyleroom->reconetInstalled = isreconetinstalled;
+                mainvideogenroom->fluxinstalled = isfluxinstalled;
+                mainvideogenroom->ltxBF16Installed = isltxbf16installed;
+                mainvideogenroom->ltxNVFP4Installed = isltxnvfp4installed;
+                mainvideogenroom->ltxGGUFInstalled = isltxgguf_installed;
+                mainsegmentationroom->samInstalled = issaminstalled;
+                mainvideogenroom->rebuildBackendOptions();
+                mainprogram->define_menus();
+            }
+        }
+
+        // the optional AI install screen: shown at startup, and by the_loop() when opened from the edit menu
+        aiInstallScreen = [&]() {
                 // while the info dialog is up, clicks belong to it, not to the install boxes
                 if (mainprogram->infostr != "") {
                     mainprogram->orderleftmouse = mainprogram->leftmouse;
@@ -15364,13 +15565,6 @@ int main(int argc, char* argv[]) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f,
                                         0.00120f);
                             count += 2;
-                            RNinstalling = false;
-                        }
-                        else {
-                            RNinstalling = false;
-                            installDir = ReCoNetInstaller::getDefaultPythonDir();
-                            // (the trainer was already initialized as the install's last step, on its thread)
-                            isreconetinstalled = ReCoNetInstaller::isFullyInstalled();
                         }
                     }
 
@@ -15420,15 +15614,6 @@ int main(int argc, char* argv[]) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f,
                                         0.00120f);
                             count += 2;
-                            REinstalling = false;
-                        }
-                        else {
-                            REinstalling = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/models/upscale";
-                            isrealesrganinstalled = RealESRGANInstaller::isAllModelsInstalled(installDir);
-                            mainprogram->define_menus();
-                            delete REinstaller;
-                            REinstaller = nullptr;
                         }
                     }
 
@@ -15486,15 +15671,6 @@ int main(int argc, char* argv[]) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f,
                                         0.00120f);
                             count += 2;
-                            EDVRinstalling = false;
-                        }
-                        else {
-                            EDVRinstalling = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/models/upscale";
-                            isedvrinstalled = VideoUpscalingInstaller::isEDVRInstalled(installDir);
-                            mainprogram->define_menus();
-                            delete EDVRinstaller;
-                            EDVRinstaller = nullptr;
                         }
                     }
 
@@ -15552,15 +15728,6 @@ int main(int argc, char* argv[]) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f,
                                         0.00120f);
                             count += 2;
-                            FVSRinstalling = false;
-                        }
-                        else {
-                            FVSRinstalling = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/models/upscale";
-                            isflashvsrinstalled = VideoUpscalingInstaller::isFlashVSRInstalled(installDir);
-                            mainprogram->define_menus();
-                            delete FVSRinstaller;
-                            FVSRinstaller = nullptr;
                         }
                     }
 
@@ -15621,12 +15788,6 @@ int main(int argc, char* argv[]) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f,
                                         0.00120f);
                             count += 2;
-                            FSinstalling = false;
-                        }
-                        else {
-                            FSinstalling = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
-                            isfluxinstalled = ComfyUIInstaller::isFluxKleinInstalled(installDir);
                         }
                     }
 
@@ -15788,11 +15949,6 @@ int main(int argc, char* argv[]) {
                         } else if (caseInsensitiveSubstringSearch(statusCopy, "failed")) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f, 0.00120f);
                             count += 2;
-                            LTXBF16installing = false;
-                        } else {
-                            LTXBF16installing = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
-                            refreshLtxInstallState();
                         }
                     }
 
@@ -15864,11 +16020,6 @@ int main(int argc, char* argv[]) {
                         } else if (caseInsensitiveSubstringSearch(statusCopy, "failed")) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f, 0.00120f);
                             count += 2;
-                            LTXNVFP4installing = false;
-                        } else {
-                            LTXNVFP4installing = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
-                            refreshLtxInstallState();
                         }
                     }
 
@@ -15931,11 +16082,6 @@ int main(int argc, char* argv[]) {
                         } else if (caseInsensitiveSubstringSearch(statusCopy, "failed")) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f, 0.00120f);
                             count += 2;
-                            LTXGGUFinstalling = false;
-                        } else {
-                            LTXGGUFinstalling = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
-                            refreshLtxInstallState();
                         }
                     }
 
@@ -15990,12 +16136,6 @@ int main(int argc, char* argv[]) {
                             render_text(statusCopy, red, plugx + dist1, plugy - (0.05f * count), 0.00072f,
                                         0.00120f);
                             count += 2;
-                            SAMinstalling = false;
-                        }
-                        else {
-                            SAMinstalling = false;
-                            installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
-                            issaminstalled = SAMInstaller::isSAMInstalled(installDir);
                         }
                     }
 
@@ -16014,12 +16154,27 @@ int main(int argc, char* argv[]) {
                             *mainprogram->aiinstallscrollup, *mainprogram->aiinstallscrolldown,
                             numlines, mainprogram->aiinstallscroll, 34);
 
-                    // allow exiting with x icon during project setup
+                    // closing the screen leaves running installs running
+                    auto closeScreen = [&]() {
+                        if (mainprogram->enteringLtxHFToken) {
+                            if (mainprogram->renaming == EDIT_STRING) {
+                                mainprogram->ltxHFToken = mainprogram->inputtext;
+                                end_input();
+                            }
+                            mainprogram->enteringLtxHFToken = false;
+                        }
+                        mainprogram->displayplugins = 0;
+                    };
+
+                    // allow exiting with x icon during project setup (in the running program: closes this screen)
                     draw_box(nullptr, deepred, 1.0f - 0.05f, 1.0f - 0.075f, 0.05f, 0.075f, -1);
                     render_text("x", white, 0.966f, 1.019f - 0.075f, 0.0012f, 0.002f);
                     if (mainprogram->my <= mainprogram->yvtxtoscr(0.075f) &&
                         mainprogram->mx > glob->w - mainprogram->xvtxtoscr(0.05f)) {
-                        if (mainprogram->leftmouse) {
+                        if (mainprogram->leftmouse && aiInstallInProgram) {
+                            closeScreen();
+                        }
+                        else if (mainprogram->leftmouse) {
                             printf("stopped\n");
 
                             // Clean up UPnP port mapping before exit (thread-safe)
@@ -16042,34 +16197,30 @@ int main(int argc, char* argv[]) {
                         }
                         }
 
-                    if (!RNinstalling && !REinstalling && !EDVRinstalling && !FVSRinstalling && !FSinstalling && !SAMinstalling &&
-                        !LTXBF16installing && !LTXNVFP4installing && !LTXGGUFinstalling) {
-                        box.vtxcoords->x1 = 0.8f;
-                        box.vtxcoords->y1 = -1.0f;
-                        box.vtxcoords->w = 0.2f;
-                        box.vtxcoords->h = 0.1f;
-                        box.upvtxtoscr();
-                        draw_box(white, black, &box, -1);
-                        if (box.in()) {
-                            draw_box(white, lightblue, &box, -1);
-                            if (mainprogram->leftmouse) {
-                                mainprogram->displayplugins = 0;
-                                installDir = ReCoNetInstaller::getDefaultPythonDir();
-                                mainstyleroom->reconetInstalled = ReCoNetInstaller::isFullyInstalled();
-                                installDir = mainprogram->programData + "/EWOCvj2/ComfyUI";
-                                mainvideogenroom->fluxinstalled = ComfyUIInstaller::isFluxKleinInstalled(installDir);
-                                mainvideogenroom->ltxBF16Installed = ComfyUIInstaller::isLtxBF16Installed(installDir);
-                                mainvideogenroom->ltxNVFP4Installed = ComfyUIInstaller::isLtxNVFP4Installed(installDir);
-                                mainvideogenroom->ltxGGUFInstalled = ComfyUIInstaller::isLtxGGUFInstalled(installDir);
-                                mainsegmentationroom->samInstalled = SAMInstaller::isSAMInstalled(installDir);
-                                mainvideogenroom->rebuildBackendOptions();
-                            }
+                    box.vtxcoords->x1 = 0.8f;
+                    box.vtxcoords->y1 = -1.0f;
+                    box.vtxcoords->w = 0.2f;
+                    box.vtxcoords->h = 0.1f;
+                    box.upvtxtoscr();
+                    draw_box(white, black, &box, -1);
+                    if (box.in()) {
+                        draw_box(white, lightblue, &box, -1);
+                        if (mainprogram->leftmouse) {
+                            closeScreen();
                         }
-                        render_text("CONTINUE", white, 0.85f, -0.97f, 0.00072f, 0.00120f);
-                        }
+                    }
+                    render_text("CONTINUE", white, 0.85f, -0.97f, 0.00072f, 0.00120f);
 
                     mainprogram->leftmouse = false;
+                }
+        };
 
+        if (!mainprogram->startloop) {
+
+            if (mainprogram->displayplugins)
+            {
+                    aiInstallScreen();
+                {
                     SDL_GL_SwapWindow(mainprogram->mainwindow);
 
                     // An existing ComfyUI was found but can't be used (too old, or no python
@@ -16378,6 +16529,7 @@ int main(int argc, char* argv[]) {
 
 
             the_loop();  // main loop
+            rec_frames();
 
 
 
