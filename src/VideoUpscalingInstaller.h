@@ -8,7 +8,7 @@
  * - FlashVSR tiny models (from Hugging Face) for ULTRA quality mode
  * - Python dependencies (safetensors, einops, basicsr, etc.)
  *
- * Models are installed to C:/ProgramData/EWOCvj2/models/upscale
+ * Models are installed to %LOCALAPPDATA%/EWOCvj2/models/upscale
  * Sets EWOCVJ2_PYTHON environment variable to the Python executable path
  *
  * License: GPL3
@@ -96,7 +96,7 @@ struct VideoUpscalingModelFile {
  */
 struct VideoUpscalingInstallConfig {
     std::string pythonInstallDir = "";        // Python installation directory (default: C:\Python312)
-    std::string modelsDir = "";               // Models directory (e.g., C:/ProgramData/EWOCvj2/models/upscale)
+    std::string modelsDir = "";               // Models directory (e.g., %LOCALAPPDATA%/EWOCvj2/models/upscale)
     std::string tempDir = "";                 // Temporary download directory
     bool setSystemEnvVar = true;              // Set EWOCVJ2_PYTHON as system environment variable
     bool installCudaSupport = true;           // Install PyTorch with CUDA support
@@ -118,7 +118,7 @@ struct VideoUpscalingInstallConfig {
  * Usage:
  *   VideoUpscalingInstaller installer;
  *   VideoUpscalingInstallConfig config;
- *   config.modelsDir = "C:/ProgramData/EWOCvj2/models/upscale";
+ *   config.modelsDir = "C:/Users/<you>/AppData/Local/EWOCvj2/models/upscale";
  *
  *   installer.setProgressCallback([](const VideoUpscalingInstallProgress& p) {
  *       std::cout << p.status << " " << p.percentComplete << "%" << std::endl;
@@ -267,7 +267,7 @@ public:
 
     /**
      * Get default models directory
-     * Returns: C:/ProgramData/EWOCvj2/models/upscale on Windows
+     * Returns: %LOCALAPPDATA%/EWOCvj2/models/upscale on Windows
      */
     static std::string getDefaultModelsDir();
 

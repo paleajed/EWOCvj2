@@ -1112,7 +1112,8 @@ static bool hapEncodeVideo(const std::string& inputPath,
  */
 static int extractVideoFrames(const std::string& videoPath,
                                const std::string& outputDir,
-                               int startIndex = 1) {
+                               int startIndex = 1,
+                               int maxFrames = -1) {
     std::cerr << "[Frame Extract] Extracting frames from: " << videoPath << std::endl;
 
     AVFormatContext* source = nullptr;
@@ -1177,6 +1178,8 @@ static int extractVideoFrames(const std::string& videoPath,
     // Encodes one already-decoded frame to a numbered PNG - shared by the main read loop below
     // and the decoder-flush pass after it (see that flush's own comment for why it's needed).
     auto encodeDecodedFrame = [&]() {
+        if (maxFrames >= 0 && frameCount >= maxFrames) return;  // only the first maxFrames frames wanted
+
         // Convert to RGB
         sws_scale(swsCtx, frame->data, frame->linesize, 0,
                   srcParams->height, rgbFrame->data, rgbFrame->linesize);
@@ -1210,6 +1213,7 @@ static int extractVideoFrames(const std::string& videoPath,
             }
         }
         av_packet_unref(pkt);
+        if (maxFrames >= 0 && frameCount >= maxFrames) break;
     }
 
     // Flush the DECODER - same missing-flush bug fixed in hapEncodeVideo() above (see that fix's
@@ -1319,6 +1323,15 @@ std::string VideoGenRoom::selectedFramePath(const GLuint& tex, const std::string
     return resolveImageInput(path);
 }
 
+int VideoGenRoom::extendableFrame() {
+    if (this->selectedPreset != PresetType::LTX_IMAGE_TO_VIDEO && this->selectedPreset != PresetType::LTX_FLF2V) return 0;
+    if (this->inputImagePath.empty() || isimage(this->inputImagePath) || !isvideo(this->inputImagePath)) return 0;
+    std::lock_guard<std::mutex> lock(this->frameselmutex);
+    auto it = this->framesel.find(&this->inputImageTex);
+    if (it == this->framesel.end() || it->second.png.empty()) return 0;  // empty png: still being dragged
+    return std::max(it->second.frame, 0);
+}
+
 void VideoGenRoom::handleFrameLoop(Boxx* box, GLuint& tex, const std::string& path) {
     // vertical loopbox to the right of an image box that holds a video
     if (path.empty() || isimage(path) || !isvideo(path)) return;
@@ -1370,6 +1383,17 @@ void VideoGenRoom::updateFrameDrag() {
     if (frame != this->framenr) {
         this->framenr = frame;
         seek_preview_layer(this->framelay, this->framevideotex, frame);
+        // The frame count can overestimate the real one by a frame or so: decoding past the end fails and the
+        // decoder wraps around to the first frame. Step back to the last frame that really decodes.
+        int actual = frame;
+        for (int tries = 0; tries < 8 && actual > 0 && (int)this->framelay->frame != actual; tries++) {
+            actual--;
+            seek_preview_layer(this->framelay, this->framevideotex, actual);
+        }
+        {
+            std::lock_guard<std::mutex> lock(this->frameselmutex);
+            this->framesel[this->frameboxtex].frame = actual;
+        }
         // the thumbnail in the box becomes the frame shown
         int w, h;
         {
@@ -1472,6 +1496,110 @@ static bool renumberFrames(const std::string& srcDir, const std::string& destDir
                                    std::filesystem::copy_options::overwrite_existing);
     }
 
+    return true;
+}
+
+// Per-channel (R,G,B) mean and standard deviation of an RGBA image, sampled on a sparse pixel grid
+static void imageChannelStats(const std::vector<uint8_t>& px, int w, int h, double mean[3], double sd[3]) {
+    double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
+    double n = 0;
+    for (int y = 0; y < h; y += 2) {
+        for (int x = 0; x < w; x += 2) {
+            const uint8_t* p = &px[((size_t)y * w + x) * 4];
+            for (int c = 0; c < 3; c++) {
+                sum[c] += p[c];
+                sum2[c] += (double)p[c] * p[c];
+            }
+            n++;
+        }
+    }
+    for (int c = 0; c < 3; c++) {
+        mean[c] = n > 0 ? sum[c] / n : 0.0;
+        sd[c] = n > 0 ? std::sqrt(std::max(sum2[c] / n - mean[c] * mean[c], 0.0)) : 0.0;
+    }
+}
+
+// Colour transform (out = in * gain + offset, per channel) that makes the image at genPath look like the image at
+// refPath: matches mean (brightness/exposure) and standard deviation (contrast/saturation spread) per channel.
+// Meant for two pictures of the same content. The gain is limited so a bad pair can't wreck the clip.
+// Returns false when either image can't be read.
+static bool computeColorMatch(const std::string& refPath, const std::string& genPath, float gain[3], float offset[3]) {
+    int rw = 0, rh = 0, gw = 0, gh = 0;
+    auto ref = ImageLoader::loadImageRGBA(refPath, &rw, &rh);
+    auto gen = ImageLoader::loadImageRGBA(genPath, &gw, &gh);
+    if (ref.empty() || gen.empty() || rw <= 0 || rh <= 0 || gw <= 0 || gh <= 0) return false;
+    double rm[3], rs[3], gm[3], gs[3];
+    imageChannelStats(ref, rw, rh, rm, rs);
+    imageChannelStats(gen, gw, gh, gm, gs);
+    for (int c = 0; c < 3; c++) {
+        double g = gs[c] > 1.0 ? rs[c] / gs[c] : 1.0;
+        g = std::min(std::max(g, 0.7), 1.4);
+        gain[c] = (float)g;
+        offset[c] = (float)(rm[c] - gm[c] * g);
+        std::cerr << "[VideoGenRoom] Extend colour match, channel " << c << ": gain " << gain[c]
+                  << " offset " << offset[c] << std::endl;
+    }
+    return true;
+}
+
+/**
+ * Like renumberFrames(), but every frame is scaled to targetW x targetH when it has another size,
+ * so frames from different sources can share one encode. When gain/offset are given, each frame's
+ * R,G,B is also transformed (out = in * gain + offset) - used to match the colours of a generated clip
+ * to the video it extends.
+ */
+static bool renumberFramesScaled(const std::string& srcDir, const std::string& destDir, int startIndex,
+                                 int targetW, int targetH, const float* gain = nullptr, const float* offset = nullptr) {
+    std::vector<std::string> framePaths;
+    for (const auto& entry : std::filesystem::directory_iterator(srcDir)) {
+        if (!entry.is_regular_file()) continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg") framePaths.push_back(entry.path().string());
+    }
+    std::sort(framePaths.begin(), framePaths.end());
+
+    SwsContext* swsCtx = nullptr;
+    int swsW = 0, swsH = 0;
+    std::vector<uint8_t> scaled((size_t)targetW * targetH * 4);
+    for (size_t i = 0; i < framePaths.size(); i++) {
+        char destFilename[256];
+        snprintf(destFilename, sizeof(destFilename), "%s/frame_%05d.png", destDir.c_str(), startIndex + (int)i);
+        int w = 0, h = 0;
+        auto pixels = ImageLoader::loadImageRGBA(framePaths[i], &w, &h);
+        if (pixels.empty() || w <= 0 || h <= 0) continue;
+        if (gain && offset) {
+            for (size_t p = 0; p + 3 < pixels.size(); p += 4) {
+                for (int c = 0; c < 3; c++) {
+                    float v = pixels[p + c] * gain[c] + offset[c];
+                    pixels[p + c] = (uint8_t)std::min(std::max(v + 0.5f, 0.0f), 255.0f);
+                }
+            }
+        }
+        if (w == targetW && h == targetH) {
+            if (gain && offset) {
+                ImageLoader::saveImagePNG(destFilename, pixels.data(), w, h, 4);
+            } else {
+                std::filesystem::copy_file(framePaths[i], destFilename, std::filesystem::copy_options::overwrite_existing);
+            }
+            continue;
+        }
+        if (!swsCtx || w != swsW || h != swsH) {
+            sws_freeContext(swsCtx);
+            swsCtx = sws_getContext(w, h, AV_PIX_FMT_RGBA, targetW, targetH, AV_PIX_FMT_RGBA,
+                                    SWS_BICUBIC, nullptr, nullptr, nullptr);
+            swsW = w;
+            swsH = h;
+            if (!swsCtx) return false;
+        }
+        const uint8_t* srcData[4] = { pixels.data(), nullptr, nullptr, nullptr };
+        int srcLinesize[4] = { w * 4, 0, 0, 0 };
+        uint8_t* dstData[4] = { scaled.data(), nullptr, nullptr, nullptr };
+        int dstLinesize[4] = { targetW * 4, 0, 0, 0 };
+        sws_scale(swsCtx, srcData, srcLinesize, 0, h, dstData, dstLinesize);
+        ImageLoader::saveImagePNG(destFilename, scaled.data(), targetW, targetH, 4);
+    }
+    sws_freeContext(swsCtx);
     return true;
 }
 
@@ -2110,6 +2238,15 @@ VideoGenRoom::VideoGenRoom() {
     this->clearPromptBox->vtxcoords->w = 0.10f;
     this->clearPromptBox->vtxcoords->h = this->enhanceBox->vtxcoords->h;
     this->clearPromptBox->upvtxtoscr();
+
+    // prompt history arrows - right of enhanceBox, same row (square, positioned every frame in handle())
+    this->promptPrevBox = new Boxx;
+    this->promptNextBox = new Boxx;
+    for (Boxx* b : {this->promptPrevBox, this->promptNextBox}) {
+        b->vtxcoords->y1 = this->enhanceBox->vtxcoords->y1;
+        b->vtxcoords->h = this->enhanceBox->vtxcoords->h;
+        b->vtxcoords->w = b->vtxcoords->h;
+    }
 
     // negative prompt box
     this->negpromptBox = new Boxx;
@@ -3073,6 +3210,29 @@ VideoGenRoom::VideoGenRoom() {
     this->appendToSource->box->tooltiptitle = "Append to source ";
     this->appendToSource->box->tooltip = "ON: Append new frames to input video. OFF: Create separate clip. ";
 
+    // Extend from input (LTX I2V / FLF2V with a video in the first frame box, on a frame other than the first)
+    this->extendFromInput = new Param;
+    this->extendFromInput->type = FF_TYPE_OPTION;
+    this->extendFromInput->name = "Extend from input";
+    this->extendFromInput->options.push_back("OFF");
+    this->extendFromInput->options.push_back("ON");
+    this->extendFromInput->value = 0;   // Default OFF
+    this->extendFromInput->deflt = 0;
+    this->extendFromInput->range[0] = 0;
+    this->extendFromInput->range[1] = 1;
+    this->extendFromInput->sliding = false;
+    this->extendFromInput->box->vtxcoords->x1 = paramx;
+    this->extendFromInput->box->vtxcoords->y1 = paramy - paramh * 12;
+    this->extendFromInput->box->vtxcoords->w = paramw;
+    this->extendFromInput->box->vtxcoords->h = 0.075f;
+    this->extendFromInput->box->upvtxtoscr();
+    this->extendFromInput->box->acolor[0] = 0.5f;
+    this->extendFromInput->box->acolor[1] = 0.3f;
+    this->extendFromInput->box->acolor[2] = 0.4f;
+    this->extendFromInput->box->acolor[3] = 1.0f;
+    this->extendFromInput->box->tooltiptitle = "Extend from input ";
+    this->extendFromInput->box->tooltip = "ON: the generated clip is glued onto the input video, which is kept up to (not including) the selected first frame. The result extends the input video. OFF: only the generated clip. ";
+
     // HAP output encoding (for VJ-optimized playback)
     this->hapOutput = new Param;
     this->hapOutput->type = FF_TYPE_OPTION;
@@ -3226,6 +3386,7 @@ VideoGenRoom::~VideoGenRoom() {
     if (this->loraContentStrength4) delete this->loraContentStrength4;
     if (this->frameMultiplier) delete this->frameMultiplier;
     if (this->hapOutput) delete this->hapOutput;
+    if (this->extendFromInput) delete this->extendFromInput;
 
     // Delete history items
     for (auto item : this->historyItems) {
@@ -3667,6 +3828,66 @@ void VideoGenRoom::handle() {
             }
         }
 
+        // prompt history arrows, right of ENHANCE: back to the previous prompt that was run as a generation, and forward
+        this->loadPromptHistory();
+        {
+            const int key = (int)this->selectedPreset;
+            const std::vector<PromptHistoryEntry>& hist = this->promptHistory[key];
+            const int histsize = (int)hist.size();
+            if (histsize > 0) {
+                auto posit = this->promptHistoryPos.find(key);
+                const int hpos = (posit == this->promptHistoryPos.end() || posit->second >= histsize) ? -1 : posit->second;
+                // targets: an entry's index, -1 for the head (the draft prompt), -2 for nowhere
+                // (when the prompt on screen is an edit of the entry it came from, that entry is the first one back:
+                // the edit is the draft, and is saved as such when going back)
+                bool edited = false;
+                if (hpos >= 0) {
+                    edited = (hist[hpos].prompt != this->promptstr);
+                    if (msrLayout) {
+                        for (int i = 0; i < 5 && !edited; i++) edited = (hist[hpos].msrDesc[i] != this->msrDescStr[i]);
+                    }
+                }
+                const int prevTarget = (hpos < 0) ? histsize - 1 : (edited ? hpos : (hpos > 0 ? hpos - 1 : -2));
+                int nextTarget = -2;
+                if (hpos >= 0) {
+                    if (hpos + 1 < histsize) nextTarget = hpos + 1;
+                    else if (!edited && this->promptDraft.count(key)) nextTarget = -1;
+                }
+
+                // squares: the same height as the ENHANCE box
+                const float sq = this->enhanceBox->vtxcoords->h;
+                const float sqw = sq * glob->h / glob->w;
+                this->promptPrevBox->vtxcoords->x1 = this->enhanceBox->vtxcoords->x1 + this->enhanceBox->vtxcoords->w + 0.02f;
+                this->promptNextBox->vtxcoords->x1 = this->promptPrevBox->vtxcoords->x1 + sqw + 0.01f;
+                for (Boxx* b : {this->promptPrevBox, this->promptNextBox}) {
+                    b->vtxcoords->y1 = this->enhanceBox->vtxcoords->y1;
+                    b->vtxcoords->h = sq;
+                    b->vtxcoords->w = sqw;
+                    b->upvtxtoscr();
+                }
+
+                auto arrowbox = [&](Boxx* box, int target, ORIENTATION orient, const std::string& title, const std::string& tip) {
+                    const bool enabled = (target != -2 && !enhanceBusy);
+                    draw_box(white, enabled ? darkgreen1 : darkgrey, box, -1);
+                    const float xs = box->vtxcoords->w * 0.4f;
+                    const float ys = box->vtxcoords->h * 0.5f;
+                    register_triangle_draw(enabled ? white : grey, enabled ? white : grey,
+                                           box->vtxcoords->x1 + (box->vtxcoords->w - xs) / 2.0f,
+                                           box->vtxcoords->y1 + (box->vtxcoords->h - ys) / 2.0f, xs, ys, orient, CLOSED);
+                    box->tooltiptitle = title;
+                    box->tooltip = tip;
+                    if (box->in() && mainprogram->leftmouse) {
+                        if (enabled) this->showPromptHistory(target);
+                        mainprogram->leftmouse = false;
+                    }
+                };
+                arrowbox(this->promptPrevBox, prevTarget, LEFT, "Previous prompt",
+                         "Earlier prompt that was run as a generation with this preset. ");
+                arrowbox(this->promptNextBox, nextTarget, RIGHT, "Next prompt",
+                         "Later prompt that was run as a generation with this preset. ");
+            }
+        }
+
         if (msrLayout) {
             // scene PROMPT + the five description boxes: edit handling and text drawing for all
             // six live in handleMsrPromptBoxes()
@@ -3708,6 +3929,12 @@ void VideoGenRoom::handle() {
             }
         }
         else {
+            if (this->promptRewrapMask & 1) {
+                // a prompt from the history
+                this->promptRewrapMask &= ~1;
+                this->promptlines = wrap_text_lines(this->promptstr, this->promptBox->vtxcoords->x1 + 0.025f, this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f, 0.00072f, 0.00120f, 0, mainprogram->xvtxtoscr(this->promptBox->vtxcoords->w - 0.05f));
+                this->promptScroll = 0;
+            }
             render_scrolled_lines(this->promptlines, this->promptBox, this->promptScroll, 10, this->promptBox->vtxcoords->x1 + 0.025f, this->promptBox->vtxcoords->y1 + this->promptBox->vtxcoords->h - 0.1f, 0.00072f, 0.00120f, 0.05f);
         }
 
@@ -5239,6 +5466,11 @@ void VideoGenRoom::handle() {
         this->appendToSource->handle();
     }
 
+    // Extend from input - LTX I2V/FLF2V, only when the first frame box holds a video on a frame other than the first
+    if (this->extendableFrame() > 0) {
+        this->extendFromInput->handle();
+    }
+
     // =====================
     // Draw Generate/Cancel Buttons
     // =====================
@@ -5459,6 +5691,9 @@ void VideoGenRoom::startGeneration() {
         }
     }
 
+    // the prompt of this generation goes in the prompt history
+    this->recordPromptHistory();
+
     // Reset state for startup
     this->progressState = GenerationProgress::State::CONNECTING;
     this->progressStatus = "Initializing...";
@@ -5476,6 +5711,11 @@ void VideoGenRoom::startGeneration() {
 // VIDEO_CONTINUATION state for frame concatenation (declared here for startupThreadFunc access)
 static std::string continuationSourceVideo = "";
 static bool continuationAppendToSource = false;
+
+// "Extend from input" (LTX I2V/FLF2V): input video and number of its leading frames to keep
+static std::string extendSourceVideo = "";
+static int extendKeepFrames = 0;
+static std::string extendRefFrame = "";   // the selected input frame (PNG), the colour reference for the generated clip
 
 bool VideoGenRoom::ensureComfyUIReady(std::function<void(const std::string&)> onStatus) {
     // Initialize ComfyUI manager if needed
@@ -5601,6 +5841,19 @@ void VideoGenRoom::startupThreadFunc() {
         continuationAppendToSource = false;
     }
 
+    // LTX I2V/FLF2V "Extend from input": remember the input video and how many of its frames precede the
+    // selected first frame, for gluing onto the generated output afterwards
+    int keepFrames = this->extendableFrame();
+    if (keepFrames > 0 && this->extendFromInput->value > 0.5f) {
+        extendSourceVideo = this->inputImagePath;
+        extendKeepFrames = keepFrames;
+        extendRefFrame = selectedFramePath(this->inputImageTex, this->inputImagePath);
+    } else {
+        extendSourceVideo = "";
+        extendKeepFrames = 0;
+        extendRefFrame = "";
+    }
+
     // Start the actual generation (this spawns ComfyUIManager's own thread)
     if (!this->comfyManager->startGeneration(params)) {
         this->progressStatus = "Failed to start generation";
@@ -5650,6 +5903,9 @@ void VideoGenRoom::startEnhance() {
     if (this->comfyManager->isGenerating() || this->startupInProgress.load()) return;
     if (this->enhancePending || this->comfyManager->getEnhanceStatus().running) return;
 
+    // the prompt as it was is kept in the prompt history, next to the enhanced one that comes out of this
+    this->recordPromptHistory();
+
     // Lock out prompt editing immediately - same "click outside the box" exit this codepath
     // uses elsewhere, just triggered programmatically instead of by a click.
     if (mainprogram->renaming == EDIT_PROMPT) {
@@ -5687,6 +5943,162 @@ void VideoGenRoom::enhanceStartupThreadFunc(std::string prompt) {
     // own EnhanceStatus reports done/failed.
 }
 
+static std::string prompt_history_path() {
+    return mainprogram->programData + "/EWOCvj2/genroom_prompts.json";
+}
+
+void VideoGenRoom::loadPromptHistory() {
+    if (this->promptHistoryLoaded) return;
+    this->promptHistoryLoaded = true;
+    try {
+        std::ifstream in(prompt_history_path(), std::ios::binary);
+        if (!in.is_open()) return;
+        nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+        if (j.is_discarded() || !j.contains("presets") || !j["presets"].is_object()) return;
+        auto readEntry = [](const nlohmann::json& je) {
+            PromptHistoryEntry entry;
+            entry.prompt = je.value("prompt", "");
+            if (je.contains("desc") && je["desc"].is_array()) {
+                for (size_t i = 0; i < 5 && i < je["desc"].size(); i++) {
+                    if (je["desc"][i].is_string()) entry.msrDesc[i] = je["desc"][i].get<std::string>();
+                }
+            }
+            return entry;
+        };
+        for (auto it = j["presets"].begin(); it != j["presets"].end(); ++it) {
+            if (!it.value().is_array()) continue;
+            std::vector<PromptHistoryEntry> entries;
+            for (const auto& je : it.value()) entries.push_back(readEntry(je));
+            this->promptHistory[std::stoi(it.key())] = entries;
+        }
+        if (j.contains("drafts") && j["drafts"].is_object()) {
+            for (auto it = j["drafts"].begin(); it != j["drafts"].end(); ++it) {
+                this->promptDraft[std::stoi(it.key())] = readEntry(it.value());
+            }
+        }
+    }
+    catch (...) {
+        // an unreadable file just means no history
+    }
+}
+
+void VideoGenRoom::savePromptHistory() {
+    try {
+        nlohmann::json j;
+        auto writeEntry = [](const PromptHistoryEntry& entry) {
+            nlohmann::json je;
+            je["prompt"] = entry.prompt;
+            je["desc"] = nlohmann::json::array();
+            for (int i = 0; i < 5; i++) je["desc"].push_back(entry.msrDesc[i]);
+            return je;
+        };
+        j["presets"] = nlohmann::json::object();
+        for (const auto& kv : this->promptHistory) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const PromptHistoryEntry& entry : kv.second) arr.push_back(writeEntry(entry));
+            j["presets"][std::to_string(kv.first)] = arr;
+        }
+        j["drafts"] = nlohmann::json::object();
+        for (const auto& kv : this->promptDraft) {
+            j["drafts"][std::to_string(kv.first)] = writeEntry(kv.second);
+        }
+        const std::string path = prompt_history_path();
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+        // (written beside it and moved in place: a crash halfway must not cost the whole history)
+        const std::string tmp = path + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out << j.dump(1, '\t', false, nlohmann::json::error_handler_t::replace);
+        }
+        std::filesystem::rename(tmp, path);
+    }
+    catch (...) {
+        std::cerr << "[VideoGenRoom] could not save the prompt history" << std::endl;
+    }
+}
+
+void VideoGenRoom::recordPromptHistory() {
+    if (this->selectedPreset == PresetType::FRAME_INTERPOLATION) return;
+    this->loadPromptHistory();
+
+    PromptHistoryEntry entry;
+    entry.prompt = this->promptstr;
+    const bool msr = ComfyUIManager::getPresetInfo(this->selectedPreset).supportsMsrImages;
+    if (msr) {
+        for (int i = 0; i < 5; i++) entry.msrDesc[i] = this->msrDescStr[i];
+    }
+    bool empty = entry.prompt.empty();
+    for (int i = 0; i < 5; i++) if (!entry.msrDesc[i].empty()) empty = false;
+    if (empty) return;
+
+    const int key = (int)this->selectedPreset;
+    std::vector<PromptHistoryEntry>& hist = this->promptHistory[key];
+    // the prompt is used up: no draft of it needed any more
+    const bool hadDraft = (this->promptDraft.erase(key) > 0);
+    // (a prompt that is in the batch already isn't new)
+    for (size_t i = 0; i < hist.size(); i++) {
+        bool same = (hist[i].prompt == entry.prompt);
+        for (int d = 0; d < 5 && same; d++) same = (hist[i].msrDesc[d] == entry.msrDesc[d]);
+        if (same) {
+            this->promptHistoryPos[key] = (int)i;
+            if (hadDraft) this->savePromptHistory();
+            return;
+        }
+    }
+    // new prompts go at the end of the batch, wherever in it the history was being browsed
+    hist.push_back(entry);
+    const size_t maxEntries = 1000;
+    if (hist.size() > maxEntries) hist.erase(hist.begin(), hist.begin() + (hist.size() - maxEntries));
+    this->promptHistoryPos[key] = (int)hist.size() - 1;
+    this->savePromptHistory();
+}
+
+void VideoGenRoom::showPromptHistory(int pos) {
+    const int key = (int)this->selectedPreset;
+    const std::vector<PromptHistoryEntry>& hist = this->promptHistory[key];
+    // pos: an entry's index, or -1 for the head (the draft)
+    if (pos >= (int)hist.size() || (pos < 0 && !this->promptDraft.count(key))) return;
+
+    // a prompt being edited makes way for the one from the history
+    if (mainprogram->renaming == EDIT_PROMPT || mainprogram->renaming == EDIT_MSRDESC) {
+        mainprogram->renaming = EDIT_NONE;
+        end_input();
+        this->msrEditIdx = -1;
+    }
+    const bool msr = ComfyUIManager::getPresetInfo(this->selectedPreset).supportsMsrImages;
+
+    // what is on screen now is the current edit session, unless it is just an entry from the batch: keep it
+    {
+        PromptHistoryEntry live;
+        live.prompt = this->promptstr;
+        if (msr) for (int i = 0; i < 5; i++) live.msrDesc[i] = this->msrDescStr[i];
+        auto posit = this->promptHistoryPos.find(key);
+        const int curpos = (posit == this->promptHistoryPos.end() || posit->second >= (int)hist.size()) ? -1 : posit->second;
+        bool isentry = false;
+        if (curpos >= 0) {
+            isentry = (hist[curpos].prompt == live.prompt);
+            for (int i = 0; i < 5 && isentry; i++) isentry = (hist[curpos].msrDesc[i] == live.msrDesc[i]);
+        }
+        if (!isentry) {
+            bool empty = live.prompt.empty();
+            for (int i = 0; i < 5; i++) if (!live.msrDesc[i].empty()) empty = false;
+            if (empty) this->promptDraft.erase(key);
+            else this->promptDraft[key] = live;
+            this->savePromptHistory();
+        }
+    }
+
+    this->promptHistoryPos[key] = pos;
+    const PromptHistoryEntry& entry = (pos >= 0) ? hist[pos] : this->promptDraft[key];
+    this->promptstr = entry.prompt;
+    this->oldpromptstr = this->promptstr;
+    this->promptRewrapMask = 1;
+    if (msr) {
+        for (int i = 0; i < 5; i++) this->msrDescStr[i] = entry.msrDesc[i];
+        this->promptRewrapMask |= 0x3E;
+    }
+}
+
 void VideoGenRoom::updateEnhanceStatus() {
     if (!this->enhancePending) return;
 
@@ -5698,6 +6110,8 @@ void VideoGenRoom::updateEnhanceStatus() {
         // same as clicking into the box would.
         this->promptstr = status.enhancedPrompt;
         this->oldpromptstr = this->promptstr;
+        // (the enhanced prompt gets its own entry in the prompt history)
+        this->recordPromptHistory();
         mainprogram->inputtext = this->promptstr;
         mainprogram->renaming = EDIT_PROMPT;
         mainprogram->cursorpos0 = mainprogram->inputtext.length();
@@ -5758,6 +6172,54 @@ static void processPendingOutput(VideoGenRoom* room) {
     } else {
         std::cerr << "[VideoGenRoom] File exists, size: "
                   << std::filesystem::file_size(path) << " bytes" << std::endl;
+    }
+
+    // LTX I2V/FLF2V "Extend from input": input video's frames before the selected frame + generated clip.
+    // The selected frame itself is left out - it is the generation's own first frame.
+    if (extendKeepFrames > 0 && !extendSourceVideo.empty()) {
+        std::string genFrames = path;
+        if (!isFrameDirectory) {
+            // generated output is a video file - turn it into frames first
+            genFrames = path + "_genframes";
+            std::filesystem::create_directories(genFrames);
+            if (extractVideoFrames(path, genFrames, 1) <= 0) genFrames = "";
+        }
+        std::string extendedDir = (isFrameDirectory ? path : path + "_ext") + "_extended";
+        std::filesystem::create_directories(extendedDir);
+        int keptCount = genFrames.empty() ? -1 : extractVideoFrames(extendSourceVideo, extendedDir, 1, extendKeepFrames);
+        if (keptCount > 0) {
+            // the generation may differ slightly in size (LTX snaps to multiples of 32): scale it to the input's size
+            int inW = 0, inH = 0;
+            char firstName[256];
+            snprintf(firstName, sizeof(firstName), "%s/frame_%05d.png", extendedDir.c_str(), 1);
+            ImageLoader::loadImageRGBA(firstName, &inW, &inH);
+            if (inW > 0 && inH > 0) {
+                // LTX shifts exposure/colour a little: match the generated clip to the input. The generation's
+                // first frame depicts the same content as the selected input frame, so compare those two.
+                float gain[3], offset[3];
+                bool matched = false;
+                if (!extendRefFrame.empty()) {
+                    std::vector<std::string> genList;
+                    for (const auto& e : std::filesystem::directory_iterator(genFrames)) {
+                        if (e.is_regular_file()) genList.push_back(e.path().string());
+                    }
+                    std::sort(genList.begin(), genList.end());
+                    if (!genList.empty()) matched = computeColorMatch(extendRefFrame, genList.front(), gain, offset);
+                }
+                renumberFramesScaled(genFrames, extendedDir, keptCount + 1, inW, inH,
+                                     matched ? gain : nullptr, matched ? offset : nullptr);
+            } else {
+                renumberFrames(genFrames, extendedDir, keptCount + 1);
+            }
+            path = extendedDir;
+            isFrameDirectory = true;
+            std::cerr << "[VideoGenRoom] Extend from input: " << keptCount << " input frames + generated clip" << std::endl;
+        } else {
+            std::cerr << "[VideoGenRoom] Extend from input failed, using generated clip only" << std::endl;
+        }
+        extendSourceVideo = "";
+        extendKeepFrames = 0;
+        extendRefFrame = "";
     }
 
     // VIDEO_CONTINUATION: Combine source + generated frames
@@ -6074,6 +6536,12 @@ void VideoGenRoom::handleMsrPromptBoxes(bool enhanceBusy) {
                 str += line;
             }
         } else {
+            if (this->promptRewrapMask & (1 << k)) {
+                // a prompt from the history
+                this->promptRewrapMask &= ~(1 << k);
+                lines = wrap_text_lines(str, tx, ty, sx, sy, 0, mainprogram->xvtxtoscr(b->vtxcoords->w - 0.03f));
+                scroll = 0;
+            }
             render_scrolled_lines(lines, b, scroll, maxLines, tx, ty, sx, sy, lineH);
         }
     }
@@ -6238,6 +6706,22 @@ GenerationParams VideoGenRoom::buildGenerationParams() {
     params.width = (int)this->width->value;
     params.height = (int)this->height->value;
     params.fps = this->fps->value;
+
+    // "Extend from input": generate at the input video's resolution (on LTX's multiple-of-32 grid, within its maxima)
+    if (isLtxBackend && this->extendFromInput->value > 0.5f && this->extendableFrame() > 0) {
+        VideoUpscaler upscaler;
+        auto info = upscaler.getVideoInfo(this->inputImagePath);
+        if (info.width > 0 && info.height > 0) {
+            int w = info.width, h = info.height;
+            if (w > 3840 || h > 3840) {
+                double scale = std::min(3840.0 / w, 3840.0 / h);
+                w = (int)std::floor(w * scale);
+                h = (int)std::floor(h * scale);
+            }
+            params.width = std::max(32, (w + 16) / 32 * 32);
+            params.height = std::max(32, (h + 16) / 32 * 32);
+        }
+    }
 
     // boxes that expect an image turn a video into its selected frame; video presets get the video itself
     const PresetInfo& inputInfo = ComfyUIManager::getPresetInfo(params.preset);

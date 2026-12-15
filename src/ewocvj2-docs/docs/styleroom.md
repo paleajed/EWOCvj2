@@ -25,7 +25,7 @@ When you launch EWOCvj2 for the first time, the option is given to do multiple o
 
 Style *training* (the RECOnet install) needs an **NVIDIA GPU** on Windows and Linux: it trains on the CUDA build of PyTorch, which only works with NVIDIA cards.  On a machine without one (e.g. an AMD or Intel GPU) the RECOnet entry on the install screen is greyed out with "No NVIDIA GPU detected - this module requires one".  On macOS (Apple Silicon) training runs on the Mac's own GPU.  Realtime rendering of styles (see below) works on any GPU.
 
-Realtime rendering of styles is offered with the standard install (no optional AI installs) .  Some styles are supplied with the install.  You can add .onnx style files from other sources by adding them to ProgramData/EWOCvj2/models/styles (on Windows).
+Realtime rendering of styles is offered with the standard install (no optional AI installs) .  Some styles are supplied with the install.  You can add .onnx style files from other sources by adding them to %LOCALAPPDATA%\EWOCvj2\models\styles (on Windows, i.e. C:\Users\&lt;your name&gt;\AppData\Local\EWOCvj2\models\styles).
 
 When installed you can reach the style room by either selecting the style room from the top "ROOMS" menu (which is hidden until you hit the top screen edge) or by first moving from mix to bins room , and then moving from bins to style room by their respective wormgates (see "Wormgate to other rooms"). 
 

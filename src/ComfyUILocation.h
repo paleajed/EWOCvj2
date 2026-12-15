@@ -3,8 +3,10 @@
  *
  * Resolves WHERE the ComfyUI used by the optional AI modules lives.
  *
- * By default that is our own copy: <installDir>/ComfyUI (installDir = <programData>/EWOCvj2/ComfyUI),
- * with its python venv in <installDir>/ComfyUI/venv. If the user already has a ComfyUI of their own
+ * By default that is our own copy: <installDir>/ComfyUI (installDir = <per-user data>/EWOCvj2/ComfyUI, i.e.
+ * %LOCALAPPDATA%/EWOCvj2/ComfyUI on Windows), with its python venv in <installDir>/ComfyUI/venv. Its models are
+ * downloaded to the shared ComfyUI models folder (~/ComfyUI-Shared/models, see sharedModelsDir) so that ComfyUI Desktop
+ * can use them too; only the SAM3 model stays in <root>/models. If the user already has a ComfyUI of their own
  * (a git clone at ~/ComfyUI, the Windows portable build, a comfy-cli install, ...) we can adopt it
  * instead: <installDir>/comfyui_location.txt then holds two lines (ComfyUI root, python executable)
  * and every path the installers and the program build goes through this header, so models and custom
@@ -299,9 +301,63 @@ inline std::string root(const std::string& installDir) { return detail::get(inst
 inline std::string python(const std::string& installDir) { return detail::get(installDir).python; }
 // Where models/ and custom_nodes/ live: root itself, except for ComfyUI Desktop (separate base path)
 inline std::string baseDir(const std::string& installDir) { return detail::get(installDir).base; }
-inline std::string modelsDir(const std::string& installDir) { return baseDir(installDir) + "/models"; }
 inline std::string customNodesDir(const std::string& installDir) { return baseDir(installDir) + "/custom_nodes"; }
 inline bool isExternal(const std::string& installDir) { return detail::get(installDir).external; }
+
+// The model folders ComfyUI itself defines (what a ComfyUI Desktop keeps in its shared models folder, and what the yaml of
+// extraModelPathsConfig lists). A custom node's own folder ("LLM_checkpoints", "sam3", ...) is not one of them.
+inline const std::vector<std::string>& standardModelTypes() {
+    static const std::vector<std::string> t = { "checkpoints", "loras", "vae", "text_encoders", "clip", "diffusion_models",
+        "unet", "clip_vision", "style_models", "embeddings", "diffusers", "vae_approx", "controlnet", "gligen",
+        "upscale_models", "latent_upscale_models", "hypernetworks", "photomaker", "model_patches", "audio_encoders",
+        "geometry_estimation" };
+    return t;
+}
+inline bool isStandardModelType(std::string type) {
+    for (auto& c : type) c = (char)std::tolower((unsigned char)c);
+    const auto& t = standardModelTypes();
+    return std::find(t.begin(), t.end(), type) != t.end();
+}
+
+// The shared models folder, ~/ComfyUI-Shared/models on every platform. It is where ComfyUI Desktop 2 keeps
+// its models by default, so models we download there are also usable from a Desktop install made later
+// (and the other way round). Empty when the home folder is unknown.
+inline std::string sharedModelsDir() {
+    std::string h = detail::homeDir();
+    return h.empty() ? std::string() : h + "/ComfyUI-Shared/models";
+}
+
+// Creates the shared models folder (and ComfyUI-Shared above it) when it doesn't exist yet. Returns its path, empty when
+// there is none or it can't be created.
+inline std::string ensureSharedModelsDir() {
+    std::string s = sharedModelsDir();
+    if (s.empty()) return s;
+    std::error_code ec;
+    fs::create_directories(s, ec);
+    return fs::is_directory(s, ec) ? s : std::string();
+}
+
+// The models/ folder inside the ComfyUI itself (<root>/models, or Desktop's base path). Only models a custom node
+// insists on finding there (SAM3, which resolves "models/sam3/sam3.pt" against the ComfyUI root) belong here.
+inline std::string privateModelsDir(const std::string& installDir) { return baseDir(installDir) + "/models"; }
+
+// Where models are downloaded to and looked for first: the shared models folder for our own ComfyUI (the server is
+// told about it through extraModelPathsConfig), the ComfyUI's own models/ for an adopted one.
+inline std::string modelsDir(const std::string& installDir) {
+    if (!isExternal(installDir)) {
+        std::string s = sharedModelsDir();
+        if (!s.empty()) return s;
+    }
+    return privateModelsDir(installDir);
+}
+
+// Where a model given relative to the models folder ("loras/x.safetensors") gets downloaded to: modelsDir() for the
+// standard ComfyUI model folders, the ComfyUI's own models/ for anything else - a custom node's private folder such as
+// LLM_checkpoints/ is read from <root>/models by the node itself, it is not part of the shared folder.
+inline std::string modelFilePath(const std::string& installDir, const std::string& rel) {
+    std::string type = rel.substr(0, rel.find('/'));
+    return (isStandardModelType(type) ? modelsDir(installDir) : privateModelsDir(installDir)) + "/" + rel;
+}
 
 // Extra model folders of an adopted ComfyUI Desktop: it keeps models in a "shared" folder (default
 // ~/ComfyUI-Shared/models, listed as "modelsDirs" in its settings.json) that ComfyUI reads through a
@@ -361,6 +417,9 @@ inline std::string findModelFile(const std::string& installDir, const std::strin
         std::string q = d + "/" + rel;
         if (fs::exists(q, ec)) return q;
     }
+    // a model that still sits in the ComfyUI's own models/ (SAM3, or one not moved to the shared folder yet)
+    std::string priv = privateModelsDir(installDir) + "/" + rel;
+    if (fs::exists(priv, ec)) return priv;
     return p;
 }
 
@@ -470,7 +529,29 @@ inline bool deployBundledCustomNodes(const std::string& installDir, const std::s
 // ComfyUI folder are seen - ComfyUI Desktop 2's shared models folder. Empty when there is none.
 inline std::string extraModelPathsConfig(const std::string& installDir) {
     auto r = detail::get(installDir);
-    return r.external ? r.extraModelPaths : std::string();
+    if (r.external) return r.extraModelPaths;
+
+    // Our own ComfyUI: point it at the shared models folder (see sharedModelsDir). is_default makes ComfyUI look
+    // there first for every model type listed, which is where our installers download to.
+    std::string shared = ensureSharedModelsDir();
+    if (shared.empty()) return std::string();
+    std::string yaml = "# Written by EWOCvj2 on every start: our ComfyUI shares its models with ComfyUI Desktop\n"
+                       "ewocvj2_shared:\n"
+                       "    base_path: \"" + shared + "/\"\n"
+                       "    is_default: true\n";
+    for (const auto& t : standardModelTypes()) yaml += "    " + t + ": " + t + "/\n";
+
+    std::error_code ec;
+    fs::create_directories(detail::norm(installDir), ec);
+    std::string path = detail::norm(installDir) + "/extra_model_paths_shared.yaml";
+    std::string existing;
+    { std::ifstream in(path, std::ios::binary); if (in) existing.assign(std::istreambuf_iterator<char>(in), {}); }
+    if (existing != yaml) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << yaml;
+        if (!out) return std::string();
+    }
+    return path;
 }
 
 // True when main.py has to be started with --base-directory <baseDir> to see those folders

@@ -131,6 +131,7 @@ extern "C" {
 // my own header
 #include "program.h"
 #include "UPnPPortMapper.h"
+#include "DataMigration.h"
 #include "AIStyleTransfer.h"
 #include "RealESRGANWrapper.h"
 #include "RealESRGANInstaller.h"
@@ -294,7 +295,10 @@ std::string getProgramDataPath() {
         return mainprogram->programData;
     }
 #ifdef _WIN32
-    return "C:/ProgramData";
+    const char* local = getenv("LOCALAPPDATA");
+    std::string l = local ? local : "C:/Users/Public/AppData/Local";
+    for (auto& c : l) if (c == '\\') c = '/';
+    return l;
 #elif defined(__APPLE__)
     const char* home = getenv("HOME");
     return std::string(home ? home : "/root") + "/Library/Application Support";
@@ -7053,6 +7057,26 @@ static void clamp_text_cursor() {
     }
 }
 
+// Undo/redo of the text being edited (single line and multiline alike).  While a text is being edited, ctrl/cmd+Z and
+// ctrl/cmd+Y (or +shift+Z) act on this, not on the program-wide undo.
+struct TextUndoStep {
+    std::string text;
+    int cursor;
+};
+static std::vector<TextUndoStep> textUndoStack;
+static std::vector<TextUndoStep> textRedoStack;
+static std::string textUndoLast;     // what the text was after the last change we saw: anything else is a new edit
+static int textUndoLastCursor = -1;
+static int textUndoLastKind = 0;     // 1: a run of typed characters, 2: a run of deletions (these are one step each)
+
+static void text_undo_reset() {
+    textUndoStack.clear();
+    textRedoStack.clear();
+    textUndoLast.clear();
+    textUndoLastCursor = -1;
+    textUndoLastKind = 0;
+}
+
 void do_text_input(float x, float y, float sx, float sy, int mx, int my, float width, int smflag, PrefItem* item) {
     do_text_input(x, y, sx, sy, mx, my, width, smflag, item, false);
 }
@@ -7380,6 +7404,14 @@ static void cursor_to_line_pos(int cursorPos, const std::vector<TextLine>& lines
     // Cursor at end
     lineIdx = (int)lines.size() - 1;
     posInLine = lines[lineIdx].endIdx - lines[lineIdx].startIdx;
+}
+
+std::vector<std::string> wrap_text_lines(const std::string& text, float x, float y, float sx, float sy, int smflag, float maxWidthPixels) {
+    std::vector<std::string> result;
+    for (const TextLine& line : wrap_text_to_lines(text, x, y, sx, sy, smflag, maxWidthPixels)) {
+        result.push_back(text.substr(line.startIdx, line.endIdx - line.startIdx));
+    }
+    return result;
 }
 
 // Static scroll offset for multi-line text input (persists between frames)
@@ -7849,6 +7881,7 @@ void enddrag() {
 }
 
 void end_input() {
+	text_undo_reset();
 	// Called from both main-window and prefs-window edit flows with no way
 	// to tell which one was actually active - stop both. Stopping text
 	// input on a window where it was never started is a harmless no-op.
@@ -11733,6 +11766,13 @@ void the_loop() {
     }
     mainprogram->ndiDisconnectedLayers.clear();
 
+    // nothing under the mouse any more (the hovered controls were scrolled away, say, without the mouse moving):
+    // the tooltip of what was there must go
+    if (!mainprogram->boxhit && mainprogram->tooltipbox) {
+        delete mainprogram->tooltipbox;
+        mainprogram->tooltipbox = nullptr;
+        mainprogram->tooltipmilli = 0.0f;
+    }
     mainprogram->ttreserved = false;
     mainprogram->boxhit = false;
     mainprogram->leftmouse = 0;
@@ -13052,10 +13092,23 @@ int main(int argc, char* argv[]) {
     mainsegmentationroom = new SegmentationRoom;
 
 #ifdef WINDOWS
-    char programData[MAX_PATH];
-    SHGetFolderPathA(NULL, CSIDL_COMMON_APPDATA, NULL, 0, programData);
-    mainprogram->programData = programData;
+    // programData is the PER-USER data root (%LOCALAPPDATA%): ComfyUI, models, scripts, datasets, preferences...
+    // Only the effect folders (ISF/FFGL/Compute Shaders) stay in the machine-wide %ProgramData% (systemData).
+    char localAppData[MAX_PATH];
+    SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, localAppData);
+    mainprogram->programData = localAppData;
     mainprogram->programData = pathtoposix(mainprogram->programData);
+    char commonAppData[MAX_PATH];
+    SHGetFolderPathA(NULL, CSIDL_COMMON_APPDATA, NULL, 0, commonAppData);
+    mainprogram->systemData = commonAppData;
+    mainprogram->systemData = pathtoposix(mainprogram->systemData);
+
+    // Older versions kept all of this in %ProgramData%/EWOCvj2: move it (with a progress window) before anything
+    // looks at the new location. ComfyUI models go to the shared ComfyUI models folder.
+    DataMigration::runIfNeeded(mainprogram->systemData + "/EWOCvj2", mainprogram->programData + "/EWOCvj2",
+                               ComfyUILocation::sharedModelsDir());
+    // the installer puts the bundled scripts / workflows / style models / custom nodes next to the exe
+    DataMigration::deployBundledData(mainprogram->programData + "/EWOCvj2");
 
     std::filesystem::path p5{mainprogram->docpath + "projects"};
     mainprogram->currprojdir = p5.generic_string();
@@ -13071,6 +13124,9 @@ int main(int argc, char* argv[]) {
 #ifdef MACOS
     // macOS: use ~/Library/Application Support for programData
     mainprogram->programData = homedir + "/Library/Application Support";
+    mainprogram->systemData = mainprogram->programData;
+    // models earlier versions downloaded into our ComfyUI move to the shared ComfyUI models folder
+    DataMigration::migrateModelsToShared(mainprogram->programData + "/EWOCvj2", ComfyUILocation::sharedModelsDir());
     std::filesystem::create_directories(homedir + "/Library/Application Support/EWOCvj2");
     std::filesystem::create_directories(homedir + "/Library/Caches/EWOCvj2/temp");
     // docpath (~/Documents/EWOCvj2/) itself is never created elsewhere on
@@ -13087,6 +13143,9 @@ int main(int argc, char* argv[]) {
 #else
     // Linux: use ~/.local/share for programData
     mainprogram->programData = homedir + "/.local/share";
+    mainprogram->systemData = mainprogram->programData;
+    // models earlier versions downloaded into our ComfyUI move to the shared ComfyUI models folder
+    DataMigration::migrateModelsToShared(mainprogram->programData + "/EWOCvj2", ComfyUILocation::sharedModelsDir());
     std::filesystem::create_directories(homedir + "/.local/share/EWOCvj2");
     std::string xdg_docs = getdocumentspath();
     std::filesystem::path p1{xdg_docs + "/EWOCvj2"};
@@ -13281,15 +13340,15 @@ int main(int argc, char* argv[]) {
     // ISF's own %ProgramData%/ISF, which is the real ecosystem standard), so
     // there's nothing external to defer to; matching ISF's own location here
     // is just internal consistency between EWOCvj2's two effect types.
-    mainprogram->ffgldir = mainprogram->programData + "/FFGL";
+    mainprogram->ffgldir = mainprogram->systemData + "/FFGL";
     if (!exists(mainprogram->ffgldir)) {
         std::filesystem::create_directories(mainprogram->ffgldir);
     }
-    mainprogram->isfdir = mainprogram->programData + "/ISF";
+    mainprogram->isfdir = mainprogram->systemData + "/ISF";
     if (!exists(mainprogram->isfdir)) {
         std::filesystem::create_directories(mainprogram->isfdir);
     }
-    mainprogram->compdir = mainprogram->programData + "/Compute Shaders";
+    mainprogram->compdir = mainprogram->systemData + "/Compute Shaders";
     if (!exists(mainprogram->compdir)) {
         std::filesystem::create_directories(mainprogram->compdir);
     }
@@ -14633,12 +14692,53 @@ int main(int argc, char* argv[]) {
                 if (mainprogram->renaming != EDIT_NONE) {
                     std::string old = mainprogram->inputtext;
                     clamp_text_cursor();
+                    const int oldcursor = mainprogram->cursorpos0;
+                    // (a text that isn't the one we followed: another edit has started)
+                    if (old != textUndoLast) text_undo_reset();
+                    if (oldcursor != textUndoLastCursor) textUndoLastKind = 0;
                     int c1 = mainprogram->cursorpos1;
                     int c2 = mainprogram->cursorpos2;
                     if (c2 < c1) {
                     std::swap(c1, c2);
                 }
+                const bool hadselection = (c1 != -1);
+                bool textundone = false;
+                int changekind = 0;
+                const bool undomod = (SDL_GetModState() & EWOC_KMOD_CTRL_OR_CMD) != 0;
                 if (e.type == SDL_EVENT_TEXT_INPUT) {
+                    // (ctrl/cmd + z or y is no text)
+                    if (undomod && (e.text.text[0] == 'z' || e.text.text[0] == 'Z' || e.text.text[0] == 'y' || e.text.text[0] == 'Y')) {
+                        textundone = true;
+                    }
+                    else if (!hadselection && strlen(e.text.text) == 1 && e.text.text[0] != ' ') changekind = 1;
+                }
+                if (e.type == SDL_EVENT_KEY_DOWN && undomod && (e.key.key == SDLK_Z || e.key.key == SDLK_Y)) {
+                    const bool redo = (e.key.key == SDLK_Y) || (SDL_GetModState() & SDL_KMOD_SHIFT);
+                    std::vector<TextUndoStep>& from = redo ? textRedoStack : textUndoStack;
+                    std::vector<TextUndoStep>& to = redo ? textUndoStack : textRedoStack;
+                    if (!from.empty()) {
+                        to.push_back({old, oldcursor});
+                        mainprogram->inputtext = from.back().text;
+                        mainprogram->cursorpos0 = from.back().cursor;
+                        from.pop_back();
+                        mainprogram->cursorpos1 = -1;
+                        mainprogram->cursorpos2 = -1;
+                        clamp_text_cursor();
+                    }
+                    textundone = true;
+                    // the display follows the text that came back
+                    mainprogram->cursorpixels = -1;
+                }
+                if (textundone) {
+                    textUndoLast = mainprogram->inputtext;
+                    textUndoLastCursor = mainprogram->cursorpos0;
+                    textUndoLastKind = 0;
+                }
+                else if (e.type == SDL_EVENT_KEY_DOWN && !hadselection &&
+                         (e.key.key == SDLK_BACKSPACE || e.key.key == SDLK_DELETE)) {
+                    changekind = 2;
+                }
+                if (e.type == SDL_EVENT_TEXT_INPUT && !textundone) {
                     /* Add new text onto the end of our text */
                     if (!((e.text.text[0] == 'c' || e.text.text[0] == 'C') &&
                           (e.text.text[0] == 'v' || e.text.text[0] == 'V') && SDL_GetModState() & EWOC_KMOD_CTRL_OR_CMD)) {
@@ -14808,6 +14908,23 @@ int main(int argc, char* argv[]) {
                             mainprogram->tmguitextmap.erase(mainprogram->inputtext);
                         }
                     }
+                }
+                if (!textundone) {
+                    // remember what this change replaced (a run of typed characters, or of deletions, is one step)
+                    if (mainprogram->inputtext != old) {
+                        if (!(changekind != 0 && changekind == textUndoLastKind && !textUndoStack.empty())) {
+                            textUndoStack.push_back({old, oldcursor});
+                            if (textUndoStack.size() > 300) textUndoStack.erase(textUndoStack.begin());
+                        }
+                        textRedoStack.clear();
+                        textUndoLastKind = changekind;
+                    }
+                    else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT) {
+                        // (a key that changed nothing, an arrow key say, ends a run)
+                        textUndoLastKind = 0;
+                    }
+                    textUndoLast = mainprogram->inputtext;
+                    textUndoLastCursor = mainprogram->cursorpos0;
                 }
                 if (mainprogram->renaming == EDIT_PROMPT) {
                     mainvideogenroom->promptstr = mainprogram->inputtext;

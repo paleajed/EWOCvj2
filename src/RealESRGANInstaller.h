@@ -85,7 +85,7 @@ struct RealESRGANModelFile {
  * Installation configuration for RealESRGAN
  */
 struct RealESRGANInstallConfig {
-    std::string modelsDir = "";               // Models directory (e.g., C:/ProgramData/EWOCvj2/models/upscale)
+    std::string modelsDir = "";               // Models directory (e.g., %LOCALAPPDATA%/EWOCvj2/models/upscale)
     std::string tempDir = "";                 // Temporary download directory
     bool verifyDownloads = true;              // Verify file sizes
     bool cleanupOnFailure = true;             // Remove partial downloads on failure
@@ -101,7 +101,7 @@ struct RealESRGANInstallConfig {
  * Usage:
  *   RealESRGANInstaller installer;
  *   RealESRGANInstallConfig config;
- *   config.modelsDir = "C:/ProgramData/EWOCvj2/models/upscale";
+ *   config.modelsDir = "C:/Users/<you>/AppData/Local/EWOCvj2/models/upscale";
  *
  *   installer.setProgressCallback([](const RealESRGANInstallProgress& p) {
  *       std::cout << p.status << " " << p.percentComplete << "%" << std::endl;
@@ -222,7 +222,7 @@ public:
 
     /**
      * Get default models directory
-     * Returns: C:/ProgramData/EWOCvj2/models/upscale on Windows
+     * Returns: %LOCALAPPDATA%/EWOCvj2/models/upscale on Windows
      */
     static std::string getDefaultModelsDir();
 

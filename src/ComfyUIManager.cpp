@@ -1867,6 +1867,15 @@ void ComfyUIManager::handleWebSocketMessage(const std::string& message) {
     }
 }
 
+// a node that encodes a text (a prompt), with that text empty
+static bool emptyTextNode(const nlohmann::json& node) {
+    if (!node.contains("inputs") || !node["inputs"].is_object() || !node["inputs"].contains("text")) return false;
+    const auto& t = node["inputs"]["text"];
+    if (!t.is_string()) return false;
+    const std::string s = t.get<std::string>();
+    return s.find_first_not_of(" \t\r\n") == std::string::npos;
+}
+
 void ComfyUIManager::parseStatusMessage(const nlohmann::json& msg) {
     if (!msg.contains("data")) return;
     auto& data = msg["data"];
@@ -1931,7 +1940,8 @@ void ComfyUIManager::parseExecutionMessage(const nlohmann::json& msg) {
             prog.state = GenerationProgress::State::GENERATING;
             auto labelIt = nodeLabels.find(prog.currentNode);
             std::string label = (labelIt != nodeLabels.end()) ? labelIt->second : prog.currentNode;
-            prog.status = "Executing: " + label;
+            // (an empty label: a prompt node without text, say no negative prompt - nothing worth showing)
+            if (!label.empty()) prog.status = "Executing: " + label;
             std::cerr << "[ComfyUI WS] Executing node: " << prog.currentNode << " (" << label << ")" << std::endl;
         }
     }
@@ -2717,7 +2727,7 @@ void ComfyUIManager::generationThreadFunc(GenerationParams params) {
                 nodeLabels.clear();
                 for (auto it = encodeWorkflow.begin(); it != encodeWorkflow.end(); ++it) {
                     if (it.value().contains("_meta") && it.value()["_meta"].contains("title"))
-                        nodeLabels[it.key()] = it.value()["_meta"]["title"].get<std::string>();
+                        nodeLabels[it.key()] = emptyTextNode(it.value()) ? "" : it.value()["_meta"]["title"].get<std::string>();
                 }
             }
             nlohmann::json encodeResp = submitWorkflow(encodeWorkflow);
@@ -2833,7 +2843,7 @@ void ComfyUIManager::generationThreadFunc(GenerationParams params) {
             nodeLabels.clear();
             for (auto it = workflow.begin(); it != workflow.end(); ++it) {
                 if (it.value().contains("_meta") && it.value()["_meta"].contains("title")) {
-                    nodeLabels[it.key()] = it.value()["_meta"]["title"].get<std::string>();
+                    nodeLabels[it.key()] = emptyTextNode(it.value()) ? "" : it.value()["_meta"]["title"].get<std::string>();
                 }
             }
         }

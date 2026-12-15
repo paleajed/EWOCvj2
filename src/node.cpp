@@ -71,7 +71,7 @@ VideoNode::VideoNode() {
 	this->type = VIDEO;
     this->vidbox = new Boxx;
     this->vidbox->tooltiptitle = "Layer stack - layer monitor ";
-    this->vidbox->tooltip = "Layer stack: left to right = bottom to top layer. Monitor shows layer video image after all layer effects are applied.  Leftdrag small center box to pan layer image.  Mousewheel scales layer image.  Leftdrag (not on center box) starts layer drag'n'drop: exchange or move layers to/from any layer stack. Drag layer files to shelf or media bins (through the side BINS wormgates), or to any layer clip queue (by hovering over a layer while dragging).  Clicking the triangle pointing down in the leftbottom corner opens the layer clip queue. ";
+    this->vidbox->tooltip = "Layer stack: left to right = bottom to top layer. Monitor shows layer video image after all effects and masks are applied.  Leftdrag small center box to pan layer image, doubleclick it to recenter the layer.  Mousewheel scales layer image.  Leftdrag (not on center box) starts layer drag'n'drop: exchange or move layers to/from any layer stack. Drag layer files to shelf or media bins (through the side BINS wormgates), or to any layer clip queue (by hovering over a layer while dragging).  Clicking the triangle pointing down in the leftbottom corner opens the layer clip queue. Lots of functionality in the rightclick popup menu. ";
 }
 
 MixNode::MixNode(const MixNode &node) {

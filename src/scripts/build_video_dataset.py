@@ -6,7 +6,7 @@ Downloads free stock videos or processes local videos, extracts frame pairs
 with significant motion, and saves them efficiently.
 
 Usage:
-    python build_video_dataset.py --output C:/ProgramData/EWOCvj2/datasets/video
+    python build_video_dataset.py --output %LOCALAPPDATA%/EWOCvj2/datasets/video
     python build_video_dataset.py --source /path/to/local/videos --output ./video_dataset
     python build_video_dataset.py --download --output ./video_dataset
 

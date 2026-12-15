@@ -246,11 +246,12 @@ def load_edvr_model(model_name, scale, device, num_frame=5):
     # Try to load pretrained weights
     models_dir = os.path.join(os.path.dirname(__file__), '..', 'models', 'upscale')
 
-    # Also check ProgramData location on Windows
+    # Also check the per-user data location on Windows (%LOCALAPPDATA%; it used to be %ProgramData%).
+    # (the variable keeps its old name: it is used a few times below)
     programdata_dir = None
     if os.name == 'nt':
-        programdata = os.environ.get('ProgramData', 'C:\\ProgramData')
-        programdata_dir = os.path.join(programdata, 'EWOCvj2', 'models', 'upscale')
+        localappdata = os.environ.get('LOCALAPPDATA', os.path.expanduser('~\\AppData\\Local'))
+        programdata_dir = os.path.join(localappdata, 'EWOCvj2', 'models', 'upscale')
 
     # Map model names to actual downloaded filenames (EDVR only has x4 weights)
     # Using Vimeo90K models which are better for general video content

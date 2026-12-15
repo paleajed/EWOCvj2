@@ -23,8 +23,21 @@ extern std::string getTempPath();
 #include <sys/file.h>
 #endif
 
+#include "ComfyUILocation.h"
+
 namespace fs = std::filesystem;
 using json = nlohmann::json;
+
+// Full path of a manifest file. Model files are recorded as "ComfyUI/models/<type>/<file>" relative to the
+// install dir, but our ComfyUI keeps its models in the shared models folder (~/ComfyUI-Shared/models) -
+// ComfyUILocation knows where such a model actually is.
+static fs::path resolveManifestPath(const std::string& installDir, const std::string& relativePath) {
+    static const std::string modelsPrefix = "ComfyUI/models/";
+    if (relativePath.compare(0, modelsPrefix.size(), modelsPrefix) == 0) {
+        return fs::path(ComfyUILocation::findModelFile(installDir, relativePath.substr(modelsPrefix.size())));
+    }
+    return fs::path(installDir) / relativePath;
+}
 
 // ============================================================================
 // PrerequisiteLock Implementation
@@ -336,7 +349,7 @@ VerificationResult InstallVerification::verifyInstallation(const std::string& in
 
     // Verify all files
     for (const auto& file : manifest.files) {
-        fs::path fullPath = fs::path(installDir) / file.relativePath;
+        fs::path fullPath = resolveManifestPath(installDir, file.relativePath);
 
         if (!fs::exists(fullPath)) {
             result.missingFiles.push_back(file.relativePath);
@@ -428,7 +441,7 @@ VerificationResult InstallVerification::verifyFiles(const std::string& installDi
     result.manifestComplete = true;
 
     for (const auto& file : files) {
-        fs::path fullPath = fs::path(installDir) / file.relativePath;
+        fs::path fullPath = resolveManifestPath(installDir, file.relativePath);
 
         if (!fs::exists(fullPath)) {
             result.missingFiles.push_back(file.relativePath);

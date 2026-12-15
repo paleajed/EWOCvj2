@@ -440,13 +440,13 @@ if (WIN32)
     # block); on Windows resourcedir stays empty, so that step silently never fires and nothing
     # ever lands in ComfyUI's custom_nodes/ on this platform. Rather than plumb a Windows
     # resourcedir through just for this, copy straight to ComfyUI's actual install location on
-    # every build - the same $ENV{ProgramData}/EWOCvj2/ComfyUI/ComfyUI path
+    # every build - the same $ENV{LOCALAPPDATA}/EWOCvj2/ComfyUI/ComfyUI path
     # mainprogram->programData resolves to at runtime. A no-op (silently skipped) if ComfyUI
     # hasn't been installed yet; deploys automatically once it has, on the very next build.
     add_custom_command(TARGET EWOCvj2 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/custom_nodes/EWOCvj2-MogeMetricExport"
-            "$ENV{ProgramData}/EWOCvj2/ComfyUI/ComfyUI/custom_nodes/EWOCvj2-MogeMetricExport"
+            "$ENV{LOCALAPPDATA}/EWOCvj2/ComfyUI/ComfyUI/custom_nodes/EWOCvj2-MogeMetricExport"
         COMMENT "Deploying EWOCvj2-MogeMetricExport into ComfyUI's custom_nodes"
     )
 
@@ -457,7 +457,7 @@ if (WIN32)
     add_custom_command(TARGET EWOCvj2 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/custom_nodes/EWOCvj2-TextExport"
-            "$ENV{ProgramData}/EWOCvj2/ComfyUI/ComfyUI/custom_nodes/EWOCvj2-TextExport"
+            "$ENV{LOCALAPPDATA}/EWOCvj2/ComfyUI/ComfyUI/custom_nodes/EWOCvj2-TextExport"
         COMMENT "Deploying EWOCvj2-TextExport into ComfyUI's custom_nodes"
     )
 
@@ -467,8 +467,8 @@ if (WIN32)
     add_custom_command(TARGET EWOCvj2 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/custom_nodes"
-            "$ENV{ProgramData}/EWOCvj2/ComfyUI/bundled_custom_nodes"
-        COMMENT "Staging bundled custom nodes into %ProgramData%/EWOCvj2/ComfyUI/bundled_custom_nodes"
+            "$ENV{LOCALAPPDATA}/EWOCvj2/ComfyUI/bundled_custom_nodes"
+        COMMENT "Staging bundled custom nodes into %LOCALAPPDATA%/EWOCvj2/ComfyUI/bundled_custom_nodes"
     )
 
     # Python scripts (src/scripts/*.py: extract_weights, upscalers, training, download_content, ...) and ComfyUI
@@ -478,11 +478,11 @@ if (WIN32)
     add_custom_command(TARGET EWOCvj2 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/scripts"
-            "$ENV{ProgramData}/EWOCvj2/scripts"
+            "$ENV{LOCALAPPDATA}/EWOCvj2/scripts"
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/workflows"
-            "$ENV{ProgramData}/EWOCvj2/ComfyUI/workflows"
-        COMMENT "Deploying scripts and ComfyUI workflows into %ProgramData%/EWOCvj2"
+            "$ENV{LOCALAPPDATA}/EWOCvj2/ComfyUI/workflows"
+        COMMENT "Deploying scripts and ComfyUI workflows into %LOCALAPPDATA%/EWOCvj2"
     )
 endif (WIN32)
 

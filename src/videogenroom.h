@@ -93,6 +93,29 @@ public:
     // only-when-non-empty visibility as enhanceBox; disabled while enhanceBusy (prompt editing
     // is locked for the same span) but not during a plain generation.
     Boxx* clearPromptBox = nullptr;
+
+    // Prompt history: the prompts that have been run as generations, one batch per preset (the three LTX backends
+    // share their presets' batches), oldest first.  The arrow boxes right of enhanceBox skip through the batch of
+    // the selected preset.  Kept between program runs (genroom_prompts.json in the program data folder).
+    struct PromptHistoryEntry {
+        std::string prompt;
+        std::string msrDesc[5];     // the REF 1-4 / BACKGROUND descriptions: only for "Multiple subject reference"
+    };
+    Boxx* promptPrevBox = nullptr;
+    Boxx* promptNextBox = nullptr;
+    std::map<int, std::vector<PromptHistoryEntry>> promptHistory;   // by PresetType
+    // The prompt being worked on (the current edit session, whether still being edited or not) sits at the head of the
+    // batch, after its newest entry, so that going back through the batch doesn't lose it: it can be copied into from
+    // old prompts, and is there again when going forward past the newest entry.  Kept per preset, from the moment the
+    // history is left until a generation uses the prompt.
+    std::map<int, PromptHistoryEntry> promptDraft;
+    std::map<int, int> promptHistoryPos;                            // shown entry per preset, -1: the head (the draft)
+    bool promptHistoryLoaded = false;
+    int promptRewrapMask = 0;       // prompt boxes (bit 0: scene prompt, 1-5: descriptions) whose lines have to be rebuilt
+    void loadPromptHistory();
+    void savePromptHistory();
+    void recordPromptHistory();     // at the start of a generation
+    void showPromptHistory(int pos);
     // True from the moment startEnhance() kicks off the ComfyUI-ready check/job until
     // updateEnhanceStatus() picks up a done/failed/cancelled result - distinct from
     // comfyManager->getEnhanceStatus().running so the button greys out immediately on click,
@@ -287,6 +310,10 @@ public:
     Param* height = nullptr;                    // Numeric (default 512)
     Param* fps = nullptr;                       // Numeric (default 8.0)
     Param* seamlessLoop = nullptr;              // Boolean
+    Param* extendFromInput = nullptr;           // OFF/ON - LTX I2V/FLF2V: glue the generation onto the input video's frames before the selected frame
+    // Index of the selected frame of the first-frame box's video (= number of input frames kept) when
+    // "Extend from input" applies (LTX I2V/FLF2V, a video in the box, a frame other than the first selected), else 0.
+    int extendableFrame();
 
     // ControlNet params
     Param* controlNetType = nullptr;            // Options: None, Depth, Canny, Pose, Sketch, Normal
@@ -403,6 +430,7 @@ public:
     struct FrameSel {
         float pos = 0.0f;       // pointer position, 0 = bottom
         std::string png;        // the selected frame, written to disk when the pointer is released
+        int frame = 0;          // index of the selected frame in the video (0 = first)
     };
     std::map<const GLuint*, FrameSel> framesel;
     std::mutex frameselmutex;               // the generation startup thread reads framesel

@@ -79,6 +79,16 @@ LTX-2.5:
   
   - "First Frame Strength"/"Last Frame Strength": how strongly each end anchor is honoured.
 
+- "Extend from input" (Image-to-Video and First & Last Frame to Video): lets the generation continue an existing video.  Load a video into the Input box and use the green frame bar next to it to select a frame other than the first one; the option then appears below the other parameters (it is hidden while the first frame is selected, or when the Input box holds an image).  The selected frame is used as the first frame of the generation, as usual.  You can set:
+  
+  - "Extend from input": "OFF" (default) gives just the generated clip.  "ON" glues the generated clip onto the input video: the result is the input video up to the selected frame (the selected frame itself is left out, since the generation starts with it), followed by the generated clip - so it extends the input video.
+  
+  - While it is "ON", the generation uses the resolution of the input video (rounded to a multiple of 32, as LTX requires), regardless of the Width and Height sliders.  The generated frames are scaled to the exact size of the input video when gluing.
+  
+  - LTX tends to shift exposure, colors and contrast slightly in a generation.  To hide the seam, the generated part is automatically color-matched to the input: the selected input frame and the first generated frame show the same picture, so the per-channel brightness and contrast difference between them is measured and corrected on all generated frames.  The input part is left untouched.
+  
+  - The result is encoded at the frame rate set for the generation, so set "FPS" to the frame rate of the input video to keep its speed unchanged.
+
 - "First Frame All Frames": takes a reference video (Input box) and propagates an edit made to its first frame across the *whole* clip. Load the original video into the Input box, and the already-edited version of its first frame into the Content box below it - the result follows the video's own motion/camera/timing while consistently carrying the visual edit established in that first frame through every subsequent frame. You can set:
   
   - See above.
@@ -138,6 +148,19 @@ When in the Flux backend, ten "REF" boxes will appear.  These allow the user to 
 ### Prompt box
 
 This box allows typing a natural language text prompt that will guide your generation.
+
+Above the box, once it contains text, two buttons appear:
+
+- "CLEAR": empties the prompt box.
+- "ENHANCE": lets the AI rewrite your prompt into a richer, more detailed one.  It starts the ComfyUI server if needed and replaces your text with the enhanced version, with the box in edit mode so you can tweak the result before generating.  While it is working, the prompt box, CLEAR and the history arrows are locked, and ENHANCE is also unavailable while a generation is running.
+
+#### Prompt history
+
+Every prompt that has been run as a generation, and both the original and the result of every ENHANCE, is remembered, also after you quit the program.  Prompts are kept per preset: the three LTX backends share their presets' prompts, and each Flux preset has its own.  For "Multiple subject reference" the prompt and the five description boxes are kept together as one entry.  A prompt that is already in the list is not added again, and a new prompt is always added at the end of the list, wherever you were in it.
+
+Two arrow buttons to the right of ENHANCE step through the prompts of the current preset: the left arrow goes back to earlier prompts, the right arrow goes forward again.  A greyed out arrow means there is nothing further in that direction.  Stepping replaces the text in the prompt box (also the description boxes of "Multiple subject reference"), and ends any text editing in progress.
+
+The prompt you are working on is not lost while you step through the history: it is kept at the end of the list as a draft, and the right arrow brings you back to it after the newest prompt.  That allows copying text from old prompts (select it in the prompt box and use Ctrl/Cmd-C), then going back to the draft and pasting it (Ctrl/Cmd-V).  The draft is kept when you step with the arrows; once you generate with it, it becomes a normal entry of the list.
 
 ### Negative prompt box
 

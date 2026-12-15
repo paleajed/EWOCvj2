@@ -2778,7 +2778,7 @@ void ComfyUIInstaller::installFluxKleinThread(InstallConfig config) {
                 (static_cast<float>(downloadedBytes) / totalBytes * 100.0f) : 0.0f;
             updateProgress(prog);
 
-            std::string localPath = (modelsPath / file.localPath).string();
+            std::string localPath = ComfyUILocation::modelFilePath(config.installDir, file.localPath);
 
             // Create parent directory
             fs::path parentDir = fs::path(localPath).parent_path();
@@ -3156,7 +3156,7 @@ bool ComfyUIInstaller::downloadLtxComponents(const InstallConfig& config,
                 (static_cast<float>(downloadedBytes) / totalBytes * 100.0f) : 0.0f;
             updateProgress(prog);
 
-            std::string localPath = (modelsPath / file.localPath).string();
+            std::string localPath = ComfyUILocation::modelFilePath(config.installDir, file.localPath);
             createDirectories(fs::path(localPath).parent_path().string());
 
             bool downloadSuccess = false;
@@ -5738,7 +5738,7 @@ bool ComfyUIInstaller::installMogeModel(const InstallConfig& config) {
 
     fs::path modelsPath = ComfyUILocation::modelsDir(config.installDir);
     for (const auto& file : moge.files) {
-        std::string localPath = (modelsPath / file.localPath).string();
+        std::string localPath = ComfyUILocation::modelFilePath(config.installDir, file.localPath);
         createDirectories(fs::path(localPath).parent_path().string());
 
         bool ok = false;
@@ -6247,7 +6247,7 @@ void ComfyUIInstaller::installMissingComponentsThread(InstallConfig config,
             updateProgress(prog);
 
             DownloadFile dlFile = file;
-            dlFile.localPath = modelsDir + "/" + file.localPath;
+            dlFile.localPath = ComfyUILocation::modelFilePath(config.installDir, file.localPath);
 
             // Create parent directory
             fs::path parentDir = fs::path(dlFile.localPath).parent_path();

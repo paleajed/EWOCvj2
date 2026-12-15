@@ -732,7 +732,13 @@ class Program {
 		UniformCache* uniformCache = nullptr;
 		UniformCache* boxUniformCache = nullptr;
         OptimizedRenderer *renderer = nullptr;
+		// Per-user root for everything EWOCvj2 stores besides its effects: <programData>/EWOCvj2/{ComfyUI,models,scripts,
+		// datasets,preferences.prefs,...}. Windows: %LOCALAPPDATA% (it used to be %ProgramData%, see DataMigration.h),
+		// macOS: ~/Library/Application Support, Linux: ~/.local/share. The name is historical.
 		std::string programData;
+		// Machine-wide folder for the ISF / FFGL / Compute Shaders effect folders: %ProgramData% on Windows
+		// (that is where ISF hosts expect shared shaders), the same as programData elsewhere.
+		std::string systemData;
 		GLuint fbovao;
 		GLuint fbotex[4];
 		GLuint frbuf[4];
@@ -2172,6 +2178,8 @@ extern std::vector<std::string> do_text_input_multiple_lines(float x, float y, f
 // the lines of a multi-line text box that is not being edited, scrolled with the mousewheel while box is hovered
 extern void render_scrolled_lines(const std::vector<std::string> &lines, Boxx *box, int &scroll, int maxLines, float x, float y, float sx, float sy, float lineHeight);
 extern void end_input();
+// the lines a multiline text edit would wrap text into (for showing a text that isn't being edited)
+extern std::vector<std::string> wrap_text_lines(const std::string& text, float x, float y, float sx, float sy, int smflag, float maxWidthPixels);
 
 extern void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLuint prevfbo);
 

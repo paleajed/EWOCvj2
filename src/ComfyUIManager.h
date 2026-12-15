@@ -601,7 +601,7 @@ struct GenerationProgress {
  *   ComfyUIManager manager;
  *   ComfyUIConfig config;
  *   config.host = "127.0.0.1";
- *   config.workflowsDir = "C:/ProgramData/EWOCvj2/comfyui/workflows";
+ *   config.workflowsDir = "C:/Users/<you>/AppData/Local/EWOCvj2/ComfyUI/workflows";
  *
  *   if (manager.initialize(config) && manager.connect()) {
  *       GenerationParams params;

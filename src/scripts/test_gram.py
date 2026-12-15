@@ -1,7 +1,8 @@
 """Test Gram matrix computation and loss values"""
 import torch
 import sys
-sys.path.insert(0, 'C:/ProgramData/EWOCvj2/scripts')
+import os
+sys.path.insert(0, os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')), 'EWOCvj2', 'scripts'))
 
 from loss_functions import PerceptualLoss
 

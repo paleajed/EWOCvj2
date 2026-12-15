@@ -564,7 +564,7 @@ bool ReCoNetInstaller::isFullyInstalled() {
 bool ReCoNetInstaller::isDatasetDownloaded() {
     // Check for content images (at least 200 COCO images)
 #ifdef _WIN32
-    std::string contentDir = "C:/ProgramData/EWOCvj2/datasets/content";
+    std::string contentDir = getProgramDataPath() + "/EWOCvj2/datasets/content";   // %LOCALAPPDATA%
 #elif defined(__APPLE__)
     const char* homeDir = getenv("HOME");
     std::string contentDir = std::string(homeDir ? homeDir : "/root") + "/Library/Application Support/EWOCvj2/datasets/content";
@@ -593,7 +593,7 @@ bool ReCoNetInstaller::isDatasetDownloaded() {
 
     // Check for video frame sequences (at least 400 sequences for temporal training)
 #ifdef _WIN32
-    std::string videoDir = "C:/ProgramData/EWOCvj2/datasets/video";
+    std::string videoDir = getProgramDataPath() + "/EWOCvj2/datasets/video";   // %LOCALAPPDATA%
 #elif defined(__APPLE__)
     std::string videoDir = std::string(homeDir ? homeDir : "/root") + "/Library/Application Support/EWOCvj2/datasets/video";
 #else
@@ -1594,7 +1594,7 @@ void ReCoNetInstaller::installAllThread(ReCoNetInstallConfig config) {
     // Step 5: Download training datasets if not already present
     if (!isDatasetDownloaded()) {
 #ifdef _WIN32
-        std::string scriptsDir = "C:/ProgramData/EWOCvj2/scripts";
+        std::string scriptsDir = getProgramDataPath() + "/EWOCvj2/scripts";   // %LOCALAPPDATA%
 #elif defined(__APPLE__)
         const char* homeDir5 = getenv("HOME");
         std::string scriptsDir = std::string(homeDir5 ? homeDir5 : "/root") + "/Library/Application Support/EWOCvj2/scripts";

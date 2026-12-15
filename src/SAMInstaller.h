@@ -61,7 +61,7 @@ struct SAMInstallConfig {
  * Usage:
  *   SAMInstaller installer;
  *   SAMInstallConfig config;
- *   config.installDir = "C:/ProgramData/EWOCvj2/ComfyUI";
+ *   config.installDir = "C:/Users/<you>/AppData/Local/EWOCvj2/ComfyUI";   // mainprogram->programData + "/EWOCvj2/ComfyUI"
  *
  *   installer.setProgressCallback([](const SAMInstallProgress& p) {
  *       std::cout << p.status << " " << p.percentComplete << "%" << std::endl;
