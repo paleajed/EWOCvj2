@@ -444,10 +444,9 @@ std::vector<std::pair<int, std::string>> VideoDatasetDownloader::searchPexelsVid
         }
     }
 
-    std::string url = "https://api.pexels.com/videos/search?query=" + encodedQuery + "&per_page=" + std::to_string(perPage);
-    std::string authHeader = "Authorization: " + currentConfig.pexelsApiKey;
+    std::string url = currentConfig.pexelsSearchUrl + "?query=" + encodedQuery + "&per_page=" + std::to_string(perPage);
 
-    std::string response = httpGet(url, authHeader);
+    std::string response = httpGet(url, "");
     if (response.empty()) {
         return results;
     }

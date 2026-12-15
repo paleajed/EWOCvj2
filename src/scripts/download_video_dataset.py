@@ -12,11 +12,22 @@ import subprocess
 import shutil
 
 # Pexels API configuration
-PEXELS_API_KEY = "YJApZD6dShnhYgWIvD9WCC3OB18anYV7Zg4Bio0UVES92e3oCW4xsP2e"
-PEXELS_API_URL = "https://api.pexels.com/videos/search"
+# Searches go through our proxy, which holds the API key (src/server/pexels.php)
+PEXELS_API_URL = "https://www.ewocprojects.com/pexels.php"
 
 # Output configuration
-OUTPUT_DIR = "C:/ProgramData/EWOCvj2/datasets/video"
+def _user_data_root():
+    """Per-user EWOCvj2 data folder (matches mainprogram->programData + "/EWOCvj2")."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.path.expanduser("~/.local/share")
+    return os.path.join(base, "EWOCvj2").replace("\\", "/")
+
+USER_DATA_ROOT = _user_data_root()
+OUTPUT_DIR = USER_DATA_ROOT + "/datasets/video"
 TEMP_DIR = os.path.join(OUTPUT_DIR, "_temp_videos")
 TARGET_RESOLUTION = 1024
 FRAMES_PER_SEQUENCE = 2
@@ -67,8 +78,8 @@ def find_ffmpeg():
         "C:/ffmpeg/bin/ffmpeg.exe",
         "C:/ffmpeg/bin/ffprobe.exe",
         # ComfyUI portable location
-        "C:/ProgramData/EWOCvj2/ComfyUI/python_embeded/Scripts/ffmpeg.exe",
-        "C:/ProgramData/EWOCvj2/ComfyUI/python_embeded/Scripts/ffprobe.exe",
+        USER_DATA_ROOT + "/ComfyUI/python_embeded/Scripts/ffmpeg.exe",
+        USER_DATA_ROOT + "/ComfyUI/python_embeded/Scripts/ffprobe.exe",
         # Chocolatey install
         "C:/ProgramData/chocolatey/bin/ffmpeg.exe",
         "C:/ProgramData/chocolatey/bin/ffprobe.exe",
@@ -141,7 +152,7 @@ def search_pexels_videos(query, per_page=15, page=1):
     url = f"{PEXELS_API_URL}?query={urllib.parse.quote(query)}&per_page={per_page}&page={page}"
 
     req = urllib.request.Request(url)
-    req.add_header("Authorization", PEXELS_API_KEY)
+    req.add_header("User-Agent", "EWOCvj2-VideoDataset/1.0")
 
     try:
         with urllib.request.urlopen(req, timeout=30) as response:

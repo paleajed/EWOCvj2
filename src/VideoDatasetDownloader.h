@@ -45,7 +45,7 @@ struct VideoDatasetProgress {
  */
 struct VideoDatasetConfig {
     std::string outputDir = "";  // Set by caller: getProgramDataPath() + "/EWOCvj2/datasets/video" (%LOCALAPPDATA% on Windows)
-    std::string pexelsApiKey = "YJApZD6dShnhYgWIvD9WCC3OB18anYV7Zg4Bio0UVES92e3oCW4xsP2e";
+    std::string pexelsSearchUrl = "https://www.ewocprojects.com/pexels.php";  // our proxy (src/server/pexels.php) holds the API key
     int targetSequences = 500;      // Total frame pairs to collect
     int sequencesPerVideo = 20;     // Max frame pairs per video
     int targetResolution = 1024;    // Output frame size (square)
