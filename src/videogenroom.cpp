@@ -4036,7 +4036,11 @@ void VideoGenRoom::handle() {
             // HAP format uses compressed textures (DXT1/DXT5)
             int vidformat = item->layer->vidformat;
             int compression = item->layer->decresult->compression;
-            if (vidformat == AV_CODEC_ID_HAP) {
+            if (item->layer->decresult->yuv) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, item->layer->decresult->width,
+                             item->layer->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                yuv_to_texture(item->layer, item->tex);
+            } else if (vidformat == AV_CODEC_ID_HAP) {
                 if (compression == 187 || compression == 171) {
                     // DXT1 (HAP basic)
                     glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
@@ -6372,7 +6376,7 @@ skip_encoding:
         lock3.unlock();
 
         // Check decode result is valid
-        if (!item->layer->decresult || !item->layer->decresult->data) {
+        if (!item->layer->decresult || (!item->layer->decresult->data && !item->layer->decresult->yuv)) {
             std::cerr << "[VideoGenRoom] ERROR: Decode result is null" << std::endl;
             delete item;
             return;
@@ -6401,7 +6405,10 @@ skip_encoding:
         // HAP format uses compressed textures (DXT1/DXT5)
         int vidformat = item->layer->vidformat;
         int compression = item->layer->decresult->compression;
-        if (vidformat == AV_CODEC_ID_HAP) {
+        if (item->layer->decresult->yuv) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA_INTERNAL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            yuv_to_texture(item->layer, item->tex);
+        } else if (vidformat == AV_CODEC_ID_HAP) {
             // HAP compressed texture upload
             if (compression == 187 || compression == 171) {
                 // DXT1 (HAP basic)

@@ -70,6 +70,8 @@ extern "C" {
 
 // my own header
 #include "program.h"
+#include "HwDecode.h"
+#include "RawStream.h"
 #include "AIStyleTransfer.h"
 
 
@@ -4176,6 +4178,7 @@ Layer::~Layer() {
         }
         //delete this->currclip;   because currclip is reused for new replacement layer
     }
+    av_frame_free(&this->decresult->yuvframe);
     delete this->decresult;
 
     if (this->lpst) {
@@ -4436,6 +4439,11 @@ bool Layer::initialize(int w, int h) {
     return succes;
 }
 
+// Hap and Hap Alpha go straight into a compressed texture; every other variant needs a shader.
+static bool hap_is_direct(int compression) {
+    return compression == 187 || compression == 171 || compression == 190 || compression == 174;
+}
+
 bool Layer::initialize(int w, int h, int compression) {
     if (this->vidopen) return false;
     int bsize;
@@ -4490,7 +4498,8 @@ bool Layer::initialize(int w, int h, int compression) {
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &sh);
 #endif
     GLint intf;
-    if (this->vidformat == AV_CODEC_ID_HAP) {
+    const bool compressedtex = (this->vidformat == AV_CODEC_ID_HAP && hap_is_direct(compression));
+    if (compressedtex) {
         if (compression == 187 || compression == 171) {
             intf = GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
         } else if (compression == 190 || compression == 174) {
@@ -4530,7 +4539,7 @@ bool Layer::initialize(int w, int h, int compression) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-        if (this->vidformat == AV_CODEC_ID_HAP) {
+        if (compressedtex) {
             if (compression == 187 || compression == 171) {
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -6001,31 +6010,59 @@ static void apply_sws_colorspace(struct SwsContext *sws_ctx, AVCodecContext *dec
 
 // HDR -> SDR: the picture is converted to 8-bit RGB by sws_scale, which knows nothing about PQ
 // (SMPTE 2084) or HLG transfer functions, so HDR material would come out dark and washed out.
-// Both curves are applied per R'G'B' channel by the spec, so a 256-entry table per channel does the
-// whole tone map: decode the curve to linear light, scale to the SDR reference white (203 nits),
-// roll off the highlights (extended Reinhard), re-encode with an sDR gamma.  Approximate -
-// the BT.2020 gamut is not converted to BT.709 (colours look slightly desaturated).
+// Decode the curve to linear light, scale to the SDR reference white (203 nits), bring BT.2020
+// colours to BT.709, roll off the highlights (extended Reinhard), re-encode with an sDR gamma.
+// The same as the conversion shader in program.cpp does.
+static double hdr_to_light(double v, int trc) {     // 1.0 = 203 nits
+    double nits;
+    if (trc == AVCOL_TRC_SMPTE2084) {
+        const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
+        const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+        double p = std::pow(v, 1.0 / m2);
+        double num = std::max(p - c1, 0.0);
+        double den = c2 - c3 * p;
+        nits = 10000.0 * std::pow(den > 0.0 ? num / den : 0.0, 1.0 / m1);
+    } else {    // AVCOL_TRC_ARIB_STD_B67 (HLG), 1000 nit nominal peak, system gamma 1.2
+        const double a = 0.17883277, b = 0.28466892, c = 0.55991073;
+        double e = (v <= 0.5) ? (v * v) / 3.0 : (std::exp((v - c) / a) + b) / 12.0;
+        nits = 1000.0 * std::pow(e, 1.2);
+    }
+    return nits / 203.0;
+}
+
+static uint8_t light_to_display(double x) {
+    const double lw = 1000.0 / 203.0;            // white point of the roll-off
+    double t = x * (1.0 + x / (lw * lw)) / (1.0 + x);
+    t = std::min(std::max(t, 0.0), 1.0);
+    return (uint8_t)std::lround(std::pow(t, 1.0 / 2.2) * 255.0);
+}
+
+// BT.709 primaries: the channels don't mix, one 256 entry table does the whole tone map
 static void build_hdr_lut(uint8_t *lut, int trc) {
-    for (int i = 0; i < 256; i++) {
-        double v = i / 255.0;
-        double nits;
-        if (trc == AVCOL_TRC_SMPTE2084) {
-            const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
-            const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
-            double p = std::pow(v, 1.0 / m2);
-            double num = std::max(p - c1, 0.0);
-            double den = c2 - c3 * p;
-            nits = 10000.0 * std::pow(den > 0.0 ? num / den : 0.0, 1.0 / m1);
-        } else {    // AVCOL_TRC_ARIB_STD_B67 (HLG), 1000 nit nominal peak, system gamma 1.2
-            const double a = 0.17883277, b = 0.28466892, c = 0.55991073;
-            double e = (v <= 0.5) ? (v * v) / 3.0 : (std::exp((v - c) / a) + b) / 12.0;
-            nits = 1000.0 * std::pow(e, 1.2);
+    for (int i = 0; i < 256; i++) lut[i] = light_to_display(hdr_to_light(i / 255.0, trc));
+}
+
+// BT.2020 primaries: the gamut conversion mixes the channels, in linear light
+static void tonemap_bt2020(uint8_t *p, size_t npix, int trc) {
+    static thread_local int built = -1;
+    static thread_local float light[256];
+    static thread_local uint8_t display[4096];    // indexed by sqrt(light / 50): fine steps near black
+    if (built != trc) {
+        for (int i = 0; i < 256; i++) light[i] = (float)hdr_to_light(i / 255.0, trc);
+        for (int i = 0; i < 4096; i++) {
+            const double s = i / 4095.0;
+            display[i] = light_to_display(s * s * 50.0);
         }
-        double x = nits / 203.0;                     // relative to SDR reference white
-        const double lw = 1000.0 / 203.0;            // white point of the roll-off
-        double t = x * (1.0 + x / (lw * lw)) / (1.0 + x);
-        t = std::min(std::max(t, 0.0), 1.0);
-        lut[i] = (uint8_t)std::lround(std::pow(t, 1.0 / 2.2) * 255.0);
+        built = trc;
+    }
+    auto out = [](float x) {
+        return display[x <= 0.0f ? 0 : std::min((int)(std::sqrt(x / 50.0f) * 4095.0f + 0.5f), 4095)];
+    };
+    for (size_t i = 0; i < npix; i++, p += 4) {
+        const float r = light[p[0]], g = light[p[1]], b = light[p[2]];
+        p[0] = out(1.660491f * r - 0.587641f * g - 0.072850f * b);     // BT.2087
+        p[1] = out(-0.124550f * r + 1.132900f * g - 0.008349f * b);
+        p[2] = out(-0.018151f * r - 0.100579f * g + 1.118730f * b);
     }
 }
 
@@ -6121,6 +6158,53 @@ float Layer::sarfactor() {
     return (float)((this->rotation == 90 || this->rotation == 270) ? 1.0 / s : s);
 }
 
+// Unpacked-texture buffers of one decode thread, reused once neither decresult nor the render
+// thread holds them.
+static std::shared_ptr<DxvFrame> pooled_block_frame() {
+    static thread_local std::shared_ptr<DxvFrame> pool[3];
+    for (auto &slot : pool) {
+        if (!slot) slot = std::make_shared<DxvFrame>();
+        if (slot.use_count() == 1) return slot;
+    }
+    return std::make_shared<DxvFrame>();
+}
+
+// DXV for layers that show on the GPU: unpack the packet to its compressed textures instead of
+// letting FFmpeg decode it to pixels.  Returns like decode_video_packet(), or -2 to leave this
+// packet to FFmpeg.  Called with video_dec_ctx_mutex held.
+static int decode_dxv_packet(Layer *lay, bool show) {
+    if (!lay->decpkt->data || lay->decpkt->size <= 0) return 2;    // end of file, nothing is buffered
+    av_frame_unref(lay->decframe);      // no frame timestamps: callers use the packet's
+    if (!show) return 1;                // every DXV frame is a key frame: nothing to feed a decoder
+
+    std::shared_ptr<DxvFrame> frame = pooled_block_frame();
+
+    if (!dxv_unpack(lay->decpkt->data, lay->decpkt->size, lay->video_dec_ctx->width,
+                    lay->video_dec_ctx->height, *frame) || !dxv_gpu_supported(*frame)) {
+        return -2;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(lay->decresult_mutex);
+        lay->decresult->dxv = frame;
+        lay->decresult->yuv = true;
+        lay->decresult->hap = false;
+        lay->decresult->rotation = 0;
+        lay->decresult->width = frame->width;
+        lay->decresult->height = frame->height;
+        lay->decresult->size = frame->width * frame->height * 4;
+        lay->decresult->newdata = true;
+        if (lay->clonesetnr != -1) {
+            for (Layer *clay : *mainmix->clonesets[lay->clonesetnr]) {
+                if (clay == lay) continue;
+                std::lock_guard<std::mutex> clonelock(clay->decresult_mutex);
+                clay->decresult->newdata = true;
+            }
+        }
+    }
+    return 1;
+}
+
 static int decode_video_packet(Layer *lay, bool show) {
     // Video decoding logic extracted from decode_packet
     int ret = 0;
@@ -6142,6 +6226,11 @@ static int decode_video_packet(Layer *lay, bool show) {
         // "packet" that's really just initialization data, with no real packet framing,
         // isn't something any standard player does and could leave the decoder's
         // internal state subtly wrong without ever surfacing as an explicit error.
+
+        if (lay->vidformat == AV_CODEC_ID_DXV && lay->gpuconvert && !lay->vidopen) {
+            int r = decode_dxv_packet(lay, show);
+            if (r != -2) return r;
+        }
 
         int err2 = 0;
         if (!lay->vidopen) {
@@ -6205,12 +6294,60 @@ static int decode_video_packet(Layer *lay, bool show) {
                 av_frame_unref(lay->decframe);
                 return 0;
             }
+            // Hardware decoded: copy back only pictures that are shown, the ones decoded on the
+            // way to a seek target stay on the GPU
+            if (!hw_decode_download(lay->decframe)) {
+                av_frame_unref(lay->decframe);
+                return 0;
+            }
+            // some files only say in the pictures themselves that they are HDR
+            if (lay->decframe->color_trc == AVCOL_TRC_SMPTE2084 || lay->decframe->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+                lay->ishdr = true;
+            }
             // The stored picture size can change mid-stream (resolution switch): rebuild the
             // decode buffers and sws_ctx for the new size before converting.
             if (lay->decframe->width > 0 && lay->decframe->height > 0 &&
                 (lay->decframe->width != lay->dec_w || lay->decframe->height != lay->dec_h)) {
                 if (!realloc_decode_buffers(lay, lay->decframe)) return -1;
             }
+            // the other layers of a clone set show the same new picture
+            auto flag_clones = [lay]() {
+                if (lay->clonesetnr == -1) return;
+                for (Layer *clay : *mainmix->clonesets[lay->clonesetnr]) {
+                    if (clay == lay) continue;
+                    std::lock_guard<std::mutex> lock(clay->decresult_mutex);
+                    clay->decresult->newdata = true;
+                }
+            };
+
+            // GPU colour conversion: hand the decoder's planes to the render thread as they are
+            // (a reference, no copy).  Formats the shader can't read fall through to sws_scale.
+            if (lay->gpuconvert && yuv_gpu_supported(lay->decframe)) {
+                int cs, rng;
+                sws_colorspace_params(lay->video_dec_ctx, lay->decframe, cs, rng);
+                int trc = (lay->decframe->color_trc != AVCOL_TRC_UNSPECIFIED) ? lay->decframe->color_trc : lay->video_dec_ctx->color_trc;
+
+                std::lock_guard<std::mutex> lock(lay->decresult_mutex);
+                if (!lay->decresult->yuvframe) lay->decresult->yuvframe = av_frame_alloc();
+                AVFrame *dst = lay->decresult->yuvframe;
+                av_frame_unref(dst);
+                if (av_frame_ref(dst, lay->decframe) < 0) return 0;
+                // the resolved values: SWS_CS_* numbers are the matching AVColorSpace numbers
+                dst->colorspace = (AVColorSpace)cs;
+                dst->color_range = rng ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+                dst->color_trc = (AVColorTransferCharacteristic)trc;
+                lay->decresult->yuv = true;
+                lay->decresult->dxv.reset();
+                lay->decresult->hap = false;
+                lay->decresult->rotation = lay->rotation;
+                lay->decresult->width = lay->vid_w();
+                lay->decresult->height = lay->vid_h();
+                lay->decresult->size = lay->decresult->width * lay->decresult->height * 4;
+                lay->decresult->newdata = true;
+                flag_clones();
+                return 1;
+            }
+
             if (lay->decframe->format != lay->sws_src_pix_fmt) {
                 // The actually-decoded frame's pixel format doesn't match what sws_ctx was
                 // built for (see thread_vidopen()) — the container-probed format was wrong
@@ -6253,10 +6390,14 @@ static int decode_video_packet(Layer *lay, bool show) {
                             0, sh, scratch_data, scratch_linesize);
             if (h < 1) return 0;
 
-            // HDR (PQ / HLG) -> SDR tone map, per channel through a table
+            // HDR (PQ / HLG) -> SDR tone map
             {
                 int trc = (lay->decframe->color_trc != AVCOL_TRC_UNSPECIFIED) ? lay->decframe->color_trc : lay->video_dec_ctx->color_trc;
-                if (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67) {
+                int prim = (lay->decframe->color_primaries != AVCOL_PRI_UNSPECIFIED) ? lay->decframe->color_primaries : lay->video_dec_ctx->color_primaries;
+                if ((trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67) &&
+                    (prim == AVCOL_PRI_BT2020 || prim == AVCOL_PRI_UNSPECIFIED)) {
+                    tonemap_bt2020(lay->rgbscratch, (size_t)sw * sh, trc);
+                } else if (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67) {
                     if (lay->hdr_trc != trc) {
                         build_hdr_lut(lay->hdr_lut, trc);
                         lay->hdr_trc = trc;
@@ -6283,6 +6424,7 @@ static int decode_video_packet(Layer *lay, bool show) {
 
             {
                 lay->decresult->hap = false;
+                lay->decresult->yuv = false;
                 lay->decresult->data = (char*)lay->rgbframe->data[0];
                 lay->decresult->width = lay->vid_w();
                 lay->decresult->height = lay->vid_h();
@@ -6290,15 +6432,7 @@ static int decode_video_packet(Layer *lay, bool show) {
                 lay->decresult->size = lay->decresult->width * lay->decresult->height * 4;
             }
 
-            if (lay->clonesetnr != -1) {
-                std::unordered_set<Layer*>::iterator it;
-                for (it = mainmix->clonesets[lay->clonesetnr]->begin(); it != mainmix->clonesets[lay->clonesetnr]->end(); it++) {
-                    Layer* clay = *it;
-                    if (clay == lay) continue;
-                    std::lock_guard<std::mutex> lock(clay->decresult_mutex);
-                    clay->decresult->newdata = true;
-                }
-            }
+            flag_clones();
         }
             return 1;  // Successfully decoded and displayed frame
         }
@@ -6764,6 +6898,29 @@ static void process_audio(Layer *lay, float framenr, bool scritched) {
     }
 }
 
+// Next packet for the video decoder.  With frame threading (and B-frames) the decoder still holds
+// pictures when the file ends: from then on hand it empty packets, which makes it give them out one
+// by one (decode_video_packet() returns 2 and flushes once it is empty).  False = stop decoding.
+static bool read_video_or_drain(Layer *lay) {
+    if (lay->closethread) return false;
+    av_packet_unref(lay->decpkt);
+    int r = av_read_frame(lay->video, lay->decpkt);
+    if (r >= 0) {
+        lay->draincount = 0;
+        return true;
+    }
+    if (lay->video->pb && lay->video->pb->error < 0) {
+        lay->io_error = true;
+        return false;
+    }
+    if (++lay->draincount > 64) {     // more than any decoder holds: don't spin on a broken stream
+        lay->draincount = 0;
+        return false;
+    }
+    lay->decpkt->stream_index = lay->video_stream_idx;    // data == nullptr, size == 0: drain
+    return true;
+}
+
 void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
 {
     /*if (this->infront >= framenr - prevframe) {
@@ -6863,10 +7020,16 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
                 // any in-progress interlaced field pairing. For interlaced content that
                 // can make the first frame or two decoded right after a flush come out
                 // as a lone field's data rendered as a full frame. Decode and discard one
-                // frame here to let the decoder resettle before anything is actually shown.
-                if (av_read_frame(this->video, this->decpkt) >= 0) {
-                    if (this->decpkt->stream_index == this->video_stream_idx) {
-                        decode_video_packet(this, false);
+                // picture here to let the decoder resettle before anything is actually shown.
+                // (One picture out, not one packet in: a threaded decoder returns nothing for
+                // the first packets.)
+                AVFieldOrder order = this->video_stream->codecpar->field_order;
+                if (order != AV_FIELD_PROGRESSIVE && order != AV_FIELD_UNKNOWN) {
+                    while (read_video_or_drain(this)) {
+                        if (this->decpkt->stream_index == this->video_stream_idx &&
+                            decode_video_packet(this, false) != 0) {
+                            break;
+                        }
                     }
                     av_packet_unref(this->decpkt);
                 }
@@ -6894,8 +7057,7 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
         process_audio(this, framenr, scr);
 
         if (small_forward_gap) {
-            int r0 = av_read_frame(this->video, this->decpkt);
-            if (r0 < 0) { if (this->video->pb && this->video->pb->error < 0) this->io_error = true; return; }
+            if (!read_video_or_drain(this)) return;
             while (true) {
                 // decode sequentially frames starting from wherever we already are up to
                 // current framenr - same catch-up logic as the seek-based path below, just
@@ -6906,7 +7068,7 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
                         // EAGAIN - decoder needs more input packets; no frame was
                         // actually received, so there's nothing valid to measure
                         // a position from yet.
-                        av_read_frame(this->video, this->decpkt);
+                        if (!read_video_or_drain(this)) return;
                         continue;
                     }
                     // Use the decoded frame's own pts, not the packet's just sent:
@@ -6921,8 +7083,7 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
                     }
                     process_audio(this, framenr, scr);
                 }
-                int r = av_read_frame(this->video, this->decpkt);
-                if (r < 0) { if (this->video->pb && this->video->pb->error < 0) this->io_error = true; return; }
+                if (!read_video_or_drain(this)) return;
             }
             this->scritched = false;
             scr = 0;
@@ -6967,7 +7128,7 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
                             }
                         }
                     }
-                    av_read_frame(this->video, this->decpkt);
+                    if (!read_video_or_drain(this)) return;
                     this->scritched = false;
                     scr = 0;
                     while (true) {
@@ -6979,7 +7140,7 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
                                 // EAGAIN - decoder needs more input packets; no frame was
                                 // actually received, so there's nothing valid to measure
                                 // a position from yet.
-                                av_read_frame(this->video, this->decpkt);
+                                if (!read_video_or_drain(this)) return;
                                 continue;
                             }
                             // Use the decoded frame's own pts, not the packet's just sent:
@@ -6996,8 +7157,7 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
                             }
                             process_audio(this, framenr, scr);
                         }
-                        int r = av_read_frame(this->video, this->decpkt);
-                        if (r < 0) { if (this->video->pb && this->video->pb->error < 0) this->io_error = true; return; }
+                        if (!read_video_or_drain(this)) return;
                         // Let main video loop handle audio packets more naturally
                     }
                 }
@@ -7005,18 +7165,18 @@ void Layer::get_cpu_frame(int framenr, int prevframe, int errcount)
             this->scritched = false;
             scr = 0;
         }
-        { int r = av_read_frame(this->video, this->decpkt); if (r < 0) { if (this->video->pb && this->video->pb->error < 0) this->io_error = true; return; } }
+        if (!read_video_or_drain(this)) return;
         while (true) {
             int result = decode_video_packet(this, true);
             if (result == 0) {
                 // EAGAIN - decoder needs more input packets
-                av_read_frame(this->video, this->decpkt);
+                if (!read_video_or_drain(this)) return;
                 continue;
             }
             if (this->decpkt->stream_index == this->video_stream_idx) {
                 break;
             }
-            av_read_frame(this->video, this->decpkt);
+            if (!read_video_or_drain(this)) return;
         }
 
         this->prevframe = this->frame;
@@ -7156,6 +7316,102 @@ static bool hap_parse_chunk_table(const unsigned char *frameData, size_t frameLe
     return true;
 }
 
+// A Hap image section after its header: the second-stage compressor is the high nibble of the
+// type byte (0xA none, 0xB Snappy, 0xC chunks).  Sets `out` to the decompressed size, and
+// decompresses into dst when that is given.
+static bool hap_decompress_section(uint8_t type, const unsigned char *data, size_t len,
+                                   char *dst, size_t &out) {
+    const int compressor = type & 0xF0;
+    out = 0;
+    if (compressor == 0xC0) {
+        std::vector<unsigned char> chunkCompressor;
+        std::vector<uint32_t> chunkSize;
+        std::vector<uint32_t> chunkOffset;
+        const unsigned char *chunkDataStart = nullptr;
+        size_t chunkDataLen = 0;
+        if (!hap_parse_chunk_table(data, len, chunkCompressor, chunkSize, chunkOffset, chunkDataStart,
+                                   chunkDataLen)) {
+            return false;
+        }
+        for (size_t ci = 0; ci < chunkSize.size(); ci++) {
+            const char *chunk = (const char*)(chunkDataStart + chunkOffset[ci]);
+            size_t u = chunkSize[ci];
+            if (chunkCompressor[ci] == 0x0B) {
+                if (snappy_uncompressed_length(chunk, chunkSize[ci], &u) != SNAPPY_OK) return false;
+                if (dst && snappy_uncompress(chunk, chunkSize[ci], dst + out, &u) != SNAPPY_OK) return false;
+            } else if (dst) {
+                memcpy(dst + out, chunk, u);
+            }
+            out += u;
+        }
+    } else if (compressor == 0xB0) {
+        size_t u = 0;
+        if (snappy_uncompressed_length((const char*)data, len, &u) != SNAPPY_OK) return false;
+        if (dst && snappy_uncompress((const char*)data, len, dst, &u) != SNAPPY_OK) return false;
+        out = u;
+    } else if (compressor == 0xA0) {
+        if (dst) memcpy(dst, data, len);
+        out = len;
+    } else {
+        return false;
+    }
+    return out != 0;
+}
+
+// The variants that need a shader: decompress the image(s) of a frame into block textures.
+static bool hap_block_frame(const unsigned char *data, size_t len, uint8_t type, int w, int h,
+                            DxvFrame &out) {
+    if (w <= 0 || h <= 0) return false;
+    out.width = w;
+    out.height = h;
+    out.codedWidth = (w + 3) & ~3;
+    out.codedHeight = (h + 3) & ~3;
+    out.ctexSize = 0;
+    const size_t blocks = (size_t)(out.codedWidth / 4) * (out.codedHeight / 4);
+
+    auto unpack = [](uint8_t t, const unsigned char *d, size_t l, std::vector<uint8_t> &dst, size_t need) {
+        size_t n = 0;
+        if (!hap_decompress_section(t, d, l, nullptr, n) || n < need) return false;
+        dst.resize(n);
+        return hap_decompress_section(t, d, l, (char*)dst.data(), n);
+    };
+
+    if (type == 0x0D) {
+        // several images in one frame: the only combination is Hap Q Alpha (YCoCg + alpha)
+        bool colour = false, alpha = false;
+        size_t pos = 0;
+        while (pos + 8 <= len) {
+            HapSection s = hap_read_section_header(data + pos);
+            const unsigned char *body = data + pos + s.headerLen;
+            if (pos + s.headerLen + s.dataSize > len) return false;
+            if ((s.type & 0x0F) == 0x0F) {
+                if (!unpack(s.type, body, s.dataSize, out.tex, blocks * 16)) return false;
+                colour = true;
+            } else if ((s.type & 0x0F) == 0x01) {
+                if (!unpack(s.type, body, s.dataSize, out.ctex, blocks * 8)) return false;
+                alpha = true;
+            }
+            pos += s.headerLen + s.dataSize;
+        }
+        if (!colour || !alpha) return false;
+        out.kind = DxvFrame::HAPQA;
+        out.texSize = blocks * 16;
+        out.ctexSize = blocks * 8;
+        return true;
+    }
+
+    switch (type & 0x0F) {
+        case 0x0F: out.kind = DxvFrame::HAPQ; break;
+        case 0x01: out.kind = DxvFrame::HAPA; break;
+        case 0x0C: out.kind = DxvFrame::BC7; break;
+        case 0x02: out.kind = DxvFrame::BC6U; break;
+        case 0x03: out.kind = DxvFrame::BC6S; break;
+        default: return false;
+    }
+    out.texSize = blocks * (out.kind == DxvFrame::HAPA ? 8 : 16);
+    return unpack(type, data, len, out.tex, out.texSize);
+}
+
 bool Layer::get_hap_frame() {
 // Decompresses a video frame using Snappy and manages resource allocation for frame data.
     if (!this->video) return false;
@@ -7205,56 +7461,55 @@ bool Layer::get_hap_frame() {
     if (*bptrData == 0 && *(bptrData + 1) == 0 && *(bptrData + 2) == 0) {
         headerl = 8;
     }
-    int comp = (unsigned char)*(bptrData + 3);
+    // Per-frame HAP type byte - not vidformat, which only says "this is HAP": the high nibble is
+    // the second-stage compressor, the low nibble the pixel format (0x0D: several images).
+    const uint8_t type = (unsigned char)*(bptrData + 3);
+    const unsigned char *payload = (const unsigned char*)bptrData + headerl;
+    const size_t payloadSize = size - headerl;
     {
         std::lock_guard<std::mutex> lock(this->decresult_mutex);
-        this->decresult->compression = hap_normalize_compression((unsigned char)*(bptrData + 3));
+        this->decresult->compression = hap_normalize_compression(type);
     }
-    // Per-frame HAP compressor+format byte (comp, read just above) - not
-    // vidformat, which is just ffmpeg's generic codec_id for "this is HAP"
-    // (its numeric value even varies by ffmpeg build/version) and never
-    // encodes the compressor sub-variant either way. 187/190 = 0xBB/0xBE
-    // (Snappy+DXT1 / Snappy+DXT5) - matches the compression checks used
-    // elsewhere in this file (e.g. line ~4048) for the same byte. A high
-    // nibble of 0xC0 (0xCB/0xCE/0xCF) means the frame is split into chunks
-    // with its own Decode Instructions Container instead of one Snappy blob.
-    bool isSnappy = (comp == 187 || comp == 190);
-    bool isChunked = (comp & 0xF0) == 0xC0;
 
-    std::vector<unsigned char> chunkCompressor;
-    std::vector<uint32_t> chunkSize;
-    std::vector<uint32_t> chunkOffset;
-    const unsigned char *chunkDataStart = nullptr;
-    size_t chunkDataLen = 0;
-
-    size_t frameDataSize = 0;
-    if (isChunked) {
-        if (!hap_parse_chunk_table((const unsigned char*)(bptrData + headerl), size - headerl,
-                                    chunkCompressor, chunkSize, chunkOffset, chunkDataStart, chunkDataLen)) {
-            av_packet_unref(this->decpkt);
-            return false;
+    if (!hap_is_direct(hap_normalize_compression(type))) {
+        // Hap Q, Q Alpha, Alpha-only, R and HDR: unpacked here, converted by yuv_to_texture()
+        int w, h;
+        {
+            std::lock_guard<std::mutex> ctx_lock(this->video_dec_ctx_mutex);
+            w = this->video_dec_ctx->width;
+            h = this->video_dec_ctx->height;
         }
-        for (size_t ci = 0; ci < chunkSize.size(); ci++) {
-            if (chunkCompressor[ci] == 0x0B) {
-                size_t u = 0;
-                snappy_uncompressed_length((const char*)(chunkDataStart + chunkOffset[ci]), chunkSize[ci], &u);
-                frameDataSize += u;
-            } else {
-                frameDataSize += chunkSize[ci];
+        std::shared_ptr<DxvFrame> frame = pooled_block_frame();
+        bool ok = hap_block_frame(payload, payloadSize, type, w, h, *frame);
+        frame->hdrMap = this->video_stream->codecpar->color_trc == AVCOL_TRC_LINEAR;
+        frame->wideGamut = this->video_stream->codecpar->color_primaries == AVCOL_PRI_BT2020;
+        av_packet_unref(this->decpkt);
+        if (!ok) return false;
+        {
+            std::lock_guard<std::mutex> lock(this->decresult_mutex);
+            this->decresult->dxv = frame;
+            this->decresult->yuv = true;
+            this->decresult->hap = false;
+            this->decresult->rotation = 0;
+            this->decresult->width = w;
+            this->decresult->height = h;
+            this->decresult->size = w * h * 4;
+            if (!this->vidopen) this->decresult->newdata = true;
+        }
+        if (!this->vidopen && this->clonesetnr != -1) {
+            for (Layer *clay : *mainmix->clonesets[this->clonesetnr]) {
+                if (clay == this) continue;
+                std::lock_guard<std::mutex> lock(clay->decresult_mutex);
+                clay->decresult->newdata = true;
             }
         }
-        if (frameDataSize == 0) {
-            av_packet_unref(this->decpkt);
-            return false;
-        }
-    } else if (isSnappy) {
-        snappy_uncompressed_length(bptrData + headerl, size - headerl, &frameDataSize);
-        if (frameDataSize == 0) {
-            av_packet_unref(this->decpkt);
-            return false;
-        }
-    } else {
-        frameDataSize = size - headerl;
+        return true;
+    }
+
+    size_t frameDataSize = 0;
+    if (!hap_decompress_section(type, payload, payloadSize, nullptr, frameDataSize)) {
+        av_packet_unref(this->decpkt);
+        return false;
     }
 
     {
@@ -7279,28 +7534,14 @@ bool Layer::get_hap_frame() {
     {
         std::lock_guard<std::mutex> lock(this->databuf_mutex);
         if (this->databufready) {
-            if (isChunked) {
-                st = SNAPPY_OK;
-                size_t outOff = 0;
-                for (size_t ci = 0; ci < chunkSize.size() && st == SNAPPY_OK; ci++) {
-                    if (chunkCompressor[ci] == 0x0B) {
-                        size_t u = this->databufsize - outOff;
-                        st = snappy_uncompress((const char*)(chunkDataStart + chunkOffset[ci]), chunkSize[ci],
-                                                this->databuf[this->databufnum] + outOff, &u);
-                        outOff += u;
-                    } else {
-                        memcpy(this->databuf[this->databufnum] + outOff, chunkDataStart + chunkOffset[ci], chunkSize[ci]);
-                        outOff += chunkSize[ci];
-                    }
-                }
-            } else if (isSnappy) {
-                st = snappy_uncompress(bptrData + headerl, size - headerl, (char*)this->databuf[this->databufnum], &frameDataSize);
-            } else {
-                memcpy(this->databuf[this->databufnum], bptrData + headerl, frameDataSize);
+            size_t written = 0;
+            if (hap_decompress_section(type, payload, payloadSize, this->databuf[this->databufnum], written)) {
                 st = SNAPPY_OK;
             }
             {
                 std::lock_guard<std::mutex> lock2(this->decresult_mutex);
+                this->decresult->yuv = false;
+                this->decresult->dxv.reset();
                 this->decresult->data = this->databuf[this->databufnum];
                 this->decresult->size = frameDataSize;
             }
@@ -7362,7 +7603,8 @@ void Layer::get_frame(){
             if (this->decframe) av_frame_unref(this->decframe);
             {
                 std::lock_guard<std::mutex> lock(this->video_dec_ctx_mutex);
-                if (this->video_dec_ctx) avcodec_flush_buffers(this->video_dec_ctx);
+                // (not opened for Hap R / HDR, which FFmpeg can't decode)
+                if (this->video_dec_ctx && avcodec_is_open(this->video_dec_ctx)) avcodec_flush_buffers(this->video_dec_ctx);
             }
             if (this->video && this->ifmt) {
                 // The v4l2 demuxer calls VIDIOC_REQBUFS(0) before all mmap regions are
@@ -8286,7 +8528,33 @@ void Layer::display() {
                 else if (this->ndisource != nullptr) {
                     name = this->ndisource->getSourceInfo().name;
                 }
-                render_text(name, white, box->vtxcoords->x1 + 0.015f,
+                // cut the name off at the monitor's right edge
+                const float namemaxw = box->vtxcoords->w - 0.03f;
+                const std::string namekey = name + "\n" + std::to_string(namemaxw) + " " +
+                        std::to_string((int)glob->w) + "x" + std::to_string((int)glob->h);
+                if (namekey != this->monnamekey) {
+                    this->monnamekey = namekey;
+                    this->monnameshown = name;
+                    // measure offscreen (the texture of that measuring is deleted again if the name is cut)
+                    std::vector<float> wvec = render_text(name, white, 3.0f, 3.0f, 0.0005f, 0.0008f);
+                    if (textwvec_total(wvec) > namemaxw) {
+                        mainprogram->delete_text(name);
+                        float total = 0.0f;
+                        size_t nchars = 0;
+                        while (nchars < wvec.size() && total + wvec[nchars] <= namemaxw) {
+                            total += wvec[nchars];
+                            nchars++;
+                        }
+                        // cut after nchars characters (UTF-8 aware)
+                        size_t bytepos = 0;
+                        for (size_t c = 0; c < nchars && bytepos < name.size(); c++) {
+                            bytepos++;
+                            while (bytepos < name.size() && (((unsigned char) name[bytepos]) & 0xC0) == 0x80) bytepos++;
+                        }
+                        this->monnameshown = name.substr(0, bytepos);
+                    }
+                }
+                render_text(this->monnameshown, white, box->vtxcoords->x1 + 0.015f,
                 box->vtxcoords->y1 + box->vtxcoords->h - 0.09f, 0.0005f, 0.0008f);
                 if (this->ndisource != nullptr || this->type == ELEM_NDI) {
                     render_text("NDI", white, box->vtxcoords->x1 + 0.015f, box->vtxcoords->y1 + box->vtxcoords->h - 0.135f, 0.0005f, 0.0008f);
@@ -8299,15 +8567,15 @@ void Layer::display() {
                         render_text("SOURCE", white, box->vtxcoords->x1 + 0.015f, box->vtxcoords->y1 + box->vtxcoords->h - 0.135f, 0.0005f, 0.0008f);
                     }
                 }
-				else if (this->vidformat == AV_CODEC_ID_HAP) {
-					render_text("HAP", white, box->vtxcoords->x1 + 0.015f, box->vtxcoords->y1 + box->vtxcoords->h - 0.135f, 0.0005f, 0.0008f);
+				else if (this->vidformat == AV_CODEC_ID_HAP || this->vidformat == AV_CODEC_ID_DXV) {
+					render_text(std::string(this->vidformat == AV_CODEC_ID_DXV ? "DXV" : "HAP") + (this->ishdr ? " HDR" : ""), white, box->vtxcoords->x1 + 0.015f, box->vtxcoords->y1 + box->vtxcoords->h - 0.135f, 0.0005f, 0.0008f);
 				}
 				else {
                     if (this->type == ELEM_LIVE) {
                         render_text("LIVE INPUT", white, box->vtxcoords->x1 + 0.015f,
                                     box->vtxcoords->y1 + box->vtxcoords->h - 0.135f, 0.0005f, 0.0008f);
                     } else {
-                        render_text("CPU", red, box->vtxcoords->x1 + 0.015f,
+                        render_text(this->ishdr ? "CPU HDR" : "CPU", red,box->vtxcoords->x1 + 0.015f,
                                     box->vtxcoords->y1 + box->vtxcoords->h - 0.135f, 0.0005f, 0.0008f);
                     }
                 }
@@ -14364,7 +14632,7 @@ bool Layer::thread_vidopen() {
     {
         std::lock_guard<std::mutex> lock(this->video_dec_ctx_mutex);
         if (this->video_dec_ctx) {
-            avcodec_flush_buffers(this->video_dec_ctx);
+            if (avcodec_is_open(this->video_dec_ctx)) avcodec_flush_buffers(this->video_dec_ctx);
             avcodec_free_context(&this->video_dec_ctx);
         }
         this->video_dec_ctx = nullptr;
@@ -14382,6 +14650,15 @@ bool Layer::thread_vidopen() {
     if (this->videoseek) avformat_close_input(&this->videoseek);
     this->video = nullptr;
     this->liveinput = nullptr;
+    this->draincount = 0;
+    this->ishdr = false;
+    {
+        // drop the previous file's decoder planes
+        std::lock_guard<std::mutex> lock(this->decresult_mutex);
+        this->decresult->yuv = false;
+        this->decresult->dxv.reset();
+        if (this->decresult->yuvframe) av_frame_unref(this->decresult->yuvframe);
+    }
 
     if (!this->skip) {
         std::lock_guard<std::recursive_mutex> lk(mainprogram->busylayers_mutex);
@@ -14445,10 +14722,35 @@ bool Layer::thread_vidopen() {
     }
     //this->video->max_picture_buffer = 20000000;
 
+    // Raw streams (.hevc, .h264, ...) have no timing at all: play an MP4 copy that does
+    if (!this->ifmt && raw_stream_needs_timing(this->video)) {
+        std::string indexed;
+        avformat_close_input(&this->video);
+        if (!raw_stream_to_mp4(this->filename, indexed) ||
+            avformat_open_input(&this->video, indexed.c_str(), nullptr, nullptr) < 0 ||
+            avformat_find_stream_info(this->video, nullptr) < 0) {
+            this->filename = "";
+            mainmix->addlay = false;
+            mainprogram->openerr = true;
+            printf("%s\n", "Couldnt open raw video stream");
+            return 0;
+        }
+        this->filename = indexed;
+    }
+
     if (find_stream_index(&(this->video_stream_idx), this->video, AVMEDIA_TYPE_VIDEO) >= 0) {
         this->video_stream = this->video->streams[this->video_stream_idx];
         const AVCodec* dec = avcodec_find_decoder(this->video_stream->codecpar->codec_id);
         this->vidformat = this->video_stream->codecpar->codec_id;
+        // Hap R and Hap HDR: FFmpeg has no decoder and may not name the codec; get_hap_frame()
+        // only needs the packets
+        const uint32_t tag = this->video_stream->codecpar->codec_tag;
+        if (tag == MKTAG('H', 'a', 'p', '7') || tag == MKTAG('H', 'a', 'p', 'H')) {
+            this->vidformat = AV_CODEC_ID_HAP;
+        }
+        const AVColorTransferCharacteristic filetrc = this->video_stream->codecpar->color_trc;
+        this->ishdr = filetrc == AVCOL_TRC_SMPTE2084 || filetrc == AVCOL_TRC_ARIB_STD_B67 ||
+                      tag == MKTAG('H', 'a', 'p', 'H');
         {
             std::lock_guard<std::mutex> lock(this->video_dec_ctx_mutex);
             this->video_dec_ctx = avcodec_alloc_context3(dec);
@@ -14476,11 +14778,22 @@ bool Layer::thread_vidopen() {
             avcodec_parameters_to_context(this->video_dec_ctx, this->video_stream->codecpar);
             if (this->dummy) {
                 // Thumbnail/preview-only layer (e.g. order_paths()/get_videotex() fetching a
-                // single frame) - ffmpeg defaults to thread_count=0 (auto), which spins up one
-                // decode worker thread per CPU core and briefly hogs the machine for what's only
-                // ever a single-frame decode. Keep it to one thread here; real playback layers
-                // (dummy==false) keep auto-threading for real-time decode performance.
+                // single frame): one thread is enough.
                 this->video_dec_ctx->thread_count = 1;
+            } else {
+                // libavcodec's own default is 1.  Capped: many layers play at once, and every
+                // frame thread holds pictures of its own.
+                this->video_dec_ctx->thread_count = std::clamp((int)std::thread::hardware_concurrency(), 1, 6);
+                if (this->ifmt || this->type == ELEM_LIVE || (dec && dec->id == AV_CODEC_ID_DXV)) {
+                    // frame threading would delay live input by a frame per thread.  DXV is
+                    // unpacked by us (decode_dxv_packet()) and needs no delay either.
+                    this->video_dec_ctx->thread_type = FF_THREAD_SLICE;
+                }
+            }
+            // GPU video block where it has one for this codec.  Not for single thumbnail frames,
+            // and not for live input.
+            if (!this->dummy && !this->ifmt && this->type != ELEM_LIVE) {
+                hw_decode_attach(this->video_dec_ctx, dec);
             }
             avcodec_open2(this->video_dec_ctx, dec, nullptr);
         }
@@ -14531,8 +14844,13 @@ bool Layer::thread_vidopen() {
         }
         if (!cpu) {
             if (oldvidformat != -1) {
-                if (this->oldvidformat != AV_CODEC_ID_HAP) {
-                    // hap cpu change needs new texstorage
+                int newcompression;
+                {
+                    std::lock_guard<std::mutex> lock(this->decresult_mutex);
+                    newcompression = this->decresult->compression;
+                }
+                if (this->oldvidformat != AV_CODEC_ID_HAP || newcompression != this->oldcompression) {
+                    // hap cpu change, or another Hap variant, needs new texstorage
                     this->initialized = false;
                 }
             }
@@ -15749,6 +16067,9 @@ void Layer::load_frame() {
 	{
 		return;
 	}
+    // layers that are shown through here upload via yuv_to_texture(); others (previews, thumbnails,
+    // AI rooms) read RGBA bytes and keep sws_scale
+    this->gpuconvert = true;
     this->processed = false;
     bool check_newdata;
     {
@@ -15980,7 +16301,7 @@ void Layer::load_frame() {
                     // below) before the CPU overwrites it here.
                     WaitBuffer(srclay->syncobj);
 #endif
-                    if ((srclay->vidformat == AV_CODEC_ID_HAP)) {
+                    if (srclay->vidformat == AV_CODEC_ID_HAP && !srclay->decresult->yuv) {
                         // HAP format - protect databuf and decresult access
                         std::lock_guard<std::mutex> databuf_lock(srclay->databuf_mutex);
                         std::lock_guard<std::mutex> decresult_lock(srclay->decresult_mutex);
@@ -16006,8 +16327,10 @@ void Layer::load_frame() {
                             srclay->initialized = false;
                             return;
                         }
-                        memcpy(srclay->mapptr[0], srclay->decresult->data,
-                               srclay->decresult->size);
+                        if (!srclay->decresult->yuv) {
+                            memcpy(srclay->mapptr[0], srclay->decresult->data,
+                                   srclay->decresult->size);
+                        }
                     }
                 }
             }
@@ -16032,7 +16355,7 @@ void Layer::load_frame() {
 
         if ((!srclay->liveinput && srclay->initialized) || srclay->numf == 0) {
             if (1) {  // decresult contains new frame width, height, number of bitmaps && data
-                if ((srclay->vidformat == AV_CODEC_ID_HAP)) {
+                if (srclay->vidformat == AV_CODEC_ID_HAP && !srclay->decresult->yuv) {
                     // HAP video layers - snapshot decresult fields under lock
                     int compression, width, height;
                     size_t size;
@@ -16076,7 +16399,7 @@ void Layer::load_frame() {
                         }
                         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
                                         data_ptr);
-                    } else if (1) {
+                    } else if (!yuv_to_texture(srclay, srclay->texture)) {
                         int width, height;
                         size_t framesize;
                         {
@@ -16198,6 +16521,9 @@ Layer* Layer::open_image(const std::string path, bool init, bool dontdeleffs, bo
     this->shifty->value = 0.0f;
     this->scale->value = 1.0f;
 	this->decresult->hap = false;
+    this->decresult->yuv = false;
+    this->decresult->dxv.reset();
+    this->ishdr = false;
     this->ifmt = nullptr;
     this->decresult->data = (char*)this->loadedImage->getFrameData(0);
     this->decresult->newdata = true;

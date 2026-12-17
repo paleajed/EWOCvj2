@@ -60,6 +60,7 @@ extern "C" {
 
 // my own header
 #include "program.h"
+#include "HapHdr.h"
 #include "UPnPPortMapper.h"
 #include "RealESRGANWrapper.h"
 #include "RealESRGANInstaller.h"
@@ -186,13 +187,17 @@ static void upload_preview_video(Layer *pl, GLuint &tex) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     }
     glBindTexture(GL_TEXTURE_2D, tex);
-    if (pl->vidformat == AV_CODEC_ID_HAP) {
+    if (pl->vidformat == AV_CODEC_ID_HAP && !pl->decresult->yuv) {
         if (pl->decresult->compression == 187 || pl->decresult->compression == 171) {
             glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, pl->decresult->width, pl->decresult->height, 0, pl->decresult->size, pl->decresult->data);
         }
         else if (pl->decresult->compression == 190 || pl->decresult->compression == 174) {
             glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, pl->decresult->width, pl->decresult->height, 0, pl->decresult->size, pl->decresult->data);
         }
+    }
+    else if (pl->decresult->yuv) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pl->decresult->width, pl->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        yuv_to_texture(pl, tex);
     }
     else {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pl->decresult->width, pl->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pl->decresult->data);
@@ -220,6 +225,7 @@ Layer *open_preview_layer(const std::string &path, int &type, GLuint &videotex, 
         Layer *pl = new Layer(true);
         pl->dummy = true;
         pl->transfered = true;
+        pl->gpuconvert = true;      // upload_preview_video() can show GPU converted frames
         pl->open_video(0, path, true);
         // wait for video open
         std::unique_lock<std::mutex> olock(pl->endopenlock);
@@ -825,7 +831,7 @@ BinsMain::BinsMain() {
 			box->acolor[3] = 1.0f;
 			box->tooltiptitle = "Media bin element ";
 			box->tooltip = "Shows thumbnail of media bin element, either being a video file ("
-                           "grey border) or an image (white border) or a layer file (orange border) or a deck file (purple border) or mix file (green border).  Hovering over this element shows video resolution and video compression method (CPU or HAP).  Mousewheel skips through the element contents (previewed in larger monitor topright).  Leftdrag allows dragging to mix screen via wormgate, going past the right screen border.  Leftclickdrag allows moving elements inside the media bin. You can also box select elements.  Rightclickmenu allows among other things, HAP encoding and also loading of a yellowbordered grid-block of mediabin elements into one of the shelves. ";
+                           "tagged grey) or an image (tagged yellow) or a layer file (tagged orange) or a deck file (tagged purple) or mix file (tagged green).  Hovering over this element shows video resolution and video compression method (CPU or HAP).  Mousewheel skips through the element contents (previewed in larger monitor topright).  Leftdrag allows dragging to mix screen via wormgate, going past the right screen border.  Leftclickdrag allows moving elements inside the media bin. You can also box select elements.  Rightclickmenu allows among other things, HAP encoding and also loading of a yellowbordered grid-block of mediabin elements into one of the shelves. ";
 		}
 	}
 
@@ -2875,6 +2881,11 @@ void BinsMain::handle(bool draw) {
 								// (black backing under the content: transparent pixels show black, not the border color)
 								draw_box(red, black, px, py, pw, ph, -1);
 								draw_box(nullptr, black, px + 0.001f, py + 0.00185f, pw - 0.002f, ph - 0.0037f, previewsrc);
+								if (!binel->name.empty()) {
+									// the element's full name, aligned with the preview, moved left when it wouldn't fit on screen
+									const float namew = textwvec_total(render_text(binel->name.c_str(), white, px, 0.45f, 0.0005f, 0.0008f, 0, false, false));
+									render_text(binel->name, white, std::max(-0.99f, std::min(px, 0.99f - namew)), 0.45f, 0.0005f, 0.0008f);
+								}
 								if (this->previewtype == ELEM_IMAGE) {
 									int w = 0, h = 0;
 									if (mainprogram->prelay->loadedImage) {
@@ -2882,7 +2893,7 @@ void BinsMain::handle(bool draw) {
 										h = mainprogram->prelay->loadedImage->getFrameHeight((int)mainprogram->prelay->frame);
 									}
 									if (mainprogram->prelay->numf > 1) {
-										render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
+										render_text("MOUSEWHEEL searches through file", white, px, 0.40f, 0.0005f, 0.0008f);
 									}
 									render_text("IMAGE", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
 									render_text(std::to_string(w) + "x" + std::to_string(h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
@@ -2895,8 +2906,10 @@ void BinsMain::handle(bool draw) {
 										text_w = mainprogram->prelay->decresult->width;
 										text_h = mainprogram->prelay->decresult->height;
 									}
-									render_text("MOUSEWHEEL searches through file", white, 0.62f, 0.45f, 0.0005f, 0.0008f);
-									render_text(mainprogram->prelay->vidformat == AV_CODEC_ID_HAP ? "HAP" : "CPU", white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
+									render_text("MOUSEWHEEL searches through file", white, px, 0.40f, 0.0005f, 0.0008f);
+									std::string format = mainprogram->prelay->vidformat == AV_CODEC_ID_HAP ? "HAP" : mainprogram->prelay->vidformat == AV_CODEC_ID_DXV ? "DXV" : "CPU";
+									if (mainprogram->prelay->ishdr) format += " HDR";
+									render_text(format, white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0225f, 0.0005f, 0.0008f);
 									render_text(std::to_string(text_w) + "x" + std::to_string(text_h), white, box->vtxcoords->x1 + 0.0075f, box->vtxcoords->y1 + box->vtxcoords->h - 0.0675f, 0.0005f, 0.0008f);
 								}
 							}
@@ -5800,7 +5813,7 @@ std::tuple<std::string, std::string> BinsMain::hap_binel(BinElement *binel, BinE
 			avformat_find_stream_info(video, nullptr);
             find_stream_index(&idx, video, AVMEDIA_TYPE_VIDEO);
 			cpm = video->streams[idx]->codecpar;
-			if (cpm->codec_id == 188 || cpm->codec_id == 187) {
+			if (cpm->codec_id == 188 || cpm->codec_id == 187 || is_hap_stream(cpm)) {
     				apath = path;
     				rpath = mainprogram->docpath + safe_relative(path, mainprogram->docpath);
 				wfile.close();
@@ -5953,7 +5966,25 @@ static enum AVPixelFormat first_supported_pix_fmt(const AVCodec *codec, enum AVP
     return fallback;
 }
 
-void BinsMain::hap_encode(std::string srcpath, BinElement *binel, BinElement *bdm, int upscalemodel, bool bulkbin) {
+// Puts a finished encode in place, replacing what is there.  Windows won't rename over a file that
+// is open (a layer playing the previous encode), but lets its contents be overwritten.
+static void replace_file(const std::string &from, const std::string &to) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    if (!ec) return;
+    ec.clear();
+    fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        // keep the encode under its temporary name rather than lose it
+        printf("Can't overwrite %s (%s), the new encode is in %s\n", to.c_str(), ec.message().c_str(), from.c_str());
+        mainprogram->infostr = "Can't overwrite " + to;
+        return;
+    }
+    fs::remove(from, ec);
+}
+
+void BinsMain::hap_encode(std::string srcpath,BinElement *binel, BinElement *bdm, int upscalemodel, bool bulkbin) {
 	// do the actual hap encoding
   	binel->encwaiting = true;
 	// opening the source vid
@@ -5981,7 +6012,7 @@ void BinsMain::hap_encode(std::string srcpath, BinElement *binel, BinElement *bd
 	source_dec_ctx->time_base = { 1, 1000 };
 	source_dec_ctx->framerate = { source_stream->r_frame_rate.num, source_stream->r_frame_rate.den };
 	r = avcodec_open2(source_dec_ctx, scodec, nullptr);
-	bool sourceIsHAP = (source_dec_cpm->codec_id == 188 || source_dec_cpm->codec_id == 187);
+	bool sourceIsHAP = (source_dec_cpm->codec_id == 188 || source_dec_cpm->codec_id == 187 || is_hap_stream(source_dec_cpm));
 	if (sourceIsHAP && upscalemodel < 0) {
 		// Source is already HAP and no upscaling requested - nothing to do
 		binel->encwaiting = false;
@@ -6109,6 +6140,10 @@ void BinsMain::hap_encode(std::string srcpath, BinElement *binel, BinElement *bd
     }
 
 
+    // HDR sources keep their range: Hap HDR, which we compress ourselves
+    const bool hdr = hap_wants_hdr(source_dec_cpm);
+    HapHdrEncoder hdrenc;
+
     c = avcodec_alloc_context3(codec);
 	pkt = *av_packet_alloc();
 	/* open it */
@@ -6147,6 +6182,7 @@ void BinsMain::hap_encode(std::string srcpath, BinElement *binel, BinElement *bd
 		av_log(nullptr, AV_LOG_ERROR, "Copying stream context failed\n");
 		av_log(nullptr, AV_LOG_ERROR, "Copying parameters for stream #%u failed\n");
     }
+    if (hdr) HapHdrEncoder::setup_stream(dest, dest_stream, source_dec_cpm);
     dest_stream->r_frame_rate = source_stream->r_frame_rate;
     //((AVOutputFormat*)(dest->oformat))->flags |= AVFMT_NOFILE;
     //avformat_init_output(dest, nullptr);
@@ -6170,6 +6206,30 @@ void BinsMain::hap_encode(std::string srcpath, BinElement *binel, BinElement *bd
 
 	// Helper lambda to process a decoded frame
 	auto processDecodedFrame = [&]() -> bool {
+		if (hdr) {
+			AVPacket *out = av_packet_alloc();
+			bool ok = hdrenc.encode(decframe, source_dec_cpm, chunks, out);
+			if (ok) {
+				int64_t ts = decframe->best_effort_timestamp;
+				if (ts == AV_NOPTS_VALUE) ts = decframe->pts;
+				const AVRational rate = source_stream->r_frame_rate;
+				const int64_t dur = av_rescale_q(1, av_inv_q(rate), dest_stream->time_base);
+				out->pts = (ts != AV_NOPTS_VALUE) ? av_rescale_q(ts, source_stream->time_base, dest_stream->time_base)
+												  : frame * dur;
+				out->dts = out->pts;
+				out->duration = dur;
+				out->stream_index = 0;
+				ok = av_interleaved_write_frame(dest, out) >= 0;
+			}
+			av_packet_free(&out);
+			if (!ok) {
+				printf("Hap HDR encoding failed\n");
+				return false;
+			}
+			frame++;
+			return true;
+		}
+
 		// Create SwsContext on first decoded frame (to get actual pixel format)
 		if (!sws_ctx_initialized) {
 			sws_ctx = sws_getContext(
@@ -6386,7 +6446,7 @@ void BinsMain::hap_encode(std::string srcpath, BinElement *binel, BinElement *bd
 
     	// Rename WAV file to final name
     	std::string final_wav_path = remove_extension(binel->path) + "_hap.wav";
-    	rename(wav_temp_path.c_str(), final_wav_path.c_str());
+    	replace_file(wav_temp_path, final_wav_path);
     }
 
     // Clean up audio resources
@@ -6405,7 +6465,7 @@ void BinsMain::hap_encode(std::string srcpath, BinElement *binel, BinElement *bd
     avcodec_free_context(&source_dec_ctx);
     avformat_close_input(&source);
     binel->path = remove_extension(binel->path) + "_hap.mov";
-	rename(destpath, binel->path);
+	replace_file(destpath, binel->path);
     if (mainprogram->stashvideos) {
         if (!exists(mainprogram->contentpath + "EWOCvj2_CPU_vid_backups")) {
             std::filesystem::path d{mainprogram->contentpath + "EWOCvj2_CPU_vid_backups"};
@@ -6479,7 +6539,9 @@ static void trim_video_thread(std::shared_ptr<TrimJob> job) {
         if (find_stream_index(&vidx, source, AVMEDIA_TYPE_VIDEO) < 0 || vidx < 0) break;
         AVStream *vstream = source->streams[vidx];
         AVCodecParameters *cpm = vstream->codecpar;
-        bool ishap = (cpm->codec_id == AV_CODEC_ID_HAP);
+        bool ishap = is_hap_stream(cpm);
+        const bool hdr = !ishap && hap_wants_hdr(cpm);    // HDR sources become Hap HDR
+        HapHdrEncoder hdrenc;
 
         AVRational fr = vstream->avg_frame_rate;
         if (fr.num <= 0 || fr.den <= 0) fr = vstream->r_frame_rate;
@@ -6514,7 +6576,9 @@ static void trim_video_thread(std::shared_ptr<TrimJob> job) {
         if (ishap) {
             // HAP is intra only: the packets of the range can be copied as they are
             if (avcodec_parameters_copy(dstream->codecpar, cpm) < 0) break;
-            dstream->codecpar->codec_tag = 0;
+            // the tag says which Hap variant this is; the muxer would only write 'Hap1' by itself
+            dest->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+            dstream->codecpar->codec_id = AV_CODEC_ID_HAP;
             dstream->time_base = tb;
         }
         else {
@@ -6525,8 +6589,13 @@ static void trim_video_thread(std::shared_ptr<TrimJob> job) {
             dec->time_base = tb;
             dec->framerate = fr;
             if (avcodec_open2(dec, scodec, nullptr) < 0) break;
-
-            enc = avcodec_alloc_context3(hapcodec);
+        }
+        if (hdr) {
+            dstream->time_base = {fr.den, fr.num};
+            if (!HapHdrEncoder::setup_stream(dest, dstream, cpm)) break;
+        }
+        else if (!ishap) {
+            enc =avcodec_alloc_context3(hapcodec);
             enc->time_base = {fr.den, fr.num};
             enc->framerate = fr;
             enc->sample_aspect_ratio = cpm->sample_aspect_ratio;
@@ -6569,6 +6638,20 @@ static void trim_video_thread(std::shared_ptr<TrimJob> job) {
 
         // hap frames from the decoder, converted and encoded
         auto encode_decoded = [&]() -> bool {
+            if (hdr) {
+                AVPacket *out = av_packet_alloc();
+                bool encoded = hdrenc.encode(decframe, cpm, 1, out);    // one thread, like the chunks above
+                if (encoded) {
+                    const AVRational tick = {fr.den, fr.num};
+                    out->pts = out->dts = av_rescale_q(written, tick, dstream->time_base);
+                    out->duration = av_rescale_q(1, tick, dstream->time_base);
+                    out->stream_index = 0;
+                    encoded = av_interleaved_write_frame(dest, out) >= 0;
+                }
+                av_packet_free(&out);
+                if (encoded) written++;
+                return encoded;
+            }
             if (!sws) {
                 sws = sws_getContext(decframe->width, decframe->height, (AVPixelFormat)decframe->format,
                                      enc->width, enc->height, enc->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);

@@ -145,8 +145,9 @@ void draw_box_letterbox_seg_flip(Boxx* box, GLuint tex, int texWidth, int texHei
 // textured-quad shader pass, compression transparent to it) to get a properly
 // renderable RGBA8 copy, and read that back with glReadPixels - a compressed
 // texture can't be read back directly, it isn't a valid FBO color attachment.
-static std::vector<uint8_t> decodeHapFrameToRGBA(GLuint& scratchTex, const frame_result* dr) {
-    if (!dr || !dr->data || dr->width <= 0 || dr->height <= 0) return {};
+static std::vector<uint8_t> decodeHapFrameToRGBA(GLuint& scratchTex, Layer* lay) {
+    const frame_result* dr = lay->decresult;
+    if (!dr || (!dr->data && !dr->yuv) || dr->width <= 0 || dr->height <= 0) return {};
 
     if (scratchTex == (GLuint)-1) {
         glGenTextures(1, &scratchTex);
@@ -154,7 +155,11 @@ static std::vector<uint8_t> decodeHapFrameToRGBA(GLuint& scratchTex, const frame
     glBindTexture(GL_TEXTURE_2D, scratchTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    if (dr->compression == 187 || dr->compression == 171) {
+    if (dr->yuv) {
+        // Hap variants that need a shader
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, dr->width, dr->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        yuv_to_texture(lay, scratchTex);
+    } else if (dr->compression == 187 || dr->compression == 171) {
         glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
                                 dr->width, dr->height, 0, dr->size, dr->data);
     } else if (dr->compression == 190 || dr->compression == 174) {
@@ -741,7 +746,11 @@ void SegmentationRoom::loadFirstFramePreview(const std::string& path, bool inout
     }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    if (lay->vidformat == AV_CODEC_ID_HAP) {
+    if (lay->decresult->yuv) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, lay->decresult->width, lay->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        yuv_to_texture(lay, inout ? outputTex : inputTex);
+    }
+    else if (lay->vidformat == AV_CODEC_ID_HAP) {
         if (lay->decresult->compression == 187 || lay->decresult->compression == 171) {
             glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, lay->decresult->width, lay->decresult->height, 0, lay->decresult->size, lay->decresult->data);
         }
@@ -958,7 +967,12 @@ void SegmentationRoom::handle()
             lock2.unlock();
 
             glBindTexture(GL_TEXTURE_2D, inputTex);
-            if (mainsegmentationroom->prelay->vidformat == AV_CODEC_ID_HAP) {
+            if (mainsegmentationroom->prelay->decresult->yuv) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mainsegmentationroom->prelay->decresult->width,
+                             mainsegmentationroom->prelay->decresult->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                yuv_to_texture(mainsegmentationroom->prelay, inputTex);
+            }
+            else if (mainsegmentationroom->prelay->vidformat == AV_CODEC_ID_HAP) {
                 if (mainsegmentationroom->prelay->decresult->compression == 187 || mainsegmentationroom->prelay->decresult->compression == 171) {
                     glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, mainsegmentationroom->prelay->decresult->width,
                                               mainsegmentationroom->prelay->decresult->height,
@@ -1043,7 +1057,7 @@ void SegmentationRoom::handle()
                     // GPU upload + copy_tex() blit prelay's own HAP display relies
                     // on to get true pixels back, since updatePreviewFrame's chroma
                     // classification needs them.
-                    std::vector<uint8_t> rgba = decodeHapFrameToRGBA(trackScrubDecodeTex, tsl->decresult);
+                    std::vector<uint8_t> rgba = decodeHapFrameToRGBA(trackScrubDecodeTex, tsl);
                     if (!rgba.empty()) {
                         samBackend->updatePreviewFrame(frameIndex, rgba.data(),
                             tsl->decresult->width, tsl->decresult->height);

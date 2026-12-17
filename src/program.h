@@ -2114,6 +2114,10 @@ extern GLuint step_preview_layer(Layer *pl, int type, GLuint &videotex, float wh
 extern void seek_preview_layer(Layer *pl, GLuint &videotex, int frame);     // bins.cpp
 extern void open_thumb(std::string path, GLuint tex);
 extern void new_state();
+// GPU colour conversion of decoded video (replaces sws_scale for the layers on screen)
+extern bool yuv_gpu_supported(const AVFrame *frame);    // any thread
+extern bool dxv_gpu_supported(const DxvFrame &frame);   // any thread
+extern bool yuv_to_texture(Layer *lay, GLuint tex);     // GL thread; false = decresult holds RGBA
 extern GLuint copy_tex(GLuint tex);
 extern GLuint copy_tex(GLuint tex, bool yflip);
 extern GLuint copy_tex(GLuint tex, int tw, int th);

@@ -6852,7 +6852,10 @@ void iterate_masks(Layer *lay, bool open)
 
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, lay->texture);
-            if (lay->vidformat == AV_CODEC_ID_HAP) {
+            if (yuv_to_texture(lay, lay->texture)) {
+                // GPU converted picture (including the Hap variants that need a shader)
+            }
+            else if (lay->vidformat == AV_CODEC_ID_HAP) {
                 if (compression == 187 || compression == 171) {
                     glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width,
                                               height,
@@ -8273,8 +8276,9 @@ void the_loop() {
         mainprogram->lmover = true;
         mainprogram->fsmouse = true;
         mainprogram->leftmouse = false;
-    } else if (mainprogram->doubleleftmouse && (mainmix->adaptparam || mainmix->scrollon)) {
-        // (the same goes for the layer stack scrollbar: without this a doubleclick leaves it dragging)
+    } else if (mainprogram->doubleleftmouse && (mainmix->adaptparam || mainmix->scrollon || binsmain->selboxing)) {
+        // (the same goes for the layer stack scrollbar and the bins box select: without this a doubleclick leaves
+        // them dragging)
         // the second click of a doubleclick can itself get promoted to a real
         // adaptparam drag if a motion event lands between its own down and up
         // (routine jitter with real mouse hardware). A doubleclick-up sets

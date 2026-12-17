@@ -95,6 +95,14 @@ add_executable(EWOCvj2 WIN32 ${MACOS_BUNDLE_FLAG}
         ComputeGen.h
         ComputeGen.cpp
         UniformCache.cpp
+        DxvUnpack.cpp
+        DxvUnpack.h
+        HwDecode.cpp
+        HwDecode.h
+        RawStream.cpp
+        RawStream.h
+        HapHdr.cpp
+        HapHdr.h
         UniformCache.h
         logtee.cpp
         logtee.h

@@ -21,6 +21,7 @@
 #include <AL/alext.h>
 #include "ImageLoader.h"
 #include "LayerWarp.h"
+#include "DxvUnpack.h"
 
 class ISFShaderInstance;
 
@@ -140,6 +141,12 @@ struct frame_result {
     unsigned char compression = 0;
     int bpp;
     bool hap = false;
+    // GPU colour conversion: when yuv is set the picture is in yuvframe (decoder planes, refcounted)
+    // instead of data, and yuv_to_texture() converts it.  width/height are the displayed size.
+    bool yuv = false;
+    int rotation = 0;
+    AVFrame *yuvframe = nullptr;
+    std::shared_ptr<DxvFrame> dxv;     // set (with yuv) for DXV: unpacked textures instead of yuvframe
 };
 
 // everything one MIDI control drives: any number of buttons and params, and at most one general MIDI element
@@ -477,6 +484,9 @@ class Layer {
 		Layer *isduplay = nullptr;
 
 		std::string filename = "";
+        // name on the layer monitor, cut to the monitor's width: measured again only when the key changes
+        std::string monnamekey;
+        std::string monnameshown;
         long long filesize = 0;
 		std::string layerfilepath = "";
 		AVFormatContext* video = nullptr;
@@ -526,6 +536,9 @@ class Layer {
 		int vid_w();                     // displayed picture size: stored size, swapped for 90/270 rotation
 		int vid_h();
 		float sarfactor();               // horizontal stretch of the displayed picture from the pixel aspect
+		std::atomic<bool> gpuconvert{false};   // set by load_frame(): the decoder may hand out YUV planes
+		int draincount = 0;                    // empty packets sent since the last real one (end of file)
+		std::atomic<bool> ishdr{false};        // PQ / HLG video or Hap HDR, for the overlay labels
 		char *databuf[2] = {nullptr, nullptr};
 		bool databufready = false;
         bool databufnum = false;

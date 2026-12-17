@@ -126,6 +126,7 @@ struct ScopedClearLdLibraryPath {
 #include <ShlObj.h>
 #endif
 
+#include <tuple>
 #include <SDL3/SDL.h>
 #include <turbojpeg.h>
 #include <libavutil/channel_layout.h>
@@ -147,6 +148,7 @@ extern "C" {
 #include <libavutil/opt.h>             // For setting options on AVCodecContext, AVFormatContext, etc.
 #include <libavutil/dict.h>            // For AVDictionary (avformat_open_input options)
 #include <libavutil/log.h>             // For av_log_set_callback (avfoundation device enumeration)
+#include <libavutil/pixdesc.h>         // For AVPixFmtDescriptor (GPU colour conversion)
 }
 #define PROGRAM_NAME "EWOCvj"
 
@@ -1728,7 +1730,10 @@ GLuint Program::get_tex(Layer *lay) {
         }
 
     	glBindTexture(GL_TEXTURE_2D, lay->texture);
-        if (lay->vidformat == AV_CODEC_ID_HAP) {
+        if (yuv_to_texture(lay, lay->texture)) {
+            // GPU converted picture (including the Hap variants that need a shader)
+        }
+        else if (lay->vidformat == AV_CODEC_ID_HAP) {
             // HAP video in layer - texture has immutable storage from initialize(), use SubImage
             if (compression == 187 || compression == 171) {
                 glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height,
@@ -19238,6 +19243,559 @@ void Shelf::handle() {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// GPU colour conversion: the decoder's YUV planes are uploaded as they are and one shader pass
+// writes the RGBA picture into the layer's texture.  It does the whole job sws_scale + the CPU
+// HDR table + rotate_rgba do for the other consumers of a decoded frame.
+// ---------------------------------------------------------------------------------------------
+static std::atomic<bool> yuv_shader_failed{false};
+
+static const char* YUV_VS = R"GLSL(
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)GLSL";
+
+static const char* YUV_FS = R"GLSL(
+uniform sampler2D tY;
+uniform sampler2D tU;
+uniform sampler2D tV;
+uniform sampler2D tA;
+uniform vec2 outSize;
+uniform int rot;            // degrees clockwise
+uniform bool wide;          // 9..16 bit: low byte in r, high byte in g
+uniform bool semi;          // NV12 / P010: tU holds U and V interleaved
+uniform bool hasAlpha;
+uniform vec2 cScale;        // luma texture coordinate -> chroma texture coordinate
+uniform vec2 cOffset;
+uniform vec3 codeOffset;    // Y, U, V zero levels and ranges, in code values
+uniform vec3 codeRange;
+uniform float alphaMax;
+uniform vec4 coeff;         // Cr->R, Cb->G, Cr->G, Cb->B
+uniform int hdr;            // 0 = SDR, 1 = PQ, 2 = HLG
+uniform bool wideGamut;     // HDR in BT.2020 primaries
+out vec4 FragColor;
+
+float code(sampler2D s, vec2 tc) {
+    vec2 t = texture(s, tc).rg;
+    return wide ? dot(t, vec2(255.0, 65280.0)) : t.r * 255.0;
+}
+
+// HDR -> SDR, the same curves as build_hdr_lut() in mixer.cpp
+// signal -> linear light, 1.0 = SDR reference white (203 nits)
+float toLinear(float v) {
+    float nits;
+    if (hdr == 1) {
+        float p = pow(v, 1.0 / 78.84375);
+        float den = 18.8515625 - 18.6875 * p;
+        nits = 10000.0 * pow(den > 0.0 ? max(p - 0.8359375, 0.0) / den : 0.0, 1.0 / 0.1593017578125);
+    } else {
+        float e = (v <= 0.5) ? (v * v) / 3.0 : (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+        nits = 1000.0 * pow(e, 1.2);
+    }
+    return nits / 203.0;
+}
+
+// highlight roll off and display gamma
+vec3 display(vec3 x) {
+    float lw = 1000.0 / 203.0;
+    return pow(clamp(x * (1.0 + x / (lw * lw)) / (1.0 + x), 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+void main() {
+    // row 0 of the planes and of the target are both the top of the picture: no flipping
+    vec2 d = gl_FragCoord.xy / outSize;
+    vec2 tc = d;
+    if (rot == 90) tc = vec2(d.y, 1.0 - d.x);
+    else if (rot == 180) tc = 1.0 - d;
+    else if (rot == 270) tc = vec2(1.0 - d.y, d.x);
+    vec2 ctc = tc * cScale + cOffset;
+
+    vec2 uv;
+    if (semi) {
+        vec4 t = texture(tU, ctc);
+        uv = wide ? vec2(dot(t.rg, vec2(255.0, 65280.0)), dot(t.ba, vec2(255.0, 65280.0)))
+                  : t.rg * 255.0;
+    } else {
+        uv = vec2(code(tU, ctc), code(tV, ctc));
+    }
+    vec3 yuv = (vec3(code(tY, tc), uv) - codeOffset) / codeRange;
+    vec3 rgb = vec3(yuv.x + coeff.x * yuv.z,
+                    yuv.x + coeff.y * yuv.y + coeff.z * yuv.z,
+                    yuv.x + coeff.w * yuv.y);
+    rgb = clamp(rgb, 0.0, 1.0);
+    if (hdr != 0) {
+        vec3 light = vec3(toLinear(rgb.r), toLinear(rgb.g), toLinear(rgb.b));
+        // BT.2020 -> BT.709 primaries (BT.2087), in linear light; colours outside 709 are clipped
+        if (wideGamut) light = max(mat3( 1.660491, -0.124550, -0.018151,
+                                        -0.587641,  1.132900, -0.100579,
+                                        -0.072850, -0.008349,  1.118730) * light, 0.0);
+        rgb = display(light);
+    }
+    FragColor = vec4(rgb, hasAlpha ? clamp(code(tA, tc) / alphaMax, 0.0, 1.0) : 1.0);
+}
+)GLSL";
+
+// 4:2:0 with interleaved chroma, what hardware decoders deliver.  P010 / P016 keep their value in
+// the high bits, so they read as 16 bit.
+static bool yuv_semi_planar(int format) {
+    return format == AV_PIX_FMT_NV12 || format == AV_PIX_FMT_P010LE || format == AV_PIX_FMT_P016LE;
+}
+
+bool yuv_gpu_supported(const AVFrame *frame) {
+    // planar little-endian YUV(A), 8 to 16 bit: what the H.264 / HEVC / VP9 / AV1 / MPEG-2 /
+    // ProRes / DNxHD / MJPEG decoders deliver
+    if (yuv_shader_failed || !frame || !frame->data[0]) return false;
+    if (yuv_semi_planar(frame->format)) {
+        const int bytes = frame->format == AV_PIX_FMT_NV12 ? 1 : 2;
+        // the upload needs whole pixels: a chroma pair is two samples
+        return frame->data[1] && frame->linesize[0] > 0 && frame->linesize[1] > 0 &&
+               frame->linesize[0] % bytes == 0 && frame->linesize[1] % (2 * bytes) == 0;
+    }
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
+    if (!desc || !(desc->flags & AV_PIX_FMT_FLAG_PLANAR)) return false;
+    if (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_HWACCEL)) return false;
+    if (desc->nb_components < 3 || desc->log2_chroma_w > 1 || desc->log2_chroma_h > 1) return false;
+    int depth = desc->comp[0].depth;
+    if (depth < 8 || depth > 16) return false;
+    int bytes = depth > 8 ? 2 : 1;
+    for (int i = 0; i < desc->nb_components; i++) {
+        const AVComponentDescriptor &c = desc->comp[i];
+        if (c.plane != i || c.step != bytes || c.shift != 0 || c.depth != depth) return false;
+        // the upload needs rows that are a whole number of pixels, top row first
+        if (!frame->data[i] || frame->linesize[i] <= 0 || frame->linesize[i] % bytes) return false;
+    }
+    return true;
+}
+
+// DXV: the unpacked block-compressed textures are sampled by the GPU and written out as RGBA
+static const char* DXV_FS = R"GLSL(
+uniform sampler2D tY;       // colour (DXT), or luma (+ alpha)
+uniform sampler2D tU;       // Co / Cg
+uniform vec2 outSize;
+uniform vec2 codedSize;     // textures are aligned to blocks, the picture is their top left part
+uniform int kind;           // DxvFrame::Kind
+uniform bool hdrMap;        // Hap HDR made from HDR video
+uniform bool wideGamut;     // ... in BT.2020 primaries
+out vec4 FragColor;
+
+void main() {
+    // row 0 of the textures and of the target are both the top of the picture
+    vec2 tc = gl_FragCoord.xy / codedSize;
+    vec4 t = texture(tY, tc);
+    if (kind == 0) {
+        FragColor = vec4(t.rgb, 1.0);
+    } else if (kind == 1) {
+        // stored premultiplied, layers expect straight alpha
+        FragColor = vec4(t.a > 0.0 ? min(t.rgb / t.a, 1.0) : t.rgb, t.a);
+    } else if (kind == 4 || kind == 5) {
+        // Hap Q: scaled YCoCg, with Co/Cg in r/g, the scale in b and Y in a
+        float scale = t.b * (255.0 / 8.0) + 1.0;
+        vec2 c = (t.rg - 128.0 / 255.0) / scale;
+        vec3 rgb = vec3(t.a + c.x - c.y, t.a + c.y, t.a - c.x - c.y);
+        FragColor = vec4(clamp(rgb, 0.0, 1.0), kind == 5 ? texture(tU, tc).r : 1.0);
+    } else if (kind == 6) {
+        FragColor = vec4(t.rrr, 1.0);       // alpha-only clips show as grey
+    } else if (kind == 7) {
+        FragColor = t;
+    } else if (kind >= 8 && hdrMap) {
+        // 1.0 = 203 nits: the same highlight roll off as HDR video gets (YUV_FS)
+        vec3 x = max(t.rgb, 0.0);
+        if (wideGamut) x = max(mat3( 1.660491, -0.124550, -0.018151,
+                                    -0.587641,  1.132900, -0.100579,
+                                    -0.072850, -0.008349,  1.118730) * x, 0.0);
+        float lw = 1000.0 / 203.0;
+        vec3 m = clamp(x * (1.0 + x / (lw * lw)) / (1.0 + x), 0.0, 1.0);
+        FragColor = vec4(pow(m, vec3(1.0 / 2.2)), 1.0);
+    } else if (kind >= 8) {
+        // Hap HDR from elsewhere holds linear light: clip to SDR and apply the sRGB curve
+        vec3 c = clamp(t.rgb, 0.0, 1.0);
+        vec3 srgb = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+        FragColor = vec4(srgb, 1.0);
+    } else {
+        vec2 cocg = texture(tU, tc).rg - 128.0 / 255.0;
+        vec3 rgb = vec3(t.r + cocg.x - cocg.y, t.r + cocg.y, t.r - cocg.x - cocg.y);
+        FragColor = vec4(clamp(rgb, 0.0, 1.0), kind == 3 ? t.g : 1.0);
+    }
+}
+)GLSL";
+
+#ifndef GL_COMPRESSED_RED_RGTC1
+#define GL_COMPRESSED_RED_RGTC1 0x8DBB
+#define GL_COMPRESSED_RG_RGTC2 0x8DBD
+#endif
+#ifndef GL_COMPRESSED_RGBA_BPTC_UNORM
+#define GL_COMPRESSED_RGBA_BPTC_UNORM 0x8E8C
+#define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT 0x8E8E
+#define GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT 0x8E8F
+#endif
+
+static std::atomic<bool> dxv_shader_failed{false};
+static std::atomic<bool> dxv_no_rgtc{false};      // GLES without the extension: no high quality DXV
+
+bool dxv_gpu_supported(const DxvFrame &frame) {
+    if (dxv_shader_failed) return false;
+    return !(dxv_no_rgtc && (frame.kind == DxvFrame::YCG6 || frame.kind == DxvFrame::YG10));
+}
+
+// like yuv_upload_plane(), for a block-compressed texture
+static void dxv_upload_plane(int unit, int w, int h, GLenum format, const uint8_t *data, size_t size) {
+    static std::map<std::tuple<int, int, int, GLenum>, GLuint> planes;
+    glActiveTexture(GL_TEXTURE0 + unit);
+    GLuint &tex = planes[std::make_tuple(unit, w, h, format)];
+    if (!tex) {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, (GLsizei)size, data);
+    } else {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, format, (GLsizei)size, data);
+    }
+}
+
+static GLuint yuv_build_program(const char* fragment) {
+#ifdef USE_GLES
+    const char* header = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
+#else
+    const char* header = "#version 430 core\n";
+#endif
+    auto compile = [header](GLenum type, const char* source) -> GLuint {
+        GLuint shader = glCreateShader(type);
+        const char* sources[] = { header, source };
+        glShaderSource(shader, 2, sources, nullptr);
+        glCompileShader(shader);
+        GLint ok = 0;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[2048] = "";
+            glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+            printf("YUV conversion shader compile log %s\n", log);
+            glDeleteShader(shader);
+            return 0;
+        }
+        return shader;
+    };
+    GLuint vs = compile(GL_VERTEX_SHADER, YUV_VS);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, fragment);
+    GLuint program = 0;
+    if (vs && fs) {
+        program = glCreateProgram();
+        glAttachShader(program, vs);
+        glAttachShader(program, fs);
+        glLinkProgram(program);
+        GLint ok = 0;
+        glGetProgramiv(program, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[2048] = "";
+            glGetProgramInfoLog(program, sizeof(log), nullptr, log);
+            printf("YUV conversion shader linker log %s\n", log);
+            glDeleteProgram(program);
+            program = 0;
+        }
+    }
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+    return program;
+}
+
+// Upload one plane into a texture shared by all layers with the same plane size: the conversion
+// uses it right away, so nothing has to be kept per layer.  Binds it on texture unit `unit`.
+// `channels` is the number of bytes per texel: 1, 2 or 4.
+static void yuv_upload_plane(int unit, int w, int h, int channels, const uint8_t *data, int linesize) {
+    static std::map<std::tuple<int, int, int, int>, GLuint> planes;
+    glActiveTexture(GL_TEXTURE0 + unit);
+    GLuint &tex = planes[std::make_tuple(unit, w, h, channels)];
+    GLenum format = channels == 1 ? GL_RED : (channels == 2 ? GL_RG : GL_RGBA);
+    GLint internal = channels == 1 ? GL_R8 : (channels == 2 ? GL_RG8 : GL_RGBA8);
+    if (!tex) {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, format, GL_UNSIGNED_BYTE, nullptr);
+    } else {
+        glBindTexture(GL_TEXTURE_2D, tex);
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, linesize / channels);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, format, GL_UNSIGNED_BYTE, data);
+}
+
+bool yuv_to_texture(Layer *lay, GLuint tex) {
+    // a reference of our own: the decode thread can publish the next picture while we upload
+    static AVFrame *frame = av_frame_alloc();
+    int ow, oh, rotation;
+    std::shared_ptr<DxvFrame> dxv;
+    {
+        std::lock_guard<std::mutex> lock(lay->decresult_mutex);
+        if (!lay->decresult->yuv) return false;
+        dxv = lay->decresult->dxv;
+        if (!dxv) {
+            if (!lay->decresult->yuvframe || !lay->decresult->yuvframe->data[0]) return true;
+            av_frame_unref(frame);
+            if (av_frame_ref(frame, lay->decresult->yuvframe) < 0) return true;
+        }
+        ow = lay->decresult->width;
+        oh = lay->decresult->height;
+        rotation = lay->decresult->rotation;
+    }
+
+    static GLuint program = 0;      // shared between GL contexts, unlike VAOs and FBOs
+    static GLuint dxvprogram = 0;
+    static struct {
+        GLint outSize, codedSize, kind, hdrMap, wideGamut;
+    } dxvloc;
+    static struct {
+        GLint outSize, rot, wide, semi, hasAlpha, cScale, cOffset, codeOffset, codeRange, alphaMax, coeff, hdr,
+              wideGamut;
+    } loc;
+
+    // remember everything that is changed below
+    GLint oprogram, ovao, odraw, oread, oactive, ounpack, orowlen, oalign, oskippix, oskiprows, oviewport[4], otex[4];
+    glGetIntegerv(GL_CURRENT_PROGRAM, &oprogram);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &ovao);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &odraw);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oread);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &oactive);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &ounpack);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &orowlen);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &oalign);
+    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &oskippix);
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &oskiprows);
+    glGetIntegerv(GL_VIEWPORT, oviewport);
+    for (int i = 0; i < 4; i++) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &otex[i]);
+    }
+    GLboolean oblend = glIsEnabled(GL_BLEND);
+    GLboolean oscissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean odepth = glIsEnabled(GL_DEPTH_TEST);
+
+    auto restore = [&]() {
+        if (oblend) glEnable(GL_BLEND);
+        if (oscissor) glEnable(GL_SCISSOR_TEST);
+        if (odepth) glEnable(GL_DEPTH_TEST);
+        for (int i = 0; i < 4; i++) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glBindTexture(GL_TEXTURE_2D, otex[i]);
+        }
+        glActiveTexture(oactive);
+        glBindVertexArray(ovao);
+        glUseProgram(oprogram);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, odraw);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, oread);
+        glViewport(oviewport[0], oviewport[1], oviewport[2], oviewport[3]);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, ounpack);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, orowlen);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, oalign);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, oskippix);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, oskiprows);
+    };
+
+    if (dxv) {
+        const DxvFrame &f = *dxv;
+        const bool hq = (f.kind == DxvFrame::YCG6 || f.kind == DxvFrame::YG10);
+#ifdef USE_GLES
+        const char *extensions = (const char*)glGetString(GL_EXTENSIONS);
+        const bool needs_rgtc = hq || f.kind == DxvFrame::HAPQA || f.kind == DxvFrame::HAPA;
+        const bool needs_bptc = f.kind >= DxvFrame::BC7;
+        if (needs_rgtc && (!extensions || !strstr(extensions, "texture_compression_rgtc"))) {
+            // high quality DXV: from the next frame on FFmpeg decodes it
+            if (hq) dxv_no_rgtc = true;
+            restore();
+            return true;
+        }
+        if (needs_bptc && (!extensions || !strstr(extensions, "texture_compression_bptc"))) {
+            restore();
+            return true;
+        }
+#endif
+        if (!dxvprogram) {
+            dxvprogram = yuv_build_program(DXV_FS);
+            if (!dxvprogram) {
+                dxv_shader_failed = true;
+                restore();
+                return true;
+            }
+            dxvloc.outSize = glGetUniformLocation(dxvprogram, "outSize");
+            dxvloc.codedSize = glGetUniformLocation(dxvprogram, "codedSize");
+            dxvloc.kind = glGetUniformLocation(dxvprogram, "kind");
+            dxvloc.hdrMap = glGetUniformLocation(dxvprogram, "hdrMap");
+            dxvloc.wideGamut = glGetUniformLocation(dxvprogram, "wideGamut");
+            glUseProgram(dxvprogram);
+            glUniform1i(glGetUniformLocation(dxvprogram, "tY"), 0);
+            glUniform1i(glGetUniformLocation(dxvprogram, "tU"), 1);
+        }
+
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        GLenum format = GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+        if (f.kind == DxvFrame::DXT5) format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        else if (f.kind == DxvFrame::YCG6) format = GL_COMPRESSED_RED_RGTC1;
+        else if (f.kind == DxvFrame::YG10) format = GL_COMPRESSED_RG_RGTC2;
+        else if (f.kind == DxvFrame::HAPQ || f.kind == DxvFrame::HAPQA) format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        else if (f.kind == DxvFrame::HAPA) format = GL_COMPRESSED_RED_RGTC1;
+        else if (f.kind == DxvFrame::BC7) format = GL_COMPRESSED_RGBA_BPTC_UNORM;
+        else if (f.kind == DxvFrame::BC6U) format = GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT;
+        else if (f.kind == DxvFrame::BC6S) format = GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT;
+        dxv_upload_plane(0, f.codedWidth, f.codedHeight, format, f.tex.data(), f.texSize);
+        if (f.kind == DxvFrame::HAPQA) {
+            dxv_upload_plane(1, f.codedWidth, f.codedHeight, GL_COMPRESSED_RED_RGTC1, f.ctex.data(), f.ctexSize);
+        }
+        if (hq)dxv_upload_plane(1, f.codedWidth / 2, f.codedHeight / 2, GL_COMPRESSED_RG_RGTC2, f.ctex.data(), f.ctexSize);
+
+        GLuint dvao, dfbo;
+        glGenVertexArrays(1, &dvao);
+        glGenFramebuffers(1, &dfbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glViewport(0, 0, ow, oh);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(dxvprogram);
+        glUniform2f(dxvloc.outSize, (float)ow, (float)oh);
+        glUniform2f(dxvloc.codedSize, (float)f.codedWidth, (float)f.codedHeight);
+        glUniform1i(dxvloc.kind, (int)f.kind);
+        glUniform1i(dxvloc.hdrMap, f.hdrMap);
+        glUniform1i(dxvloc.wideGamut, f.wideGamut);
+        glBindVertexArray(dvao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        restore();
+        glDeleteFramebuffers(1, &dfbo);
+        glDeleteVertexArrays(1, &dvao);
+        return true;
+    }
+
+    if (!program) {
+        program = yuv_build_program(YUV_FS);
+        if (!program) {
+            // from the next frame on the decoder goes back to sws_scale
+            yuv_shader_failed = true;
+            restore();
+            return true;
+        }
+        loc.outSize = glGetUniformLocation(program, "outSize");
+        loc.rot = glGetUniformLocation(program, "rot");
+        loc.wide = glGetUniformLocation(program, "wide");
+        loc.semi = glGetUniformLocation(program, "semi");
+        loc.hasAlpha = glGetUniformLocation(program, "hasAlpha");
+        loc.cScale = glGetUniformLocation(program, "cScale");
+        loc.cOffset = glGetUniformLocation(program, "cOffset");
+        loc.codeOffset = glGetUniformLocation(program, "codeOffset");
+        loc.codeRange = glGetUniformLocation(program, "codeRange");
+        loc.alphaMax = glGetUniformLocation(program, "alphaMax");
+        loc.coeff = glGetUniformLocation(program, "coeff");
+        loc.hdr = glGetUniformLocation(program, "hdr");
+        loc.wideGamut = glGetUniformLocation(program, "wideGamut");
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "tY"), 0);
+        glUniform1i(glGetUniformLocation(program, "tU"), 1);
+        glUniform1i(glGetUniformLocation(program, "tV"), 2);
+        glUniform1i(glGetUniformLocation(program, "tA"), 3);
+    }
+
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
+    const bool semi = yuv_semi_planar(frame->format);
+    // bits the sample values span: more than the depth where they sit in the high bits
+    const int depth = desc->comp[0].depth + desc->comp[0].shift;
+    const bool wide = depth > 8;
+    const bool alpha = desc->nb_components > 3;
+    const int w = frame->width, h = frame->height;
+    const int cw = AV_CEIL_RSHIFT(w, desc->log2_chroma_w);
+    const int ch = AV_CEIL_RSHIFT(h, desc->log2_chroma_h);
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    const int bytes = wide ? 2 : 1;
+    yuv_upload_plane(0, w, h, bytes, frame->data[0], frame->linesize[0]);
+    if (semi) {
+        yuv_upload_plane(1, cw, ch, 2 * bytes, frame->data[1], frame->linesize[1]);
+    } else {
+        yuv_upload_plane(1, cw, ch, bytes, frame->data[1], frame->linesize[1]);
+        yuv_upload_plane(2, cw, ch, bytes, frame->data[2], frame->linesize[2]);
+    }
+    if (alpha) yuv_upload_plane(3, w, h, bytes, frame->data[3], frame->linesize[3]);
+
+    // chroma siting: where the chroma samples sit between the luma samples
+    float offx = 0.0f, offy = 0.0f;
+    const AVChromaLocation cl = frame->chroma_location;
+    if (desc->log2_chroma_w && cl != AVCHROMA_LOC_CENTER && cl != AVCHROMA_LOC_TOP && cl != AVCHROMA_LOC_BOTTOM) {
+        offx = 0.25f / cw;      // left-sited, the usual case
+    }
+    if (desc->log2_chroma_h) {
+        if (cl == AVCHROMA_LOC_TOPLEFT || cl == AVCHROMA_LOC_TOP) offy = 0.25f / ch;
+        else if (cl == AVCHROMA_LOC_BOTTOMLEFT || cl == AVCHROMA_LOC_BOTTOM) offy = -0.25f / ch;
+    }
+
+    // matrix and range (decode_video_packet() stored the resolved values in the frame)
+    float kr = 0.299f, kb = 0.114f;     // BT.601
+    switch (frame->colorspace) {
+        case AVCOL_SPC_BT709: kr = 0.2126f; kb = 0.0722f; break;
+        case AVCOL_SPC_BT2020_NCL: kr = 0.2627f; kb = 0.0593f; break;
+        case AVCOL_SPC_FCC: kr = 0.30f; kb = 0.11f; break;
+        case AVCOL_SPC_SMPTE240M: kr = 0.212f; kb = 0.087f; break;
+        default: break;
+    }
+    const float kg = 1.0f - kr - kb;
+    const float step = (float)(1 << (depth - 8));
+    const float maxcode = (float)(((1 << desc->comp[0].depth) - 1) << desc->comp[0].shift);
+    const bool full = (frame->color_range == AVCOL_RANGE_JPEG);
+    const float yoff = full ? 0.0f : 16.0f * step;
+    const float coff = 128.0f * step;
+    const float yrange = full ? maxcode : 219.0f * step;
+    const float crange = full ? maxcode : 224.0f * step;
+    int hdr = 0;
+    if (frame->color_trc == AVCOL_TRC_SMPTE2084) hdr = 1;
+    else if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67) hdr = 2;
+
+    GLuint vao, fbo;
+    glGenVertexArrays(1, &vao);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glViewport(0, 0, ow, oh);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(program);
+    glUniform2f(loc.outSize, (float)ow, (float)oh);
+    glUniform1i(loc.rot, rotation);
+    glUniform1i(loc.wide, wide);
+    glUniform1i(loc.semi, semi);
+    glUniform1i(loc.hasAlpha, alpha);
+    glUniform2f(loc.cScale, (float)w / (float)(cw << desc->log2_chroma_w),
+                (float)h / (float)(ch << desc->log2_chroma_h));
+    glUniform2f(loc.cOffset, offx, offy);
+    glUniform3f(loc.codeOffset, yoff, coff, coff);
+    glUniform3f(loc.codeRange, yrange, crange, crange);
+    glUniform1f(loc.alphaMax, maxcode);
+    glUniform4f(loc.coeff, 2.0f * (1.0f - kr), -2.0f * kb * (1.0f - kb) / kg,
+                -2.0f * kr * (1.0f - kr) / kg, 2.0f * (1.0f - kb));
+    glUniform1i(loc.hdr, hdr);
+    // HDR that doesn't name its primaries is BT.2020
+    glUniform1i(loc.wideGamut, frame->color_primaries == AVCOL_PRI_BT2020 ||
+                               frame->color_primaries == AVCOL_PRI_UNSPECIFIED);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    av_frame_unref(frame);
+    restore();
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteVertexArrays(1, &vao);
+    return true;
+}
 
 GLuint copy_tex(GLuint tex) {
     return copy_tex(tex, mainprogram->ow[0], mainprogram->oh[0], 0, 0, 0);
