@@ -681,10 +681,16 @@ bool NDIOutput::sendFrame(const NDITexture& texture) {
         }
     }
 
+    // HDR: NDI is sent as SDR, tone mapped instead of clipped
     const NDITexture* src = &texture;
+    NDITexture sdrtexture;
+    if (const SdrCopy *sdr = to_sdr(texture.getTextureID())) {
+        sdrtexture.setFromExistingTexture(sdr->tex, texture.getWidth(), texture.getHeight());
+        src = &sdrtexture;
+    }
     if (use_gpu_conversion_) {
         // Fast GPU conversion (typically <1ms)
-        if (!yuv_converter_->convertToUYVY(texture, uyvy_texture_)) {
+        if (!yuv_converter_->convertToUYVY(*src, uyvy_texture_)) {
             return false;
         }
         src = &uyvy_texture_;

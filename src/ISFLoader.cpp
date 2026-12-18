@@ -25,6 +25,7 @@
 #endif
 
 #include "program.h"
+#include "ISFHdrPatches.h"
 
 #ifdef USE_GLES
 // highp int is required so PASSINDEX/FRAMEINDEX have the same precision in vertex and fragment shaders.
@@ -273,6 +274,8 @@ bool ISFLoader::loadISFDirectory(const std::string& directory) {
                 std::cerr << "Failed to extract ISF components: " << filepath << std::endl;
                 continue;
             }
+            // HDR output: the bundled shaders that can't handle values above white get their HDR version here
+            if (mainprogram->hdroutput) fragmentSource = isf_hdr_patch(batch.shader->name_, fragmentSource);
 
             try {
                 json root = json::parse(jsonContent);
@@ -1228,6 +1231,10 @@ bool ISFLoader::parseISFJson(const std::string& fileContent, ISFShader& shader) 
     if (!extractISFComponents(fileContent, jsonContent, fragmentSource)) {
         std::cerr << "Failed to extract JSON header from ISF file: " << shader.filepath_ << std::endl;
         return false;
+    }
+    // HDR output: the bundled shaders that can't handle values above white get their HDR version here
+    if (mainprogram->hdroutput) {
+        fragmentSource = isf_hdr_patch(std::filesystem::path(shader.filepath_).stem().string(), fragmentSource);
     }
 
     json root;
@@ -3872,7 +3879,7 @@ void ISFShaderInstance::setupPassFramebuffers(float renderWidth, float renderHei
             instancePass.useDoubleBuffer = needsDoubleBuffer;
             instancePass.currentPingPong = false; // Reset ping pong state
 
-            GLint format = parentShader_->usesFloatBuffers() ? GL_RGBA32F : GL_RGBA8;
+            GLint format = parentShader_->usesFloatBuffers() ? GL_RGBA32F : mainprogram->texformat;
             GLenum dataType = parentShader_->usesFloatBuffers() ? GL_FLOAT : GL_UNSIGNED_BYTE;
 
             // Create main texture
@@ -3889,7 +3896,7 @@ void ISFShaderInstance::setupPassFramebuffers(float renderWidth, float renderHei
                 } else {
                     std::vector<unsigned char> blackPixels(instancePass.width * instancePass.height * 4, 0);
                     for (size_t j = 3; j < blackPixels.size(); j += 4) blackPixels[j] = 255;
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, instancePass.width, instancePass.height, 0,
+                    glTexImage2D(GL_TEXTURE_2D, 0, format, instancePass.width, instancePass.height, 0,
                                  GL_RGBA, GL_UNSIGNED_BYTE, blackPixels.data());
                 }
                 mainprogram->texintfmap[instancePass.texture] = format;
@@ -3911,7 +3918,7 @@ void ISFShaderInstance::setupPassFramebuffers(float renderWidth, float renderHei
                     } else {
                         std::vector<unsigned char> blackPixels(instancePass.width * instancePass.height * 4, 0);
                         for (size_t j = 3; j < blackPixels.size(); j += 4) blackPixels[j] = 255;
-                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, instancePass.width, instancePass.height, 0,
+                        glTexImage2D(GL_TEXTURE_2D, 0, format, instancePass.width, instancePass.height, 0,
                                      GL_RGBA, GL_UNSIGNED_BYTE, blackPixels.data());
                     }
                     mainprogram->texintfmap[instancePass.texturePing] = format;

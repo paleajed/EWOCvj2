@@ -12,9 +12,15 @@
 #endif
 #endif
 
+class HdrPresent;
+
 class EWindow {
 	public:
 		SDL_Window *win;
+		HdrPresent *hdr = nullptr;   // HDR presentation of this window, or nullptr (HdrPresent.h)
+		// HDR output on an SDR display: drawn into this float canvas first, then tone mapped to the window
+		GLuint sdrtex = 0, sdrfbo = 0;
+		int sdrw = 0, sdrh = 0;
 		SDL_GLContext glc;
 		int w;
 		int h;

@@ -135,6 +135,7 @@ struct ScopedClearLdLibraryPath {
 
 // my own header
 #include "program.h"
+#include "HdrPresent.h"
 #include "UPnPPortMapper.h"
 #include "VideoUpscalingInstaller.h"
 
@@ -1753,7 +1754,7 @@ GLuint Program::get_tex(Layer *lay) {
     }
 
     GLuint tex = copy_tex(ctex, 192, 108);
-    mainprogram->texintfmap[ctex] = GL_RGBA8;
+    mainprogram->texintfmap[ctex] = mainprogram->texformat;     // (copy_tex's format)
     mainprogram->texsizemap[ctex] = std::make_pair(ctex_w, ctex_h);
     mainprogram->add_to_texpool(ctex);
 
@@ -4437,6 +4438,7 @@ EWindow::~EWindow() {
         this->syncnow = true;
         this->sync.notify_all();
     }
+    delete this->hdr;   // (the display thread has released its OpenGL side)
 }
 
 void output_video(EWindow* mwin) {
@@ -4456,6 +4458,11 @@ void output_video(EWindow* mwin) {
 
 		// receive end of thread signal
 		if (mwin->closethread) {
+			if (mwin->hdr) mwin->hdr->release_gl();
+			if (mwin->sdrfbo) glDeleteFramebuffers(1, &mwin->sdrfbo);
+			if (mwin->sdrtex) glDeleteTextures(1, &mwin->sdrtex);
+			mwin->sdrfbo = mwin->sdrtex = 0;
+			mwin->sdrw = mwin->sdrh = 0;
 			mwin->closethread = false;
 			if (localUniformCache) delete localUniformCache;
 			return;
@@ -4489,6 +4496,33 @@ void output_video(EWindow* mwin) {
 		}
 
 		localUniformCache->setInt("down", 1);
+		// The program's uniforms are shared with the main thread, which may have left a border on from a box it drew
+		// (pixelw): off for this draw, and put back, as the main thread's UniformCache still counts on its value.
+		const GLint pixelwloc = glGetUniformLocation(shaderProgram, "pixelw");
+		GLfloat pixelw = 0.0f;
+		glGetUniformfv(shaderProgram, pixelwloc, &pixelw);
+		glUniform1f(pixelwloc, 0.0f);
+
+		// HDR display: draw into a canvas that is presented through Direct3D instead of swapped
+		const bool hdr = mwin->hdr && mwin->hdr->begin();
+		// float pictures on a window that takes SDR: tone mapped in a second pass instead of clipped
+		const bool sdrpass = mainprogram->hdroutput && !hdr && mwin->w > 0 && mwin->h > 0;
+#ifndef USE_GLES
+		if (sdrpass) {
+			if (mwin->w != mwin->sdrw || mwin->h != mwin->sdrh) {
+				if (mwin->sdrfbo) glDeleteFramebuffers(1, &mwin->sdrfbo);
+				if (mwin->sdrtex) glDeleteTextures(1, &mwin->sdrtex);
+				glCreateTextures(GL_TEXTURE_2D, 1, &mwin->sdrtex);
+				glTextureStorage2D(mwin->sdrtex, 1, GL_RGBA16F, mwin->w, mwin->h);
+				glTextureParameteri(mwin->sdrtex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glCreateFramebuffers(1, &mwin->sdrfbo);
+				glNamedFramebufferTexture(mwin->sdrfbo, GL_COLOR_ATTACHMENT0, mwin->sdrtex, 0);
+				mwin->sdrw = mwin->w;
+				mwin->sdrh = mwin->h;
+			}
+			glBindFramebuffer(GL_FRAMEBUFFER, mwin->sdrfbo);
+		}
+#endif
 
 		glViewport(0.0f, 0.0f, mwin->w, mwin->h);
 		glClearColor(0, 0, 0, 1);
@@ -4511,6 +4545,12 @@ void output_video(EWindow* mwin) {
 		}
 		glBindVertexArray(mwin->vao);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		if (sdrpass) {
+			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			glViewport(0, 0, mwin->w, mwin->h);
+			draw_sdr(mwin->sdrtex);
+		}
+		glUniform1f(pixelwloc, pixelw);
 		localUniformCache->setInt("down", 0);
 		localUniformCache->setInt("wipe", 0);
 		localUniformCache->setInt("mixmode", 0);
@@ -4522,7 +4562,8 @@ void output_video(EWindow* mwin) {
 		while (mwin->syncendnow) {
 			mwin->syncend.notify_all();
 		}
-		SDL_GL_SwapWindow(mwin->win);
+		if (hdr) mwin->hdr->present();
+		else SDL_GL_SwapWindow(mwin->win);
 	}
     glDeleteBuffers(1, &mwin->vbuf);
     glDeleteBuffers(1, &mwin->tbuf);
@@ -6487,23 +6528,26 @@ void Program::handle_monitormenu(int forcek) {
                         SDL_GetDisplayBounds(EWOC_DisplayIndexToID(disp), &rc1);
                         SDL_Rect rc2;
                         SDL_GetDisplayUsableBounds(EWOC_DisplayIndexToID(disp), &rc2);
-                        mwin->w = std::min(rc1.w, rc2.w);
-                        mwin->h = std::min(rc1.h, rc2.h);
+                        mwin->w = rc1.w;
+                        mwin->h = rc1.h;
                         SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
                         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
                         mwin->win = this->grab_from_winpool(mwin->w, mwin->h);
                         if (mwin->win == nullptr) {
-                            mwin->win = SDL_CreateWindow(PROGRAM_NAME, mwin->w, mwin->h,
-                                                         SDL_WINDOW_OPENGL | SDL_WINDOW_MAXIMIZED |
-                                                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
-                                                         SDL_WINDOW_HIGH_PIXEL_DENSITY);
-                            SDL_SetWindowPosition(mwin->win, rc1.x, rc1.y);
+                            mwin->win = mainprogram->create_output_window([&]() {
+                                return SDL_CreateWindow(PROGRAM_NAME, mwin->w, mwin->h,
+                                                        SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN |
+                                                        SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
+                                                        SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                            });
                         }
+                        mainprogram->place_output_window(mwin->win, rc1);
                         //SDL_RaiseWindow(mainprogram->mainwindow);
                         mainprogram->mixwindows.push_back(mwin);
                         maskmap_hide_pointer(mwin->win, true);   // (no mouse pointer on an output window)
                         mwin->glc = SDL_GL_CreateContext(mwin->win);
                         SDL_GL_MakeCurrent(mwin->win, mwin->glc);
+                        if (mainprogram->hdroutput) mwin->hdr = HdrPresent::attach(mwin->win, EWOC_DisplayIndexToID(disp));
 
                         GLfloat vcoords1[8];
                         GLfloat *p = vcoords1;
@@ -7420,23 +7464,26 @@ void Program::handle_laymenu1(int forceopt) {
 						SDL_GetDisplayBounds(EWOC_DisplayIndexToID(disp), &rc1);
 						SDL_Rect rc2;
 						SDL_GetDisplayUsableBounds(EWOC_DisplayIndexToID(disp), &rc2);
-						mwin->w = std::min(rc1.w, rc2.w);
-						mwin->h = std::min(rc1.h, rc2.h);
+						mwin->w = rc1.w;
+						mwin->h = rc1.h;
 						SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
 						SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
 						mwin->win = this->grab_from_winpool(mwin->w, mwin->h);
 						if (mwin->win == nullptr) {
-							mwin->win = SDL_CreateWindow(PROGRAM_NAME, mwin->w, mwin->h,
-														 SDL_WINDOW_OPENGL | SDL_WINDOW_MAXIMIZED |
-														 SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
-														 SDL_WINDOW_HIGH_PIXEL_DENSITY);
-							SDL_SetWindowPosition(mwin->win, rc1.x, rc1.y);
+							mwin->win = mainprogram->create_output_window([&]() {
+								return SDL_CreateWindow(PROGRAM_NAME, mwin->w, mwin->h,
+														SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN |
+														SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
+														SDL_WINDOW_HIGH_PIXEL_DENSITY);
+							});
 						}
+						mainprogram->place_output_window(mwin->win, rc1);
 						//SDL_RaiseWindow(this->mainwindow);
 						this->mixwindows.push_back(mwin);
 						maskmap_hide_pointer(mwin->win, true);   // (no mouse pointer on an output window)
 						mwin->glc = SDL_GL_CreateContext(mwin->win);
 						SDL_GL_MakeCurrent(mwin->win, mwin->glc);
+						if (this->hdroutput) mwin->hdr = HdrPresent::attach(mwin->win, EWOC_DisplayIndexToID(disp));
 
 						GLfloat vcoords1[8];
 						GLfloat *p = vcoords1;
@@ -8975,12 +9022,12 @@ void Program::handle_mixmodemenu() {
     k = mainprogram->handle_menu(mainprogram->mixmodemenu);
     if (k > -1) {
         if (mainmix->mousenode) {
-            if (k > 22) {
+            if (k > 21) {
                 BlendNode *bnode = (BlendNode *) mainmix->mousenode;
-                if (k < mainprogram->ffglmixernames.size() + 23) {
-                    bnode->set_ffglmixer(k - 23);
-                } else if (k >= mainprogram->ffglmixernames.size() + 23) {
-                    int isfpos = k - mainprogram->ffglmixernames.size() - 23;
+                if (k < mainprogram->ffglmixernames.size() + 22) {
+                    bnode->set_ffglmixer(k - 22);
+                } else if (k >= mainprogram->ffglmixernames.size() + 22) {
+                    int isfpos = k - mainprogram->ffglmixernames.size() - 22;
                     if (isfpos < mainprogram->isfmixmodemixernrs.size()) {
                         bnode->set_isfmixer(mainprogram->isfmixmodemixernrs[isfpos]);
                     }
@@ -9533,7 +9580,16 @@ bool Program::preferences_handle() {
             if (cnt > this->onoffscroll + 8) {
                 continue;
             }
-            if (!mci->items[i]->connected) continue;
+            if (mci->items[i]->dest == &this->output10pref) {
+                // only offered with 16-bit processing switched on, and not with HDR output
+                bool deep = false, hdr = false;
+                for (PrefItem *other : mci->items) {
+                    if (other->dest == &this->deepcolorpref) deep = other->onoff;
+                    if (other->dest == &this->hdroutputpref) hdr = other->onoff;
+                }
+                mci->items[i]->hidden = !deep || hdr;
+            }
+            if (!mci->items[i]->connected || mci->items[i]->hidden) continue;
         	mci->items[i]->valuebox->vtxcoords->y1 = 1.05f - (i + 1) * 0.2f + this->onoffscroll * 0.2f;
         	mci->items[i]->valuebox->upvtxtoscr();
 			render_text(mci->items[i]->name, white, mci->items[i]->namebox->vtxcoords->x1 + 0.23f, mci->items[i]->valuebox->vtxcoords->y1 + 0.03f, 0.0024f, 0.004f, 1, 0);
@@ -10143,6 +10199,11 @@ bool Program::preferences_handle() {
 				this->prefs->load();
 				this->prefon = false;
 				this->drawnonce = false;
+				if ((this->deepcolorpref || this->hdroutput) != this->deepcolor ||
+				    (this->deepcolorpref && this->output10pref && !this->hdroutput) != this->output10 ||
+				    this->hdroutputpref != this->hdroutput) {
+					this->infostr = "Restart EWOCvj2 to apply the 16-bit / 10-bit / HDR setting";
+				}
 
 				osc_apply_prefs();		// OSC on/off, ports, localhost only
                 link_apply_prefs();		// Ableton Link on/off, quantum, latency offset
@@ -13719,6 +13780,238 @@ PIVid::PIVid() {
     mainprogram->shelffirstframes = pvi->onoff;
     this->items.push_back(pvi);
     pos++;
+
+#ifndef USE_GLES    // (ES 3.0 can't render 16-bit integer textures)
+    pvi = new PrefItem(this, pos, "16-bit processing (experimental)", PREF_ONOFF, (void*)&mainprogram->deepcolorpref);
+    pvi->onoff = mainprogram->deepcolorpref;
+    pvi->namebox->tooltiptitle = "16-bit processing (experimental) ";
+    pvi->namebox->tooltip = "Layers, effects and mixes are processed with 16 instead of 8 bits per channel: less banding in fades, blends, effect chains and HDR video, at about twice the video memory use. Takes effect after restarting EWOCvj2. ";
+    pvi->valuebox->tooltiptitle = "Toggle 16-bit processing ";
+    pvi->valuebox->tooltip = "Leftclick toggles 16-bit processing. Takes effect after restarting EWOCvj2. ";
+    this->items.push_back(pvi);
+    pos++;
+
+    pvi = new PrefItem(this, pos, "10-bit output (experimental)", PREF_ONOFF, (void*)&mainprogram->output10pref);
+    pvi->onoff = mainprogram->output10pref;
+    pvi->namebox->tooltiptitle = "10-bit output (experimental) ";
+    pvi->namebox->tooltip = "Output windows are sent to the display with 10 bits per channel. The graphics driver and the display have to be set to 10 bpc too. This is not HDR output. Takes effect after restarting EWOCvj2. ";
+    pvi->valuebox->tooltiptitle = "Toggle 10-bit output ";
+    pvi->valuebox->tooltip = "Leftclick toggles 10-bit output. Takes effect after restarting EWOCvj2. ";
+    this->items.push_back(pvi);
+    pos++;
+
+#ifdef WINDOWS
+    pvi = new PrefItem(this, pos, "HDR output (experimental)", PREF_ONOFF, (void*)&mainprogram->hdroutputpref);
+    pvi->onoff = mainprogram->hdroutputpref;
+    pvi->namebox->tooltiptitle = "HDR output (experimental) ";
+    pvi->namebox->tooltip = "Output windows and the control window are presented in HDR on displays that are in HDR mode, and processed in float, so HDR clips come out brighter than white. Work in progress: effects, recording and SDR displays are not adapted yet.Takes effect after restarting EWOCvj2. ";
+    pvi->valuebox->tooltiptitle = "Toggle HDR output ";
+    pvi->valuebox->tooltip = "Leftclick toggles HDR output. Takes effect after restarting EWOCvj2. ";
+    this->items.push_back(pvi);
+    pos++;
+#endif
+#endif
+}
+
+// ---- HDR -> SDR for everything that leaves as SDR ------------------------------------------------------
+
+// The curve of tonemap_hdr() (mixer.cpp) with its knee at 0.9, so that SDR white stays almost white.  Source and
+// target are the same size; nothing but the peak is set, as the program is shared between the output threads.
+static const char* SDR_FS = R"GLSL(
+uniform sampler2D tSrc;
+uniform float peak;         // brightest value expected, 1.0 = SDR white
+out vec4 FragColor;
+
+void main() {
+    vec4 t = texelFetch(tSrc, ivec2(gl_FragCoord.xy), 0);
+    vec3 c = max(t.rgb, 0.0);
+    vec3 light = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+    float m = max(light.r, max(light.g, light.b));
+    if (m > 0.9) {
+        float white = max(peak, 1.01);
+        float u = (min(m, white) - 0.9) / 0.1;
+        float uw = (white - 0.9) / 0.1;
+        light *= (0.9 + 0.1 * u * (1.0 + u / (uw * uw)) / (1.0 + u)) / m;
+    }
+    FragColor = vec4(mix(light * 12.92, 1.055 * pow(light, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, light)), t.a);
+}
+)GLSL";
+
+static GLuint yuv_build_program(const char* fragment);     // (with the full screen triangle's vertex shader)
+
+void draw_sdr(GLuint tex) {
+    static const GLuint program = [] {
+        GLuint p = yuv_build_program(SDR_FS);
+        glFlush();      // other contexts use it too
+        return p;
+    }();
+    if (!program) return;
+    GLint oprogram = 0, ovao = 0, oactive = 0, otex = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &oprogram);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &ovao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &oactive);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &otex);
+    const GLboolean oblend = glIsEnabled(GL_BLEND), oscissor = glIsEnabled(GL_SCISSOR_TEST),
+                    odepth = glIsEnabled(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    GLuint vao;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(program);
+    glUniform1f(glGetUniformLocation(program, "peak"), 1000.0f / HdrPresent::reference_nits());
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindTexture(GL_TEXTURE_2D, otex);
+    glActiveTexture(oactive);
+    glBindVertexArray(ovao);
+    glUseProgram(oprogram);
+    glDeleteVertexArrays(1, &vao);
+    if (oblend) glEnable(GL_BLEND);
+    if (oscissor) glEnable(GL_SCISSOR_TEST);
+    if (odepth) glEnable(GL_DEPTH_TEST);
+}
+
+const SdrCopy *to_sdr(GLuint tex) {
+#ifdef USE_GLES
+    return nullptr;
+#else
+    if (!mainprogram->hdroutput || tex == 0 || tex == (GLuint)-1) return nullptr;
+    GLint format = 0, w = 0, h = 0;
+    glGetTextureLevelParameteriv(tex, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    if (format != GL_RGBA16F) return nullptr;
+    glGetTextureLevelParameteriv(tex, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTextureLevelParameteriv(tex, 0, GL_TEXTURE_HEIGHT, &h);
+
+    static std::map<std::tuple<SDL_GLContext, int, int>, SdrCopy> copies;   // main thread only
+    SdrCopy &copy = copies[std::make_tuple(SDL_GL_GetCurrentContext(), w, h)];
+    GLint odraw = 0, oread = 0, oviewport[4];
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &odraw);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oread);
+    glGetIntegerv(GL_VIEWPORT, oviewport);
+    if (!copy.tex) {
+        glCreateTextures(GL_TEXTURE_2D, 1, &copy.tex);
+        glTextureStorage2D(copy.tex, 1, GL_RGBA8, w, h);
+        glTextureParameteri(copy.tex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(copy.tex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glCreateFramebuffers(1, &copy.fbo);
+        glNamedFramebufferTexture(copy.fbo, GL_COLOR_ATTACHMENT0, copy.tex, 0);
+        mainprogram->texintfmap[copy.tex] = GL_RGBA8;
+        mainprogram->texsizemap[copy.tex] = {w, h};
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, copy.fbo);
+    glViewport(0, 0, w, h);
+    draw_sdr(tex);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, odraw);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, oread);
+    glViewport(oviewport[0], oviewport[1], oviewport[2], oviewport[3]);
+    return &copy;
+#endif
+}
+
+
+// The settings that decide texture and window formats are needed before the first of those is made, which is
+// long before the preferences are loaded.
+void Program::read_processing_prefs() {
+#ifdef USE_GLES
+    return;
+#else
+    extern GLenum computegen_outformat;     // ComputeGen.cpp
+#ifdef WINDOWS
+    std::ifstream rfile(this->docpath + "preferences.prefs");
+#else
+    std::ifstream rfile(std::string(getenv("HOME")) + "/.ewocvj2/preferences.prefs");
+#endif
+    std::string istring;
+    while (safegetline(rfile, istring)) {
+        bool *dest = nullptr;
+        if (istring == "16-bit processing (experimental)") dest = &this->deepcolorpref;
+        else if (istring == "10-bit output (experimental)") dest = &this->output10pref;
+        else if (istring == "HDR output (experimental)") dest = &this->hdroutputpref;
+        if (dest && safegetline(rfile, istring)) *dest = (istring == "1");
+    }
+#ifdef WINDOWS
+    this->hdroutput = this->hdroutputpref;
+#endif
+    // HDR needs values above white: float textures, which also covers 16-bit processing.  Its outputs don't go
+    // through the OpenGL window, so no 10-bit one is asked for.
+    this->deepcolor = this->deepcolorpref || this->hdroutput;
+    this->output10 = this->deepcolorpref && this->output10pref && !this->hdroutput;
+    if (this->hdroutput) this->texformat = GL_RGBA16F;
+    else if (this->deepcolor) this->texformat = GL_RGBA16;
+    computegen_outformat = (GLenum)this->texformat;
+#endif
+}
+
+void Program::attach_main_hdr() {
+    if (!this->hdroutput) return;
+    this->mainhdr = HdrPresent::attach(this->mainwindow, SDL_GetDisplayForWindow(this->mainwindow));
+    if (!this->mainhdr) return;
+    this->mainhdr->make_screen(SDL_GL_GetCurrentContext());
+    if (this->mainhdr->begin()) glDrawBuffer(GL_COLOR_ATTACHMENT0);
+}
+
+void Program::swap_main_window() {
+    if (!this->mainhdr || this->mainhdr->failed()) {
+        SDL_GL_SwapWindow(this->mainwindow);
+        return;
+    }
+    this->mainhdr->present();
+    // the canvas of the next frame (the window may have changed size); if HDR fails, back to the window
+    if (!this->mainhdr->begin()) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+}
+
+void Program::place_output_window(SDL_Window *win, const SDL_Rect &display) {
+    // a maximized or fullscreen window does not move to another display: back to a plain one first
+    SDL_SetWindowFullscreen(win, false);
+    SDL_RestoreWindow(win);
+    SDL_SetWindowPosition(win, display.x, display.y);
+    SDL_ShowWindow(win);   // (a window taken from the pool was hidden when it was put there)
+    SDL_SetWindowSize(win, display.w, display.h);
+    SDL_SetWindowFullscreen(win, true);
+    SDL_SyncWindow(win);
+    printf("Output window: wanted the display at %d,%d (%dx%d), it is on the one with number %d\n", display.x,
+           display.y, display.w, display.h, EWOC_DisplayIDToIndex(SDL_GetDisplayForWindow(win)));
+}
+
+SDL_Window* Program::create_output_window(const std::function<SDL_Window*()> &make) {
+    if (!this->output10) return make();
+    auto depth = [](int colour, int alpha) {
+        SDL_GL_SetAttribute(SDL_GL_RED_SIZE, colour);
+        SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, colour);
+        SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, colour);
+        SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, alpha);
+    };
+    depth(10, 2);
+    SDL_Window *win = make();
+    if (win) {
+        // try a context on it: not every driver shares with one of another pixel format
+        SDL_Window *oldwin = SDL_GL_GetCurrentWindow();
+        SDL_GLContext oldctx = SDL_GL_GetCurrentContext();
+        SDL_GLContext test = SDL_GL_CreateContext(win);
+        if (test) {
+            int bits = 0;
+            SDL_GL_MakeCurrent(win, test);
+            SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &bits);
+            printf("Output window: %d bits per channel\n", bits);
+            SDL_GL_MakeCurrent(oldwin, oldctx);
+            SDL_GL_DestroyContext(test);
+        }
+        else {
+            SDL_DestroyWindow(win);
+            win = nullptr;
+        }
+    }
+    depth(8, 8);
+    if (!win) {
+        printf("No 10-bit output window (%s), using 8-bit\n", SDL_GetError());
+        win = make();
+    }
+    return win;
 }
 
 PIInvisible::PIInvisible() {
@@ -14098,24 +14391,23 @@ void Program::define_menus() {
     mixmodes.push_back("CHROMAKEY");
     mixmodes.push_back("LUMAKEY");
     mixmodes.push_back("DISPLACEMENT");
-    mixmodes.push_back("MASK");
     for (auto name : this->ffglmixernames) {
         mixmodes.push_back(name);
     }
     for (int nr : this->isfmixmodemixernrs) {
         mixmodes.push_back(this->isfmixernames[nr]);
     }
-    // menu entry k is: k < 23 built-in mix mode (BLEND_TYPE k + 1), then the FFGL mixers, then the ISF mixers
+    // menu entry k is: k < 22 built-in mix mode (BLEND_TYPE k + 1), then the FFGL mixers, then the ISF mixers
     number_duplicate_names(mixmodes);
     this->mixmodenames = mixmodes;
     // the menu names of the plugin mixers, as saved in projects
     this->ffglmixerdisplay = this->ffglmixernames;
     for (int i = 0; i < this->ffglmixernames.size(); i++) {
-        this->ffglmixerdisplay[i] = mixmodes[23 + i];
+        this->ffglmixerdisplay[i] = mixmodes[22 + i];
     }
     this->isfmixerdisplay = this->isfmixernames;
     for (int p = 0; p < this->isfmixmodemixernrs.size(); p++) {
-        this->isfmixerdisplay[this->isfmixmodemixernrs[p]] = mixmodes[23 + this->ffglmixernames.size() + p];
+        this->isfmixerdisplay[this->isfmixmodemixernrs[p]] = mixmodes[22 + this->ffglmixernames.size() + p];
     }
     this->make_menu("mixmodemenu", this->mixmodemenu, mixmodes);
 
@@ -19276,14 +19568,22 @@ uniform float alphaMax;
 uniform vec4 coeff;         // Cr->R, Cb->G, Cr->G, Cb->B
 uniform int hdr;            // 0 = SDR, 1 = PQ, 2 = HLG
 uniform bool wideGamut;     // HDR in BT.2020 primaries
+uniform float peak;         // HDR: peak brightness, 1.0 = 203 nits
+uniform bool hdrOut;        // float target: keep what is brighter than white
+uniform float hdrScale;     // ... 203 nits / the nits of 1.0 there (HdrPresent::reference_nits)
 out vec4 FragColor;
+
+// linear light (1.0 = SDR white) -> the sRGB curve, continued above 1.0 (HdrPresent decodes it)
+vec3 extended(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
 
 float code(sampler2D s, vec2 tc) {
     vec2 t = texture(s, tc).rg;
     return wide ? dot(t, vec2(255.0, 65280.0)) : t.r * 255.0;
 }
 
-// HDR -> SDR, the same curves as build_hdr_lut() in mixer.cpp
+// HDR -> SDR, the same curves as tonemap_hdr() in mixer.cpp
 // signal -> linear light, 1.0 = SDR reference white (203 nits)
 float toLinear(float v) {
     float nits;
@@ -19298,10 +19598,16 @@ float toLinear(float v) {
     return nits / 203.0;
 }
 
-// highlight roll off and display gamma
+// highlight roll off (the brightest channel, hue kept) and display gamma
 vec3 display(vec3 x) {
-    float lw = 1000.0 / 203.0;
-    return pow(clamp(x * (1.0 + x / (lw * lw)) / (1.0 + x), 0.0, 1.0), vec3(1.0 / 2.2));
+    float m = max(x.r, max(x.g, x.b));
+    if (m > 0.75) {
+        float white = max(peak, 1.0);
+        float u = (min(m, white) - 0.75) / 0.25;
+        float uw = (white - 0.75) / 0.25;
+        x *= (0.75 + 0.25 * u * (1.0 + u / (uw * uw)) / (1.0 + u)) / m;
+    }
+    return pow(clamp(x, 0.0, 1.0), vec3(1.0 / 2.2));
 }
 
 void main() {
@@ -19332,7 +19638,7 @@ void main() {
         if (wideGamut) light = max(mat3( 1.660491, -0.124550, -0.018151,
                                         -0.587641,  1.132900, -0.100579,
                                         -0.072850, -0.008349,  1.118730) * light, 0.0);
-        rgb = display(light);
+        rgb = hdrOut ? extended(light * hdrScale) : display(light);
     }
     FragColor = vec4(rgb, hasAlpha ? clamp(code(tA, tc) / alphaMax, 0.0, 1.0) : 1.0);
 }
@@ -19379,7 +19685,15 @@ uniform vec2 codedSize;     // textures are aligned to blocks, the picture is th
 uniform int kind;           // DxvFrame::Kind
 uniform bool hdrMap;        // Hap HDR made from HDR video
 uniform bool wideGamut;     // ... in BT.2020 primaries
+uniform float peak;         // ... peak brightness, 1.0 = 203 nits
+uniform bool hdrOut;        // float target: keep what is brighter than white
+uniform float hdrScale;     // ... 203 nits / the nits of 1.0 there
 out vec4 FragColor;
+
+// linear light (1.0 = SDR white) -> the sRGB curve, continued above 1.0
+vec3 extended(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
 
 void main() {
     // row 0 of the textures and of the target are both the top of the picture
@@ -19406,14 +19720,23 @@ void main() {
         if (wideGamut) x = max(mat3( 1.660491, -0.124550, -0.018151,
                                     -0.587641,  1.132900, -0.100579,
                                     -0.072850, -0.008349,  1.118730) * x, 0.0);
-        float lw = 1000.0 / 203.0;
-        vec3 m = clamp(x * (1.0 + x / (lw * lw)) / (1.0 + x), 0.0, 1.0);
-        FragColor = vec4(pow(m, vec3(1.0 / 2.2)), 1.0);
+        if (hdrOut) {
+            FragColor = vec4(extended(x * hdrScale), 1.0);
+            return;
+        }
+        float m = max(x.r, max(x.g, x.b));
+        if (m > 0.75) {
+            float white = max(peak, 1.0);
+            float u = (min(m, white) - 0.75) / 0.25;
+            float uw = (white - 0.75) / 0.25;
+            x *= (0.75 + 0.25 * u * (1.0 + u / (uw * uw)) / (1.0 + u)) / m;
+        }
+        FragColor = vec4(pow(clamp(x, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
     } else if (kind >= 8) {
-        // Hap HDR from elsewhere holds linear light: clip to SDR and apply the sRGB curve
-        vec3 c = clamp(t.rgb, 0.0, 1.0);
-        vec3 srgb = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
-        FragColor = vec4(srgb, 1.0);
+        // Hap HDR from elsewhere holds linear light: the sRGB curve, clipped to SDR unless the target is float
+        vec3 c = max(t.rgb, 0.0);
+        if (!hdrOut) c = min(c, 1.0);
+        FragColor = vec4(extended(c), 1.0);
     } else {
         vec2 cocg = texture(tU, tc).rg - 128.0 / 255.0;
         vec3 rgb = vec3(t.r + cocg.x - cocg.y, t.r + cocg.y, t.r - cocg.x - cocg.y);
@@ -19550,12 +19873,23 @@ bool yuv_to_texture(Layer *lay, GLuint tex) {
     static GLuint program = 0;      // shared between GL contexts, unlike VAOs and FBOs
     static GLuint dxvprogram = 0;
     static struct {
-        GLint outSize, codedSize, kind, hdrMap, wideGamut;
+        GLint outSize, codedSize, kind, hdrMap, wideGamut, peak, hdrOut, hdrScale;
     } dxvloc;
     static struct {
         GLint outSize, rot, wide, semi, hasAlpha, cScale, cOffset, codeOffset, codeRange, alphaMax, coeff, hdr,
-              wideGamut;
+              wideGamut, peak, hdrOut, hdrScale;
     } loc;
+    const float hdrScale = 203.0f / HdrPresent::reference_nits();
+
+    // only a float texture can hold values above white: thumbnails and the like stay tone mapped
+    GLint hdrOut = 0;
+#ifndef USE_GLES
+    if (mainprogram->hdroutput) {
+        GLint format = 0;
+        glGetTextureLevelParameteriv(tex, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+        hdrOut = format == GL_RGBA16F;
+    }
+#endif
 
     // remember everything that is changed below
     GLint oprogram, ovao, odraw, oread, oactive, ounpack, orowlen, oalign, oskippix, oskiprows, oviewport[4], otex[4];
@@ -19629,6 +19963,9 @@ bool yuv_to_texture(Layer *lay, GLuint tex) {
             dxvloc.kind = glGetUniformLocation(dxvprogram, "kind");
             dxvloc.hdrMap = glGetUniformLocation(dxvprogram, "hdrMap");
             dxvloc.wideGamut = glGetUniformLocation(dxvprogram, "wideGamut");
+            dxvloc.peak = glGetUniformLocation(dxvprogram, "peak");
+            dxvloc.hdrOut = glGetUniformLocation(dxvprogram, "hdrOut");
+            dxvloc.hdrScale = glGetUniformLocation(dxvprogram, "hdrScale");
             glUseProgram(dxvprogram);
             glUniform1i(glGetUniformLocation(dxvprogram, "tY"), 0);
             glUniform1i(glGetUniformLocation(dxvprogram, "tU"), 1);
@@ -19669,6 +20006,9 @@ bool yuv_to_texture(Layer *lay, GLuint tex) {
         glUniform1i(dxvloc.kind, (int)f.kind);
         glUniform1i(dxvloc.hdrMap, f.hdrMap);
         glUniform1i(dxvloc.wideGamut, f.wideGamut);
+        glUniform1f(dxvloc.peak, f.peak / 203.0f);
+        glUniform1i(dxvloc.hdrOut, hdrOut);
+        glUniform1f(dxvloc.hdrScale, hdrScale);
         glBindVertexArray(dvao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         restore();
@@ -19698,6 +20038,9 @@ bool yuv_to_texture(Layer *lay, GLuint tex) {
         loc.coeff = glGetUniformLocation(program, "coeff");
         loc.hdr = glGetUniformLocation(program, "hdr");
         loc.wideGamut = glGetUniformLocation(program, "wideGamut");
+        loc.peak = glGetUniformLocation(program, "peak");
+        loc.hdrOut = glGetUniformLocation(program, "hdrOut");
+        loc.hdrScale = glGetUniformLocation(program, "hdrScale");
         glUseProgram(program);
         glUniform1i(glGetUniformLocation(program, "tY"), 0);
         glUniform1i(glGetUniformLocation(program, "tU"), 1);
@@ -19785,6 +20128,9 @@ bool yuv_to_texture(Layer *lay, GLuint tex) {
     glUniform4f(loc.coeff, 2.0f * (1.0f - kr), -2.0f * kb * (1.0f - kb) / kg,
                 -2.0f * kr * (1.0f - kr) / kg, 2.0f * (1.0f - kb));
     glUniform1i(loc.hdr, hdr);
+    glUniform1f(loc.peak, lay->hdrpeak / 203.0f);
+    glUniform1i(loc.hdrOut, hdrOut);
+    glUniform1f(loc.hdrScale, hdrScale);
     // HDR that doesn't name its primaries is BT.2020
     glUniform1i(loc.wideGamut, frame->color_primaries == AVCOL_PRI_BT2020 ||
                                frame->color_primaries == AVCOL_PRI_UNSPECIFIED);
@@ -19811,7 +20157,7 @@ GLuint copy_tex(GLuint tex, int tw, int th) {
 
 GLuint copy_tex(GLuint tex, int tw, int th, bool yflip, int sx, int sy) {
     GLuint smalltex = 0;
-    GLuint rettex = mainprogram->grab_from_texpool(tw, th, GL_RGBA8);
+    GLuint rettex = mainprogram->grab_from_texpool(tw, th, mainprogram->texformat);
     if (rettex != -1) {
         smalltex = rettex;
     }
@@ -19822,8 +20168,8 @@ GLuint copy_tex(GLuint tex, int tw, int th, bool yflip, int sx, int sy) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, tw, th);
-        mainprogram->texintfmap[smalltex] = GL_RGBA8;
+        glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, tw, th);
+        mainprogram->texintfmap[smalltex] = mainprogram->texformat;
         mainprogram->texsizemap[smalltex] = {tw, th};
     }
     GLuint dfbo;
@@ -19886,10 +20232,11 @@ void save_thumb(std::string path, GLuint tex) {
     unsigned char *buf = new unsigned char[wi * he * 4];
 
     GLuint tex2 = copy_tex(tex, 192, 108);
+    const SdrCopy *sdr = to_sdr(tex2);      // HDR: tone mapped for the JPEG
     GLuint texfrbuf, endfrbuf;
     glGenFramebuffers(1, &texfrbuf);
     glBindFramebuffer(GL_FRAMEBUFFER, texfrbuf);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex2, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sdr ? sdr->tex : tex2, 0);
     GLuint smalltex;
     glGenTextures(1, &smalltex);
     glBindTexture(GL_TEXTURE_2D, smalltex);

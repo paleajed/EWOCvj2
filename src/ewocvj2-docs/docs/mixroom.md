@@ -533,6 +533,24 @@ Choosing this main menu option lands you in the preferences window.  At the left
   
   - "Cache first frames of shelf decks and mixes": on by default.  When on, the first frame of every video layer of the decks and mixes in the shortcut shelf is decoded in the background and kept in memory, so that triggering such an element shows picture immediately instead of waiting for the videos to open (see "Shortcut shelf").  Turn it off to save memory and background processing: all cached frames are released at once.  Turning it on again starts caching again.
 
+  - "16-bit processing (experimental)": off by default.  When on, layers, effects and mixes are processed with 16 bits per channel (floating point) instead of 8: less banding in fades, blends and effect chains, and 10-bit and HDR videos keep their precision.  It costs about twice the video memory and some speed.  With it off, everything works exactly as before in 8 bit.  Takes effect after restarting the program.
+
+  - "10-bit output (experimental)": off by default, and only shown when "16-bit processing" is on.  Output windows are then sent to the display with 10 bits per channel instead of 8, which gives smoother gradients.  The graphics driver and the display have to be set to 10 bits per channel too, otherwise nothing is gained.  If no 10-bit window can be made the program falls back to 8 bit.  This is not HDR output.  Takes effect after restarting the program.
+
+  - "HDR output (experimental)": off by default, Windows only.  Mixes HDR and SDR content and shows the result in real HDR on the output windows and the control window (the layer, deck and output monitors) of displays that have HDR switched on in Windows.  Details:
+    
+    - HDR videos (PQ or HLG, and Hap HDR) are shown at the brightness the file states (in nits), brighter than SDR white; SDR content looks as it always did, and effects or mix modes (like Add) can push it past white, so it glows.  The program uses the "SDR content brightness" slider of Windows (Settings, Display, HDR) of your screen to decide how bright SDR white is.
+    
+    - It switches the program to floating point processing by itself, so "16-bit processing" does not have to be on; "10-bit output" is hidden because HDR replaces it.
+    
+    - Output windows on displays that are not in HDR mode get the picture with the highlights rolled off instead of clipped.  The same goes for NDI output, thumbnails, the input of AI effects, and recordings of SDR layers.
+    
+    - Output recordings are stored as Hap HDR while this is on (Windows only), keeping the highlights.  Recordings of a layer (record and replace) are stored as Hap HDR whenever the layer's video is HDR, whatever this setting is; with HDR output off the picture has already been rolled off to SDR range, so only with HDR output on are the highlights really kept.  Hap HDR recordings use more processing and memory than normal ones, so on a slower computer frames may be dropped.
+    
+    - ISF effects were made for values up to white.  Sixteen of the bundled ones that would clip highlights, invert them to negative values or quantize them wrongly (for instance Color Controls, Color Levels, LGG, Posterize, Toon, Glow, Color Invert) are adapted while loading when HDR output is on; the files themselves are not changed, so they stay usable in 8 bit mode and in other programs.  Other ISF effects and third-party ISF and FFGL effects may still clip or behave oddly on HDR highlights.
+    
+    - Takes effect after restarting the program.
+
 - "Interface": interface related settings:
   
   - Select needs click: if on a leftmouse click will be needed to select a layer.  If off, selection is done by simply hovering over the layer.

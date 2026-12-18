@@ -190,7 +190,7 @@ GLuint set_texes(GLuint tex, GLuint fbo, float ow, float oh) {
 
 	GLuint newtex;
 
-    GLuint rettex = mainprogram->grab_from_texpool(ow, oh, GL_RGBA8);
+    GLuint rettex = mainprogram->grab_from_texpool(ow, oh, mainprogram->texformat);
     if (rettex != -1) {
         newtex = rettex;
     } else {
@@ -201,8 +201,8 @@ GLuint set_texes(GLuint tex, GLuint fbo, float ow, float oh) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, ow, oh);
-        mainprogram->texintfmap[newtex] = GL_RGBA8;
+        glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, ow, oh);
+        mainprogram->texintfmap[newtex] = mainprogram->texformat;
         mainprogram->texsizemap[newtex] = {(int)ow, (int)oh};
     }
 

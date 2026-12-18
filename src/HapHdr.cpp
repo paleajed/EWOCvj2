@@ -3,6 +3,7 @@
 
 extern "C" {
 #include <libavutil/pixdesc.h>
+#include <libavutil/mastering_display_metadata.h>
 }
 
 #include <algorithm>
@@ -162,7 +163,7 @@ uint16_t to_half(float f) {
     return (uint16_t)(((exp + 14) << 10) + std::lround((m * 2.0f - 1.0f) * 1024.0f));
 }
 
-// the same curves as build_hdr_lut() in mixer.cpp
+// the same curves as hdr_to_light() in mixer.cpp
 double nits_of(double v, int trc) {
     if (trc == AVCOL_TRC_SMPTE2084) {
         const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
@@ -199,11 +200,67 @@ bool is_hap_stream(const AVCodecParameters *par) {
                    par->codec_tag == MKTAG('H', 'a', 'p', 'H'));
 }
 
+static float peak_of(const AVContentLightMetadata *light, const AVMasteringDisplayMetadata *mastering) {
+    if (light && light->MaxCLL > 0) return (float)light->MaxCLL;
+    if (mastering && mastering->has_luminance) return (float)av_q2d(mastering->max_luminance);
+    return 0.0f;
+}
+
+float hdr_frame_peak(const AVFrame *frame) {
+    const AVFrameSideData *l = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    const AVFrameSideData *m = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    return peak_of(l ? (const AVContentLightMetadata*)l->data : nullptr,
+                   m ? (const AVMasteringDisplayMetadata*)m->data : nullptr);
+}
+
+float hdr_stream_peak(const AVCodecParameters *par) {
+    const AVPacketSideData *l = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+                                                        AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+    const AVPacketSideData *m = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+                                                        AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    return peak_of(l ? (const AVContentLightMetadata*)l->data : nullptr,
+                   m ? (const AVMasteringDisplayMetadata*)m->data : nullptr);
+}
+
+// The same for a file: from its container, else from its first picture (HEVC usually only says it there)
+static float file_peak(const char *path) {
+    float peak = 0.0f;
+    AVFormatContext *fmt = nullptr;
+    AVCodecContext *dec = nullptr;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    if (avformat_open_input(&fmt, path, nullptr, nullptr) >= 0 && avformat_find_stream_info(fmt, nullptr) >= 0) {
+        const AVCodec *codec = nullptr;
+        const int idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+        if (idx >= 0) peak = hdr_stream_peak(fmt->streams[idx]->codecpar);
+        if (idx >= 0 && peak <= 0.0f && codec) {
+            dec = avcodec_alloc_context3(codec);
+            if (avcodec_parameters_to_context(dec, fmt->streams[idx]->codecpar) >= 0 &&
+                avcodec_open2(dec, codec, nullptr) >= 0) {
+                bool got = false;
+                for (int n = 0; !got && n < 500 && av_read_frame(fmt, pkt) >= 0; n++) {
+                    if (pkt->stream_index == idx && avcodec_send_packet(dec, pkt) >= 0) {
+                        got = avcodec_receive_frame(dec, frame) >= 0;
+                    }
+                    av_packet_unref(pkt);
+                }
+                if (got) peak = hdr_frame_peak(frame);
+            }
+        }
+    }
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec);
+    avformat_close_input(&fmt);
+    return peak;
+}
+
 HapHdrEncoder::~HapHdrEncoder() {
     sws_freeContext(sws);
 }
 
-bool HapHdrEncoder::setup_stream(AVFormatContext *dest, AVStream *stream, const AVCodecParameters *source) {
+bool HapHdrEncoder::setup_stream(AVFormatContext *dest, AVStream *stream, const AVCodecParameters *source,
+                                 const char *sourcepath) {
     if (!dest || !stream) return false;
     AVCodecParameters *par = stream->codecpar;
     par->codec_type = AVMEDIA_TYPE_VIDEO;
@@ -219,6 +276,19 @@ bool HapHdrEncoder::setup_stream(AVFormatContext *dest, AVStream *stream, const 
     par->color_range = AVCOL_RANGE_JPEG;
     // the muxer only knows 'Hap1' for this codec id
     dest->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+    // keep the peak brightness (HLG has a fixed one)
+    const float peak = (sourcepath && source->color_trc != AVCOL_TRC_ARIB_STD_B67) ? file_peak(sourcepath) : 0.0f;
+    if (peak > 0.0f) {
+        size_t size = 0;
+        AVContentLightMetadata *light = av_content_light_metadata_alloc(&size);
+        if (light) {
+            light->MaxCLL = (unsigned)std::lround(peak);
+            if (!av_packet_side_data_add(&par->coded_side_data, &par->nb_coded_side_data,
+                                         AV_PKT_DATA_CONTENT_LIGHT_LEVEL, light, size, 0)) {
+                av_free(light);
+            }
+        }
+    }
     return true;
 }
 
@@ -290,7 +360,87 @@ bool HapHdrEncoder::encode(const AVFrame *frame, const AVCodecParameters *source
     for (int i = 1; i < threads; i++) workers.emplace_back(rows, bh * i / threads, bh * (i + 1) / threads);
     rows(0, bh / threads);
     for (auto &t : workers) t.join();
+    return finish(pkt);
+}
 
+bool HapHdrEncoder::setup_recording_stream(AVFormatContext *dest, AVStream *stream, int width, int height) {
+    if (!dest || !stream) return false;
+    AVCodecParameters *par = stream->codecpar;
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = AV_CODEC_ID_HAP;
+    par->codec_tag = MKTAG('H', 'a', 'p', 'H');
+    par->width = width;
+    par->height = height;
+    par->color_trc = AVCOL_TRC_LINEAR;
+    par->color_primaries = AVCOL_PRI_BT709;
+    par->color_space = AVCOL_SPC_RGB;
+    par->color_range = AVCOL_RANGE_JPEG;
+    // the muxer only knows 'Hap1' for this codec id
+    dest->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+    return true;
+}
+
+static float half_to_float(uint16_t h) {
+    const int exp = (h >> 10) & 31, man = h & 1023;
+    float v;
+    if (exp == 0) v = std::ldexp((float)man, -24);
+    else if (exp == 31) v = 65504.0f;           // infinity and NaN: as bright as it gets
+    else v = std::ldexp((float)(man + 1024), exp - 25);
+    return (h & 0x8000) ? -v : v;
+}
+
+bool HapHdrEncoder::encode_half(const uint16_t *rgba, int w, int h, float white, int threads, AVPacket *pkt) {
+    if (w <= 0 || h <= 0 || !rgba) return false;
+    if (white != lutwhite) {
+        lutwhite = white;
+        linlut.resize(65536);
+        codelut.resize(65536);
+        for (int i = 0; i < 65536; i++) {
+            const float v = half_to_float((uint16_t)i);
+            float lin = 0.0f;
+            if (v > 0.0f) {
+                const float c = std::min(v, 12.0f);
+                lin = (c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f)) * white / 203.0f;
+            }
+            lin = std::min(lin, 60000.0f);
+            linlut[i] = lin;
+            codelut[i] = to_half(lin) * 64.0f / 31.0f;
+        }
+    }
+
+    const int bw = (w + 3) / 4, bh = (h + 3) / 4;
+    blocks.resize((size_t)bw * bh * 16);
+    auto rows = [&](int from, int to) {
+        float px[16][3];
+        for (int by = from; by < to; by++) {
+            for (int bx = 0; bx < bw; bx++) {
+                for (int y = 0; y < 4; y++) {
+                    const size_t line = (size_t)std::min(by * 4 + y, h - 1) * w;
+                    for (int x = 0; x < 4; x++) {
+                        const uint16_t *p = rgba + (line + std::min(bx * 4 + x, w - 1)) * 4;
+                        if (p[3] == 0x3C00) {       // opaque
+                            px[y * 4 + x][0] = codelut[p[0]];
+                            px[y * 4 + x][1] = codelut[p[1]];
+                            px[y * 4 + x][2] = codelut[p[2]];
+                        } else {
+                            const float a = std::clamp(half_to_float(p[3]), 0.0f, 1.0f);
+                            for (int c = 0; c < 3; c++) px[y * 4 + x][c] = to_half(linlut[p[c]] * a) * 64.0f / 31.0f;
+                        }
+                    }
+                }
+                encode_block(px, blocks.data() + ((size_t)by * bw + bx) * 16);
+            }
+        }
+    };
+    threads = std::clamp(threads, 1, bh);
+    std::vector<std::thread> workers;
+    for (int i = 1; i < threads; i++) workers.emplace_back(rows, bh * i / threads, bh * (i + 1) / threads);
+    rows(0, bh / threads);
+    for (auto &t : workers) t.join();
+    return finish(pkt);
+}
+
+bool HapHdrEncoder::finish(AVPacket *pkt) {
     // second stage: Snappy, unless that makes it bigger
     size_t packedsize = snappy_max_compressed_length(blocks.size());
     packed.resize(packedsize);

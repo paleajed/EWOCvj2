@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include "program.h"
+#include "HdrPresent.h"
 #include "ProjMap.h"
 #include "LayerWarp.h"
 #include "SAMSegmentation.h"
@@ -1358,8 +1359,8 @@ void make_beam_target(int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
-        mainprogram->texintfmap[P.beamtex[i]] = GL_RGBA8;
+        glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, w, h);
+        mainprogram->texintfmap[P.beamtex[i]] = mainprogram->texformat;
         mainprogram->texsizemap[P.beamtex[i]] = {w, h};
         glGenFramebuffers(1, &P.beamfbo[i]);
         glBindFramebuffer(GL_FRAMEBUFFER, P.beamfbo[i]);
@@ -1381,8 +1382,8 @@ void make_beam_target(int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
-    mainprogram->texintfmap[P.tmptex] = GL_RGBA8;
+    glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, w, h);
+    mainprogram->texintfmap[P.tmptex] = mainprogram->texformat;
     mainprogram->texsizemap[P.tmptex] = {w, h};
     glGenFramebuffers(1, &P.tmpfbo);
     glBindFramebuffer(GL_FRAMEBUFFER, P.tmpfbo);
@@ -1449,7 +1450,7 @@ void open_beamer(int disp) {
         SDL_SetBooleanProperty(pr, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
         SDL_SetBooleanProperty(pr, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, true);
         SDL_SetBooleanProperty(pr, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
-        mwin->win = SDL_CreateWindowWithProperties(pr);
+        mwin->win = mainprogram->create_output_window([&]() { return SDL_CreateWindowWithProperties(pr); });
         SDL_DestroyProperties(pr);
     }
     SDL_SetWindowPosition(mwin->win, rc1.x, rc1.y);
@@ -1460,6 +1461,7 @@ void open_beamer(int disp) {
     mainprogram->mixwindows.push_back(mwin);
     mwin->glc = SDL_GL_CreateContext(mwin->win);
     SDL_GL_MakeCurrent(mwin->win, mwin->glc);
+    if (mainprogram->hdroutput) mwin->hdr = HdrPresent::attach(mwin->win, EWOC_DisplayIndexToID(disp));
 
     GLfloat vcoords1[8] = {-1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f};
     GLfloat tcoords[8] = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};

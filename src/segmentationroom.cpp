@@ -177,6 +177,8 @@ static std::vector<uint8_t> decodeHapFrameToRGBA(GLuint& scratchTex, Layer* lay)
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rgbaTex, 0);
+    // HDR: the model gets a tone mapped picture
+    if (const SdrCopy *sdr = to_sdr(rgbaTex)) glBindFramebuffer(GL_FRAMEBUFFER, sdr->fbo);
 
     std::vector<uint8_t> out;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {

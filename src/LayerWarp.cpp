@@ -701,8 +701,8 @@ bool layerwarp_pass(Layer *lay, unsigned int src, bool stage, unsigned int &outt
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, sw, sh);
-        mainprogram->texintfmap[tex] = GL_RGBA8;
+        glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, sw, sh);
+        mainprogram->texintfmap[tex] = mainprogram->texformat;
         mainprogram->texsizemap[tex] = {sw, sh};
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);

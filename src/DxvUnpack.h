@@ -25,6 +25,7 @@ struct DxvFrame {
     };
     bool hdrMap = false;    // BC6*: linear light made from HDR video (HapHdr.h), tone map it
     bool wideGamut = false; // ... which is in BT.2020 primaries
+    float peak = 1000.0f;   // ... and reaches this many nits
     Kind kind = DXT1;
     int width = 0;          // picture size
     int height = 0;

@@ -115,6 +115,8 @@ struct RecordSession {
     int width = 0, height = 0;          // size of the captured frames
     size_t bufsize = 0;                 // includes the room for the encoder's rounded up frame size
     int framedur = 0;                   // nominal frame duration, used for the last frame of the file
+    bool hdr = false;                   // HDR output: frames are half float RGBA and are stored as Hap HDR
+    float hdrwhite = 203.0f;            // nits of 1.0 in those frames
 
     // only used by the main thread
     std::chrono::steady_clock::time_point start;
@@ -531,14 +533,15 @@ class Layer {
 		uint8_t *rgbrot = nullptr;       // rotated copy of rgbscratch (only when rotation != 0)
 		int sws_cs = -1;                 // colorspace / range currently set on sws_ctx (-1 = not yet applied)
 		int sws_range = -1;
-		int hdr_trc = -1;                // transfer function hdr_lut was built for
-		uint8_t hdr_lut[256];            // per-channel HDR (PQ/HLG) -> SDR tone map
+		std::atomic<float> hdrpeak{1000.0f};   // peak brightness of HDR video in nits, the tone map's white
 		int vid_w();                     // displayed picture size: stored size, swapped for 90/270 rotation
 		int vid_h();
 		float sarfactor();               // horizontal stretch of the displayed picture from the pixel aspect
 		std::atomic<bool> gpuconvert{false};   // set by load_frame(): the decoder may hand out YUV planes
 		int draincount = 0;                    // empty packets sent since the last real one (end of file)
 		std::atomic<bool> ishdr{false};        // PQ / HLG video or Hap HDR, for the overlay labels
+		std::atomic<bool> deepsource{false};   // the source has more than 8 bits per channel (or is HDR)
+		bool deeptex = false;                  // deepsource when initialize() made the texture
 		char *databuf[2] = {nullptr, nullptr};
 		bool databufready = false;
         bool databufnum = false;

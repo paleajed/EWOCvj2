@@ -10,6 +10,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 }
 
+
 // An opened input that needs raw_stream_to_mp4().
 bool raw_stream_needs_timing(const AVFormatContext *ctx);
 

@@ -14,6 +14,10 @@
 
 namespace fs = std::filesystem;
 
+// format of the picture a generator renders, GL_RGBA16 with 16-bit processing, GL_RGBA16F with HDR output
+// (Program::read_processing_prefs)
+GLenum computegen_outformat = GL_RGBA8;
+
 // ---------------------------------------------------------------------------------------------
 // GLSL helpers available to every generator (after the host prelude, before the generator code)
 // ---------------------------------------------------------------------------------------------
@@ -412,7 +416,8 @@ std::string ComputeGenShader::buildPrelude(CGPass& pass) const {
         }
     }
     if (pass.usesOutput) {
-        o << "layout(binding = " << imgUnit << ", rgba8) writeonly uniform image2D outimg;\n";
+        o << "layout(binding = " << imgUnit << (computegen_outformat == GL_RGBA16F ? ", rgba16f" : computegen_outformat == GL_RGBA16 ? ", rgba16" : ", rgba8")
+          << ") writeonly uniform image2D outimg;\n";
     }
     o << CG_COMMON;
     o << "#line 1\n";
@@ -655,7 +660,7 @@ bool ComputeGenInstance::allocate(int rw, int rh) {
     outW_ = rw;
     outH_ = rh;
     glCreateTextures(GL_TEXTURE_2D, 1, &outTex_);
-    glTextureStorage2D(outTex_, 1, GL_RGBA8, outW_, outH_);
+    glTextureStorage2D(outTex_, 1, computegen_outformat, outW_, outH_);
     glTextureParameteri(outTex_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTextureParameteri(outTex_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTextureParameteri(outTex_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -745,7 +750,7 @@ void ComputeGenInstance::runPass(CGPass& pass, int rw, int rh, int repeatIndex) 
         glBindImageTexture(unit++, tex, 0, GL_FALSE, 0, GL_READ_WRITE, r.internalFormat);
     }
     if (pass.usesOutput) {
-        glBindImageTexture(unit, outTex_, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+        glBindImageTexture(unit, outTex_, 0, GL_FALSE, 0, GL_WRITE_ONLY, computegen_outformat);
     }
     unit = 0;
     for (int idx : pass.smpIdx) {

@@ -103,6 +103,8 @@ add_executable(EWOCvj2 WIN32 ${MACOS_BUNDLE_FLAG}
         RawStream.h
         HapHdr.cpp
         HapHdr.h
+        HdrPresent.cpp
+        HdrPresent.h
         UniformCache.h
         logtee.cpp
         logtee.h
@@ -375,6 +377,19 @@ if (WIN32)
         endif()
         find_library(IPHLPAPI_LIBRARY iphlpapi PATHS ${LIB1_SEARCH_DIR} ${LIB2_SEARCH_DIR})
         target_link_libraries(EWOCvj2 PUBLIC ${IPHLPAPI_LIBRARY})
+        # Standalone HDR output test (hdrtest/hdrtest.cpp), only built when asked for by name
+        if (NOT USE_ANGLE_WINDOWS)
+            target_link_libraries(EWOCvj2 PUBLIC d3d11 dxgi)    # HdrPresent.cpp
+            add_executable(hdrtest EXCLUDE_FROM_ALL hdrtest/hdrtest.cpp)
+            target_link_libraries(hdrtest PRIVATE ${AVFORMAT_LIBRARY} ${AVCODEC_LIBRARY} ${SWSCALE_LIBRARY}
+                    ${AVUTIL_LIBRARY} ${SDL3_LIBRARY} ${GLEW32_LIBRARY} ${OPENGL_LIBRARY} d3d11 dxgi)
+            # next to EWOCvj2.exe, where the DLLs are (the app was added before the directories above were set)
+            set_target_properties(hdrtest PROPERTIES
+                    RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}
+                    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}
+                    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}
+                    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_BINARY_DIR})
+        endif()
         if(NDI_FOUND)
             if(CMAKE_SIZEOF_VOID_P EQUAL 8)
                 set(NDI_LIBRARY_PATH "${NDI_SDK_ROOT}/Lib/x64/Processing.NDI.Lib.x64.lib")

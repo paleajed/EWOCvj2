@@ -679,10 +679,11 @@ vec4 emboss(vec2 texco)  //pixi-filters mit
 
 	color.rgb = vec3(0.5);
 
-	color -= texture(Sampler0, texco - onePixel) * embstrength;
-	color += texture(Sampler0, texco + onePixel) * embstrength;
+	// (a relief in shades of grey: HDR values would blow it out)
+	color -= min(texture(Sampler0, texco - onePixel), vec4(1.0)) * embstrength;
+	color += min(texture(Sampler0, texco + onePixel), vec4(1.0)) * embstrength;
 
-	color.rgb = vec3((color.r + color.g + color.b) / 3.0);
+	color.rgb = vec3(clamp((color.r + color.g + color.b) / 3.0, 0.0, 1.0));
 
 	float alpha = texture(Sampler0, texco).a;
 
@@ -886,7 +887,7 @@ float aastep(float threshold, float value) {
 }
 
 vec4 halftone(vec4 rgba, vec2 st) {  //glslify mit
-	vec3 texcolor = rgba.rgb;
+	vec3 texcolor = min(rgba.rgb, vec3(1.0));     // (ink coverage: nothing is whiter than paper)
   st.y = st.y * fboheight /fbowidth;
   float frequency = (201.0f - hts);
   float n = 0.1*snoise2(st*200.0); // Fractal noise
@@ -982,7 +983,8 @@ vec4 cartoon(vec2 texco)  //geeks3d free
     vec3 vHSV =  rgb2hsv(colorOrg.rgb);
     vHSV.x = floor(vHSV.x * 25.0f) / 25.0f;
     vHSV.y = floor(vHSV.y * 7.0f + 1.0f) / 7.0f;
-    vHSV.z = floor(vHSV.z * 4.0f + 1.0f) / 4.0f;
+    // (not brighter than white, or than it was: HDR highlights stay)
+    vHSV.z = min(floor(vHSV.z * 4.0f + 1.0f) / 4.0f, max(vHSV.z, 1.0f));
     float edg = IsEdge(texco);
     vec3 vRGB = (edg >= edge_thres)? vec3(0.0,0.0,0.0):hsv2rgb(vec3(vHSV.x,vHSV.y,vHSV.z));
     
@@ -1164,7 +1166,7 @@ vec4 binary_glitch(vec2 uv)  //binary glitch shadertoy  waiting for permission -
     
 	vec4 colSnap = texture(Sampler0, vec2( px,py) );
     
-	float lum = pow( 1.0 - (colSnap.r + colSnap.g + colSnap.b) / 3.0, glitchstr); // remove the minus one if you want to invert luma
+	float lum = pow( max(1.0 - (colSnap.r + colSnap.g + colSnap.b) / 3.0, 0.0), glitchstr); // remove the minus one if you want to invert luma
     
     // do move with lum as multiplying factor
     float qsize = psize * lum;
@@ -1224,7 +1226,7 @@ vec4 thermal(vec2 texco)  //geeks3d free
     colors[0] = vec3(0.,0.,1.);
     colors[1] = vec3(1.,1.,0.);
     colors[2] = vec3(1.,0.,0.);
-	float lum = dot(vec3(0.30, 0.59, 0.11), pixcol.rgb);
+	float lum = min(dot(vec3(0.30, 0.59, 0.11), pixcol.rgb), 1.0);     // (the colour scale ends at white)
     int ix = (lum < 0.5)? 0:1;
     tc = mix(colors[ix],colors[ix+1],(lum-float(ix)*0.5)/0.5);
 
@@ -1506,7 +1508,9 @@ vec4 sharpen(vec2 texco)    //https://github.com/libretro/glsl-shaders - the fol
 	sharpdiff			=	mix( (tanh((max(sharpdiff, 0.0))*nmax_scale)/nmax_scale), (max(sharpdiff, 0.0)), L_comp_ratio )
 						+	mix( (tanh((min(sharpdiff, 0.0))*nmin_scale)/nmin_scale), (min(sharpdiff, 0.0)), D_comp_ratio );
 
-   return vec4(c0.rgb, texture(Sampler0, texco).a) + sharpdiff;
+   // (the samples are limited to white: what the centre has above that is put back)
+   vec4 centre = texture(Sampler0, texco);
+   return vec4(c0.rgb + max(centre.rgb - vec3(1.0), vec3(0.0)), centre.a) + sharpdiff;
 }
 
 
@@ -1945,7 +1949,7 @@ float box_coverage()
 	return clamp(0.5f - d, 0.0f, 1.0f);
 }
 
-void main()
+void shade()
 {
 	float cf2 = 1.0f - cf;
     vec4 intcol = vec4(0, 0, 0, 0);
@@ -2135,7 +2139,7 @@ void main()
 				intcol = crosshatch(texcol, texco); break;
 			case 18:
 				// Invert
-				intcol = vec4(1.0 - texcol.r, 1.0 - texcol.g, 1.0 - texcol.b, texcol.a); break;
+				intcol = vec4(vec3(1.0) - min(texcol.rgb, vec3(1.0)), texcol.a); break;
 			case 19:
 				intcol = rotate(texco); break;
 			case 20:
@@ -2271,6 +2275,16 @@ void main()
 		tex0.rgb *= tex0.a;
 		tex0.a = 1.0;
 		blendOutAlpha = tex0_orig.a + tex1.a * (1.0 - tex0_orig.a);
+	}
+	// HDR: the modes built on 1 - x (and divide) only make sense up to white.  They get their inputs limited to
+	// that, and what was brighter is added back to their result (screen: of either layer, else of the base).
+	bool sdrMode = (mixmode >= 4 && mixmode <= 8) || (mixmode >= 12 && mixmode <= 16);
+	vec3 hdrOver = vec3(0.0);
+	vec4 tex1_orig = tex1;
+	if (sdrMode) {
+		hdrOver = max((mixmode == 4 ? max(tex0.rgb, tex1.rgb * tex1.a) : tex0.rgb) - vec3(1.0), vec3(0.0));
+		tex0.rgb = min(tex0.rgb, vec3(1.0));
+		tex1.rgb = min(tex1.rgb, vec3(1.0));
 	}
 	if (cwon) {
 		colorwheel();
@@ -2459,7 +2473,8 @@ void main()
             tex0 = tex1;
             tex1 = bu;
         }
-        float totdiff = (abs(chred - tex1.r) + abs(chgreen - tex1.g) + abs(chblue - tex1.b)) * tex1.a;
+        vec3 keyed = min(tex1.rgb, vec3(1.0));     // HDR: brighter than white keys like white
+        float totdiff = (abs(chred - keyed.r) + abs(chgreen - keyed.g) + abs(chblue - keyed.b)) * tex1.a;
         // Each channel differs by at most 1.0 and there are three channels, so the
         // largest possible totdiff (key color vs. its exact opposite, full alpha) is 3.0.
         // Normalizing by that gives a 0.0 (exact match) .. 1.0 (maximally distant) distance.
@@ -2540,7 +2555,7 @@ void main()
             tex1 = bu;
         }
 
-        float lumdiff = abs(rgb2hsv(vec3(chred, chgreen, chblue)).z - rgb2hsv(vec3(tex1.r, tex1.g, tex1.b)).z);
+        float lumdiff = abs(rgb2hsv(vec3(chred, chgreen, chblue)).z - rgb2hsv(min(tex1.rgb, vec3(1.0))).z);
         // Luma (HSV value) ranges 0..1, so lumdiff is already a 0.0 (exact match) .. 1.0
         // (black vs. white) distance - no further normalization needed.
         float d = lumdiff;
@@ -2570,6 +2585,11 @@ void main()
                       mix(tex1.a, tex0.a, total_transparency));
         }
     }
+     if (sdrMode) {
+         // (fc is premultiplied by blendOutAlpha here: up to that is up to white)
+         fc.rgb = clamp(fc.rgb, vec3(0.0), vec3(blendOutAlpha)) + hdrOver;
+         tex1 = tex1_orig;
+     }
      if (mixmode >= 2 && mixmode <= 18) {
          // Undo the tex0 premultiply from above: fc.rgb was built from tex0.rgb*tex0_orig.a,
          // so it's premultiplied by blendOutAlpha, not by the placeholder fc.a=1.0 it carries.
@@ -3256,4 +3276,12 @@ void main()
 			}
 		}
 	}
+}
+
+// The render targets may be float (16-bit processing, HDR): what the integer ones cut off by themselves is cut
+// off here.  No negative colour, nothing absurdly bright, alpha within 0..1.  Above 1.0 is HDR and stays.
+void main()
+{
+	shade();
+	FragColor = vec4(clamp(FragColor.rgb, vec3(0.0), vec3(6.0)), clamp(FragColor.a, 0.0, 1.0));
 }

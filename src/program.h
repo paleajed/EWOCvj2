@@ -76,7 +76,9 @@
 #define GL_BGRA_COMPAT   GL_BGRA
 #define GL_BLEND_SRC_COMPAT GL_BLEND_SRC
 #define GL_BLEND_DST_COMPAT GL_BLEND_DST
-#define glDrawBuffer_Back()        glDrawBuffer(GL_BACK_LEFT)
+#include "HdrPresent.h"
+// (with HDR on, a canvas stands in for the control window's back buffer: nothing to select then)
+#define glDrawBuffer_Back()        do { if (!HdrPresent::on_canvas()) glDrawBuffer(GL_BACK_LEFT); } while(0)
 #define glDrawBuffer_Front()       glDrawBuffer(GL_FRONT)
 #define glDrawBuffer_FBO()         glDrawBuffer(GL_COLOR_ATTACHMENT0)
 #define glDrawBuffer_Restore(buf)  glDrawBuffer(buf)
@@ -538,6 +540,7 @@ class PrefItem {
         Boxx *rembox = nullptr;
 
 		bool connected = true;
+		bool hidden = false;    // not shown in the preferences window (still loaded and saved)
 		RtMidiIn *midiin = nullptr;
 		// MIDI callback context: heap copy of the port name, outlives midiin (see open_midi_port())
 		std::string *midictx = nullptr;
@@ -1269,6 +1272,23 @@ class Program {
         bool undoon = true;
         bool stashvideos = false;
         bool shelffirstframes = true;   // preference: cache the first frames of shelf decks / mixes (shelf_ff_service)
+        // experimental 16-bit processing and 10-bit output.  The *pref members are the settings, the others what
+        // this session runs with: fixed at startup, since textures and output windows keep their format
+        bool deepcolorpref = false;
+        bool output10pref = false;
+        bool deepcolor = false;
+        bool output10 = false;
+        bool hdroutputpref = false;  // "HDR output (experimental)" as saved
+        bool hdroutput = false;      // ... as this session runs
+        HdrPresent *mainhdr = nullptr;   // HDR presentation of the control window
+        void attach_main_hdr();          // once it is shown; needs the main context
+        void swap_main_window();         // instead of SDL_GL_SwapWindow(mainwindow)
+        GLint texformat = GL_RGBA8;     // of the textures that layers, effects and mixes are rendered into
+        void read_processing_prefs();
+        // runs make() (which creates an output window), asking for a 10-bit window when that is on
+        SDL_Window* create_output_window(const std::function<SDL_Window*()> &make);
+        // borderless fullscreen on the display with these bounds, for new windows and ones from the pool
+        void place_output_window(SDL_Window *win, const SDL_Rect &display);
 		float asminutes = 1;
 		int astimestamp = 0;
 		float qualfr = 1;
@@ -2109,6 +2129,17 @@ extern void enddrag();
 extern void open_files_bin();
 extern void save_bin(std::string path);
 extern void save_thumb(std::string path, GLuint tex);
+
+// HDR output: what has to stay SDR goes through these (highlights rolled off instead of clipped).
+struct SdrCopy {
+    GLuint tex = 0;     // RGBA8, the size of the source
+    GLuint fbo = 0;     // ... with it attached, in the context that asked
+};
+// a tone mapped copy of a float picture, valid until the next call for this size; nullptr when the texture is
+// no float one (HDR off), so that it is used as it is
+extern const SdrCopy *to_sdr(GLuint tex);
+// draws tex tone mapped into the bound framebuffer, pixel for pixel
+extern void draw_sdr(GLuint tex);
 extern Layer *open_preview_layer(const std::string &path, int &type, GLuint &videotex, bool allowsingle = false);   // bins.cpp
 extern GLuint step_preview_layer(Layer *pl, int type, GLuint &videotex, float wheel);     // bins.cpp
 extern void seek_preview_layer(Layer *pl, GLuint &videotex, int frame);     // bins.cpp

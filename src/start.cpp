@@ -130,6 +130,7 @@ extern "C" {
 
 // my own header
 #include "program.h"
+#include "HdrPresent.h"
 #include "UPnPPortMapper.h"
 #include "DataMigration.h"
 #include "AIStyleTransfer.h"
@@ -1476,7 +1477,7 @@ static void grab_record_frame(RecordSession &s, GLuint fbo) {
     RecordSession::Frame frame;
     {
         std::lock_guard<std::mutex> lock(s.m);
-        if ((int)s.queue.size() >= RecordSession::MAXQUEUE) {
+        if ((int)s.queue.size() >= (s.hdr ? 6 : RecordSession::MAXQUEUE)) {      // (half float frames are big)
             s.dropped++;
             return;
         }
@@ -1487,15 +1488,24 @@ static void grab_record_frame(RecordSession &s, GLuint fbo) {
     }
     auto now = std::chrono::steady_clock::now();
     frame.pixels.resize(s.bufsize);
-    size_t bytes = (size_t)s.width * s.height * 4;
+    size_t bytes = (size_t)s.width * s.height * (s.hdr ? 8 : 4);
 
     GLint prevfbo = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevfbo);
+    // HDR: recordings are SDR, tone mapped instead of clipped (unless they are kept as Hap HDR)
+    GLint rectex = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &rectex);
+    if (!s.hdr) {
+        if (const SdrCopy *sdr = to_sdr((GLuint)rectex)) fbo = sdr->fbo;
+    }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, mainmix->ioBuf);
     glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_DYNAMIC_READ);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, s.width, s.height, GL_BGRA_COMPAT, GL_UNSIGNED_BYTE, nullptr);
+    if (s.hdr) glReadPixels(0, 0, s.width, s.height, GL_RGBA, GL_HALF_FLOAT, nullptr);
+    else glReadPixels(0, 0, s.width, s.height, GL_BGRA_COMPAT, GL_UNSIGNED_BYTE, nullptr);
     void *data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT);
     if (data) {
         memcpy(frame.pixels.data(), data, bytes);
@@ -2539,25 +2549,25 @@ void set_glstructures() {
    	glGenTextures(1, &mainprogram->fbotex[2]); //comp = true
     glGenTextures(1, &mainprogram->fbotex[3]);
     glBindTexture(GL_TEXTURE_2D, mainprogram->fbotex[0]);
-	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[0], mainprogram->oh[0]);
+	glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[0], mainprogram->oh[0]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
     glBindTexture(GL_TEXTURE_2D, mainprogram->fbotex[1]);
-	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[0], mainprogram->oh[0]);
+	glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[0], mainprogram->oh[0]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
     glBindTexture(GL_TEXTURE_2D, mainprogram->fbotex[2]);
-	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[1], mainprogram->oh[1]);
+	glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[1], mainprogram->oh[1]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
     glBindTexture(GL_TEXTURE_2D, mainprogram->fbotex[3]);
-	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[1], mainprogram->oh[1]);
+	glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[1], mainprogram->oh[1]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
@@ -2744,7 +2754,7 @@ void set_glstructures() {
     glGenTextures(1, &mainmix->minitex);
     glBindTexture(GL_TEXTURE_2D, mainmix->minitex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 192, 108, 0, GL_BGRA_COMPAT, GL_UNSIGNED_BYTE, nullptr);
-    //glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[0], mainprogram->oh[0]);
+    //glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[0], mainprogram->oh[0]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
@@ -3946,7 +3956,7 @@ static void ensure_fbo_pair(GLuint &fbo, GLuint &fbotex, bool stage) {
         if (fbotex != -1) {
             glDeleteTextures(1, &fbotex);
         }
-        GLuint rettex = mainprogram->grab_from_texpool(w, h, GL_RGBA8);
+        GLuint rettex = mainprogram->grab_from_texpool(w, h, mainprogram->texformat);
         if (rettex != -1) {
             fbotex = rettex;
         } else {
@@ -3956,8 +3966,8 @@ static void ensure_fbo_pair(GLuint &fbo, GLuint &fbotex, bool stage) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
-            mainprogram->texintfmap[fbotex] = GL_RGBA8;
+            glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, w, h);
+            mainprogram->texintfmap[fbotex] = mainprogram->texformat;
             mainprogram->texsizemap[fbotex] = {w, h};
         }
         GLuint retfbo = mainprogram->grab_from_fbopool();
@@ -4784,6 +4794,10 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
                     inputFBO.texture = prevfbotex;
                     inputFBO.width = sw;
                     inputFBO.height = sh;
+                    if (const SdrCopy *sdr = to_sdr(inputFBO.texture)) {    // HDR: the model gets SDR
+                        inputFBO.texture = sdr->tex;
+                        inputFBO.framebuffer = sdr->fbo;
+                    }
 
                     FBOstruct outputFBO;
                     outputFBO.framebuffer = effect->tempfbo;
@@ -5466,7 +5480,7 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
                     if (lay->ndi_blit_fbo) glDeleteFramebuffers(1, &lay->ndi_blit_fbo);
                     glGenTextures(1, &lay->ndi_blit_tex);
                     glBindTexture(GL_TEXTURE_2D, lay->ndi_blit_tex);
-                    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, ow, oh);
+                    glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, ow, oh);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                     glGenFramebuffers(1, &lay->ndi_blit_fbo);
@@ -5586,7 +5600,7 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
                             auto instance = mainprogram->isfinstances[bnode->isfpluginnr][bnode->isfinstancenr];
 
                             if (bnode->tempfbo == (GLuint)-1) {
-                                GLuint rettex = mainprogram->grab_from_texpool(mainprogram->ow[stage], mainprogram->oh[stage], GL_RGBA8);
+                                GLuint rettex = mainprogram->grab_from_texpool(mainprogram->ow[stage], mainprogram->oh[stage], mainprogram->texformat);
                                 if (rettex != (GLuint)-1) {
                                     bnode->tempfbotex = rettex;
                                 } else {
@@ -5596,8 +5610,8 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
                                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
                                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-                                    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[stage], mainprogram->oh[stage]);
-                                    mainprogram->texintfmap[bnode->tempfbotex] = GL_RGBA8;
+                                    glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[stage], mainprogram->oh[stage]);
+                                    mainprogram->texintfmap[bnode->tempfbotex] = mainprogram->texformat;
                                     mainprogram->texsizemap[bnode->tempfbotex] = {mainprogram->ow[stage], mainprogram->oh[stage]};
                                 }
                                 GLuint retfbo = mainprogram->grab_from_fbopool();
@@ -5766,8 +5780,8 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[stage], mainprogram->oh[stage]);
-            mainprogram->texintfmap[mnode->mixtex] = GL_RGBA8;
+            glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[stage], mainprogram->oh[stage]);
+            mainprogram->texintfmap[mnode->mixtex] = mainprogram->texformat;
             mainprogram->texsizemap[mnode->mixtex] = {mainprogram->ow[stage], mainprogram->oh[stage]};
 
             glGenFramebuffers(1, &(mnode->mixfbo));
@@ -5782,8 +5796,8 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[stage], mainprogram->oh[stage]);
-            mainprogram->texintfmap[mnode->tempmixtex] = GL_RGBA8;
+            glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[stage], mainprogram->oh[stage]);
+            mainprogram->texintfmap[mnode->tempmixtex] = mainprogram->texformat;
             mainprogram->texsizemap[mnode->tempmixtex] = {mainprogram->ow[stage], mainprogram->oh[stage]};
 
             glGenFramebuffers(1, &(mnode->tempmixfbo));
@@ -5814,6 +5828,10 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
                 inputFBO.texture = mnode->mixtex;
                 inputFBO.width = mainprogram->ow[stage];
                 inputFBO.height = mainprogram->oh[stage];
+                if (const SdrCopy *sdr = to_sdr(inputFBO.texture)) {    // HDR: the model gets SDR
+                    inputFBO.texture = sdr->tex;
+                    inputFBO.framebuffer = sdr->fbo;
+                }
 
                 FBOstruct outputFBO;
                 outputFBO.framebuffer = mnode->tempmixfbo;
@@ -6208,8 +6226,8 @@ static void render_mix_isfwipe(int comp, float progress) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
-        mainprogram->texintfmap[mainmix->mixwipetex[comp]] = GL_RGBA8;
+        glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, w, h);
+        mainprogram->texintfmap[mainmix->mixwipetex[comp]] = mainprogram->texformat;
         mainprogram->texsizemap[mainmix->mixwipetex[comp]] = {w, h};
         glGenFramebuffers(1, &mainmix->mixwipefbo[comp]);
         glBindFramebuffer(GL_FRAMEBUFFER, mainmix->mixwipefbo[comp]);
@@ -11748,7 +11766,7 @@ void the_loop() {
     // Insert fence to mark completion point of this frame's GPU commands
     frameFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 #endif
-    SDL_GL_SwapWindow(mainprogram->mainwindow);
+    mainprogram->swap_main_window();
 
     // Process queued effect deletions (from OOM errors)
     for (auto& pair : mainprogram->effectsToDelete) {
@@ -13042,6 +13060,7 @@ int main(int argc, char* argv[]) {
 #ifdef WINDOWS
     mainprogram->exedir = direc;
 #endif
+    mainprogram->read_processing_prefs();   // before any texture is made
     mainprogram->mainwindow = win;
 #ifdef MACOS
     // Native File/Configure/Rooms/Help menu bar mirroring the app's own
@@ -14180,6 +14199,8 @@ int main(int argc, char* argv[]) {
     // without this, mainwindow can end up visible but never receiving
     // mouse/keyboard events.
     SDL_RaiseWindow(mainprogram->mainwindow);
+    SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
+    mainprogram->attach_main_hdr();
 #ifdef MACOS
     // Re-apply now that mainwindow, not splashwindow, is genuinely the
     // active/key window. The Dock showing as permanently visible at startup
@@ -14990,6 +15011,8 @@ int main(int argc, char* argv[]) {
                             mainprogram->mixwindows[i]->syncnow = true;
                             mainprogram->mixwindows[i]->sync.notify_all();
                         }
+                        delete mainprogram->mixwindows[i]->hdr;
+                        mainprogram->mixwindows[i]->hdr = nullptr;
                         mainprogram->mixwindows.erase(mainprogram->mixwindows.begin() + i);
                     }
                 }
@@ -16342,7 +16365,7 @@ int main(int argc, char* argv[]) {
             {
                     aiInstallScreen();
                 {
-                    SDL_GL_SwapWindow(mainprogram->mainwindow);
+                    mainprogram->swap_main_window();
 
                     // An existing ComfyUI was found but can't be used (too old, or no python
                     // environment): tell the user in the info dialog. The installer already stopped.
@@ -16616,7 +16639,7 @@ int main(int argc, char* argv[]) {
 
                     mainprogram->leftmouse = false;
 
-                    SDL_GL_SwapWindow(mainprogram->mainwindow);
+                    mainprogram->swap_main_window();
                     // This pre-startloop screen isn't paced by the_loop()'s
                     // fps limiter (only runs once startloop is true) and
                     // vsync is off, so without a cap it spins as fast as

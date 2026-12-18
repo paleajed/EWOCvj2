@@ -64,6 +64,7 @@ extern "C" {
 #include "libavutil/pixfmt.h"
 #include "libavutil/dict.h"
 #include "libavutil/display.h"
+#include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
 #include "libavutil/imgutils.h"
 }
@@ -71,6 +72,7 @@ extern "C" {
 // my own header
 #include "program.h"
 #include "HwDecode.h"
+#include "HapHdr.h"
 #include "RawStream.h"
 #include "AIStyleTransfer.h"
 
@@ -3426,9 +3428,9 @@ Layer::Layer(bool comp) {
         }
         GLuint rettex;
         if (comp) {
-            rettex = mainprogram->grab_from_texpool(mainprogram->ow[1], mainprogram->oh[1], GL_RGBA8);
+            rettex = mainprogram->grab_from_texpool(mainprogram->ow[1], mainprogram->oh[1], mainprogram->texformat);
         } else {
-            rettex = mainprogram->grab_from_texpool(mainprogram->ow[0], mainprogram->oh[0], GL_RGBA8);
+            rettex = mainprogram->grab_from_texpool(mainprogram->ow[0], mainprogram->oh[0], mainprogram->texformat);
         }
         if (rettex != -1) {
             this->fbotex = rettex;
@@ -3440,11 +3442,11 @@ Layer::Layer(bool comp) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
             if (comp) {
-                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[1], mainprogram->oh[1]);
+                glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[1], mainprogram->oh[1]);
             } else {
-                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[0], mainprogram->oh[0]);
+                glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[0], mainprogram->oh[0]);
             }
-            mainprogram->texintfmap[this->fbotex] = GL_RGBA8;
+            mainprogram->texintfmap[this->fbotex] = mainprogram->texformat;
             mainprogram->texsizemap[this->fbotex] = {comp ? mainprogram->ow[1] : mainprogram->ow[0], comp ? mainprogram->oh[1] : mainprogram->oh[0]};
         }
         GLuint retfbo;
@@ -3489,9 +3491,9 @@ Layer::Layer(bool comp) {
         }
         GLuint rettex;
         if (comp) {
-            rettex = mainprogram->grab_from_texpool(mainprogram->ow[1], mainprogram->oh[1], GL_RGBA8);
+            rettex = mainprogram->grab_from_texpool(mainprogram->ow[1], mainprogram->oh[1], mainprogram->texformat);
         } else {
-            rettex = mainprogram->grab_from_texpool(mainprogram->ow[0], mainprogram->oh[0], GL_RGBA8);
+            rettex = mainprogram->grab_from_texpool(mainprogram->ow[0], mainprogram->oh[0], mainprogram->texformat);
         }
         if (rettex != -1) {
             this->tempfbotex = rettex;
@@ -3503,11 +3505,11 @@ Layer::Layer(bool comp) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER_COMPAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER_COMPAT);
             if (comp) {
-                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[1], mainprogram->oh[1]);
+                glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[1], mainprogram->oh[1]);
             } else {
-                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, mainprogram->ow[0], mainprogram->oh[0]);
+                glTexStorage2D(GL_TEXTURE_2D, 1, mainprogram->texformat, mainprogram->ow[0], mainprogram->oh[0]);
             }
-            mainprogram->texintfmap[this->tempfbotex] = GL_RGBA8;
+            mainprogram->texintfmap[this->tempfbotex] = mainprogram->texformat;
             mainprogram->texsizemap[this->tempfbotex] = {comp ? mainprogram->ow[1] : mainprogram->ow[0], comp ? mainprogram->oh[1] : mainprogram->oh[0]};
         }
         GLuint retfbo;
@@ -4506,7 +4508,9 @@ bool Layer::initialize(int w, int h, int compression) {
             intf = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
         }
     } else {
-        intf = GL_RGBA8;
+        // 16-bit processing: only for sources that have the bits, 8-bit uploads need no conversion this way
+        this->deeptex = this->deepsource;
+        intf = this->deeptex ? mainprogram->texformat : GL_RGBA8;
     }
     // a cached shelf first frame is on the texture already (shelf_apply_firstframes): when it is the right size
     // and format the real frames simply replace it, instead of the layer going black in between
@@ -4558,8 +4562,8 @@ bool Layer::initialize(int w, int h, int compression) {
                 mainprogram->texsizemap[this->texture] = {this->iw, this->ih};
             }
         } else {
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, this->iw, this->ih);
-            mainprogram->texintfmap[this->texture] = GL_RGBA8;
+            glTexStorage2D(GL_TEXTURE_2D, 1, intf, this->iw, this->ih);
+            mainprogram->texintfmap[this->texture] = intf;
             mainprogram->texsizemap[this->texture] = {this->iw, this->ih};
         }
     }
@@ -6011,7 +6015,7 @@ static void apply_sws_colorspace(struct SwsContext *sws_ctx, AVCodecContext *dec
 // HDR -> SDR: the picture is converted to 8-bit RGB by sws_scale, which knows nothing about PQ
 // (SMPTE 2084) or HLG transfer functions, so HDR material would come out dark and washed out.
 // Decode the curve to linear light, scale to the SDR reference white (203 nits), bring BT.2020
-// colours to BT.709, roll off the highlights (extended Reinhard), re-encode with an sDR gamma.
+// colours to BT.709, roll off the highlights, re-encode with an sDR gamma.
 // The same as the conversion shader in program.cpp does.
 static double hdr_to_light(double v, int trc) {     // 1.0 = 203 nits
     double nits;
@@ -6030,39 +6034,46 @@ static double hdr_to_light(double v, int trc) {     // 1.0 = 203 nits
     return nits / 203.0;
 }
 
-static uint8_t light_to_display(double x) {
-    const double lw = 1000.0 / 203.0;            // white point of the roll-off
-    double t = x * (1.0 + x / (lw * lw)) / (1.0 + x);
-    t = std::min(std::max(t, 0.0), 1.0);
-    return (uint8_t)std::lround(std::pow(t, 1.0 / 2.2) * 255.0);
-}
-
-// BT.709 primaries: the channels don't mix, one 256 entry table does the whole tone map
-static void build_hdr_lut(uint8_t *lut, int trc) {
-    for (int i = 0; i < 256; i++) lut[i] = light_to_display(hdr_to_light(i / 255.0, trc));
-}
-
-// BT.2020 primaries: the gamut conversion mixes the channels, in linear light
-static void tonemap_bt2020(uint8_t *p, size_t npix, int trc) {
+// The curve: light up to 0.75 of reference white is shown as it is.  Above that the brightest channel
+// rolls off, reaching screen white at the video's peak; all three are scaled alike, so the hue stays.
+// `wide`: BT.2020 primaries.  `peak`: in nits.
+static void tonemap_hdr(uint8_t *p, size_t npix, int trc, bool wide, float peak) {
     static thread_local int built = -1;
     static thread_local float light[256];
-    static thread_local uint8_t display[4096];    // indexed by sqrt(light / 50): fine steps near black
+    static thread_local uint8_t display[4096];    // indexed by sqrt(light): fine steps near black
     if (built != trc) {
         for (int i = 0; i < 256; i++) light[i] = (float)hdr_to_light(i / 255.0, trc);
         for (int i = 0; i < 4096; i++) {
             const double s = i / 4095.0;
-            display[i] = light_to_display(s * s * 50.0);
+            display[i] = (uint8_t)std::lround(std::pow(s * s, 1.0 / 2.2) * 255.0);
         }
         built = trc;
     }
+    const float knee = 0.75f;
+    const float white = std::max(peak / 203.0f, 1.0f);
+    const float uw = (white - knee) / (1.0f - knee);
     auto out = [](float x) {
-        return display[x <= 0.0f ? 0 : std::min((int)(std::sqrt(x / 50.0f) * 4095.0f + 0.5f), 4095)];
+        return display[x <= 0.0f ? 0 : std::min((int)(std::sqrt(x) * 4095.0f + 0.5f), 4095)];
     };
     for (size_t i = 0; i < npix; i++, p += 4) {
-        const float r = light[p[0]], g = light[p[1]], b = light[p[2]];
-        p[0] = out(1.660491f * r - 0.587641f * g - 0.072850f * b);     // BT.2087
-        p[1] = out(-0.124550f * r + 1.132900f * g - 0.008349f * b);
-        p[2] = out(-0.018151f * r - 0.100579f * g + 1.118730f * b);
+        float r = light[p[0]], g = light[p[1]], b = light[p[2]];
+        if (wide) {
+            const float R = r, G = g, B = b;                           // BT.2087
+            r = std::max(1.660491f * R - 0.587641f * G - 0.072850f * B, 0.0f);
+            g = std::max(-0.124550f * R + 1.132900f * G - 0.008349f * B, 0.0f);
+            b = std::max(-0.018151f * R - 0.100579f * G + 1.118730f * B, 0.0f);
+        }
+        const float m = std::max(r, std::max(g, b));
+        if (m > knee) {
+            const float u = (std::min(m, white) - knee) / (1.0f - knee);
+            const float scale = (knee + (1.0f - knee) * u * (1.0f + u / (uw * uw)) / (1.0f + u)) / m;
+            r *= scale;
+            g *= scale;
+            b *= scale;
+        }
+        p[0] = out(r);
+        p[1] = out(g);
+        p[2] = out(b);
     }
 }
 
@@ -6294,6 +6305,11 @@ static int decode_video_packet(Layer *lay, bool show) {
                 av_frame_unref(lay->decframe);
                 return 0;
             }
+            // HEVC mostly states its peak brightness in the pictures only
+            if (lay->decframe->color_trc != AVCOL_TRC_ARIB_STD_B67) {
+                const float peak = hdr_frame_peak(lay->decframe);
+                if (peak > 0.0f) lay->hdrpeak = peak;
+            }
             // Hardware decoded: copy back only pictures that are shown, the ones decoded on the
             // way to a seek target stay on the GPU
             if (!hw_decode_download(lay->decframe)) {
@@ -6303,6 +6319,7 @@ static int decode_video_packet(Layer *lay, bool show) {
             // some files only say in the pictures themselves that they are HDR
             if (lay->decframe->color_trc == AVCOL_TRC_SMPTE2084 || lay->decframe->color_trc == AVCOL_TRC_ARIB_STD_B67) {
                 lay->ishdr = true;
+                lay->deepsource = true;
             }
             // The stored picture size can change mid-stream (resolution switch): rebuild the
             // decode buffers and sws_ctx for the new size before converting.
@@ -6394,21 +6411,9 @@ static int decode_video_packet(Layer *lay, bool show) {
             {
                 int trc = (lay->decframe->color_trc != AVCOL_TRC_UNSPECIFIED) ? lay->decframe->color_trc : lay->video_dec_ctx->color_trc;
                 int prim = (lay->decframe->color_primaries != AVCOL_PRI_UNSPECIFIED) ? lay->decframe->color_primaries : lay->video_dec_ctx->color_primaries;
-                if ((trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67) &&
-                    (prim == AVCOL_PRI_BT2020 || prim == AVCOL_PRI_UNSPECIFIED)) {
-                    tonemap_bt2020(lay->rgbscratch, (size_t)sw * sh, trc);
-                } else if (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67) {
-                    if (lay->hdr_trc != trc) {
-                        build_hdr_lut(lay->hdr_lut, trc);
-                        lay->hdr_trc = trc;
-                    }
-                    uint8_t *p = lay->rgbscratch;
-                    size_t npix = (size_t)sw * sh;
-                    for (size_t i = 0; i < npix; i++, p += 4) {
-                        p[0] = lay->hdr_lut[p[0]];
-                        p[1] = lay->hdr_lut[p[1]];
-                        p[2] = lay->hdr_lut[p[2]];
-                    }
+                if (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67) {
+                    tonemap_hdr(lay->rgbscratch, (size_t)sw * sh, trc,
+                                prim == AVCOL_PRI_BT2020 || prim == AVCOL_PRI_UNSPECIFIED, lay->hdrpeak);
                 }
             }
 
@@ -7483,6 +7488,7 @@ bool Layer::get_hap_frame() {
         bool ok = hap_block_frame(payload, payloadSize, type, w, h, *frame);
         frame->hdrMap = this->video_stream->codecpar->color_trc == AVCOL_TRC_LINEAR;
         frame->wideGamut = this->video_stream->codecpar->color_primaries == AVCOL_PRI_BT2020;
+        frame->peak = this->hdrpeak;
         av_packet_unref(this->decpkt);
         if (!ok) return false;
         {
@@ -14652,6 +14658,7 @@ bool Layer::thread_vidopen() {
     this->liveinput = nullptr;
     this->draincount = 0;
     this->ishdr = false;
+    this->deepsource = false;
     {
         // drop the previous file's decoder planes
         std::lock_guard<std::mutex> lock(this->decresult_mutex);
@@ -14751,6 +14758,11 @@ bool Layer::thread_vidopen() {
         const AVColorTransferCharacteristic filetrc = this->video_stream->codecpar->color_trc;
         this->ishdr = filetrc == AVCOL_TRC_SMPTE2084 || filetrc == AVCOL_TRC_ARIB_STD_B67 ||
                       tag == MKTAG('H', 'a', 'p', 'H');
+        // the tone map's white point: what the file says, else 1000 nits (HLG: always)
+        const float streampeak = filetrc == AVCOL_TRC_ARIB_STD_B67 ? 0.0f : hdr_stream_peak(this->video_stream->codecpar);
+        this->hdrpeak = streampeak > 0.0f ? streampeak : 1000.0f;
+        const AVPixFmtDescriptor *pixdesc = av_pix_fmt_desc_get((AVPixelFormat)this->video_stream->codecpar->format);
+        this->deepsource = this->ishdr || (pixdesc && pixdesc->comp[0].depth > 8);
         {
             std::lock_guard<std::mutex> lock(this->video_dec_ctx_mutex);
             this->video_dec_ctx = avcodec_alloc_context3(dec);
@@ -15015,6 +15027,8 @@ bool Layer::thread_vidopen() {
                 this->initialized = false;
             }
         }
+        // 16-bit processing: a clip of another bit depth needs a texture of another format
+        if (mainprogram->deepcolor && this->deepsource != this->deeptex) this->initialized = false;
     }
     else {
         printf("Error2\n");
@@ -15169,7 +15183,6 @@ bool Layer::thread_vidopen() {
         this->dec_w = this->video_dec_ctx->width;
         this->dec_h = this->video_dec_ctx->height;
         this->sws_cs = -1;
-        this->hdr_trc = -1;
         this->rgbframe->format = AV_PIX_FMT_RGBA;
         // displayed size: width and height swap for 90/270 degree rotation (same number of bytes)
         this->rgbframe->width = this->vid_w();
@@ -16524,6 +16537,8 @@ Layer* Layer::open_image(const std::string path, bool init, bool dontdeleffs, bo
     this->decresult->yuv = false;
     this->decresult->dxv.reset();
     this->ishdr = false;
+    this->deepsource = false;
+    if (this->deeptex) this->initialized = false;
     this->ifmt = nullptr;
     this->decresult->data = (char*)this->loadedImage->getFrameData(0);
     this->decresult->newdata = true;
@@ -20336,7 +20351,7 @@ void Mixer::record_video(std::shared_ptr<RecordSession> session, std::string rec
 	int nworkers = std::clamp(cores / 2, 2, 6);
 
 	std::vector<AVCodecContext*> encoders;
-	for (int i = 0; codec && i < nworkers; i++) {
+	for (int i = 0; codec && !session->hdr && i < nworkers; i++) {
 		AVCodecContext *c = avcodec_alloc_context3(codec);
 		c->width = width;
 		c->height = height;
@@ -20359,7 +20374,7 @@ void Mixer::record_video(std::shared_ptr<RecordSession> session, std::string rec
 		}
 		encoders.push_back(c);
 	}
-	if (encoders.empty()) {
+	if (encoders.empty() && !session->hdr) {
 		std::cerr << "[HAP Encode] Failed to open HAP encoder" << std::endl;
 		session->failed = true;
 		return;
@@ -20383,11 +20398,18 @@ void Mixer::record_video(std::shared_ptr<RecordSession> session, std::string rec
     avformat_alloc_output_context2(&dest, av_guess_format("mov", nullptr, "video/mov"), nullptr, path.c_str());
     AVStream *dest_stream = avformat_new_stream(dest, codec);
     dest_stream->time_base = {1, RecordSession::TIMEBASE};
-	if (avcodec_parameters_from_context(dest_stream->codecpar, encoders[0]) < 0) {
-		av_log(nullptr, AV_LOG_ERROR, "Copying stream context failed\n");
+	if (session->hdr) {
+		HapHdrEncoder::setup_recording_stream(dest, dest_stream, config.outputWidth, config.outputHeight);
+		dest_stream->r_frame_rate = {RecordSession::TIMEBASE, session->framedur};
+		dest_stream->avg_frame_rate = dest_stream->r_frame_rate;
 	}
-	dest_stream->r_frame_rate = encoders[0]->framerate;
-	dest_stream->avg_frame_rate = encoders[0]->framerate;
+	else {
+		if (avcodec_parameters_from_context(dest_stream->codecpar, encoders[0]) < 0) {
+			av_log(nullptr, AV_LOG_ERROR, "Copying stream context failed\n");
+		}
+		dest_stream->r_frame_rate = encoders[0]->framerate;
+		dest_stream->avg_frame_rate = encoders[0]->framerate;
+	}
 	if (avio_open(&dest->pb, path.c_str(), AVIO_FLAG_WRITE) < 0 || avformat_write_header(dest, nullptr) < 0) {
 		std::cerr << "[HAP Encode] Failed to create " << path << std::endl;
 		if (dest->pb) avio_closep(&dest->pb);
@@ -20402,6 +20424,47 @@ void Mixer::record_video(std::shared_ptr<RecordSession> session, std::string rec
 	std::map<int64_t, AVPacket*> encoded;
 	int64_t nextwrite = 0;
 	int64_t written = 0;
+
+	// Hap HDR: half float frames, each worker with its own encoder
+	auto workhdr = [&]() {
+		HapHdrEncoder enc;
+		while (true) {
+			RecordSession::Frame frame;
+			{
+				std::unique_lock<std::mutex> lock(session->m);
+				session->cv.wait(lock, [&] { return session->stop || !session->queue.empty(); });
+				if (session->queue.empty()) break;
+				frame = std::move(session->queue.front());
+				session->queue.pop_front();
+			}
+			AVPacket *pkt = av_packet_alloc();
+			if (!enc.encode_half((const uint16_t*)frame.pixels.data(), config.outputWidth, config.outputHeight,
+			                     session->hdrwhite, 1, pkt)) {
+				av_packet_free(&pkt);
+			}
+			else {
+				pkt->pts = frame.pts;
+				pkt->dts = frame.pts;
+				pkt->duration = session->framedur;
+				pkt->stream_index = 0;
+			}
+			{
+				std::lock_guard<std::mutex> lock(session->m);
+				session->freebufs.push_back(std::move(frame.pixels));
+			}
+			std::lock_guard<std::mutex> lock(writelock);
+			encoded[frame.seq] = pkt;
+			for (auto it = encoded.find(nextwrite); it != encoded.end(); it = encoded.find(nextwrite)) {
+				AVPacket *next = it->second;
+				encoded.erase(it);
+				nextwrite++;
+				if (!next) continue;
+				av_packet_rescale_ts(next, {1, RecordSession::TIMEBASE}, dest_stream->time_base);
+				if (av_interleaved_write_frame(dest, next) >= 0) written++;
+				av_packet_free(&next);
+			}
+		}
+	};
 
 	auto work = [&](AVCodecContext *c) {
 		struct SwsContext *sws_ctx = sws_getContext(c->width, c->height, AV_PIX_FMT_BGRA, c->width, c->height,
@@ -20461,6 +20524,9 @@ void Mixer::record_video(std::shared_ptr<RecordSession> session, std::string rec
 	};
 
 	std::vector<std::thread> workers;
+	if (session->hdr) {
+		for (int i = 0; i < std::max(1, nworkers / 2); i++) workers.emplace_back(workhdr);
+	}
 	for (AVCodecContext *c : encoders) workers.emplace_back(work, c);
 	for (std::thread &worker : workers) worker.join();
 
@@ -20516,6 +20582,13 @@ void Mixer::start_recording() {
 	session->height = this->recordConfig[this->reckind].outputHeight;
 	// the encoder works on a width of a multiple of 32 and a height of a multiple of 4
 	session->bufsize = (size_t)session->width * 4 * ((session->height + 3) / 4 * 4) + (size_t)(session->width + 31) / 32 * 32 * 4;
+	// Output recordings of the HDR output keep the highlights, and so do recordings of an HDR layer (whatever the
+	// HDR setting): half floats, stored as Hap HDR
+	if (this->reckind ? mainprogram->hdroutput : (session->lay && session->lay->ishdr)) {
+		session->hdr = true;
+		session->hdrwhite = mainprogram->hdroutput ? HdrPresent::reference_nits() : 203.0f;
+		session->bufsize = (size_t)session->width * session->height * 8;
+	}
 	float fps = mainprogram->project->targetframerate;
 	if (fps <= 0.0f) fps = 30.0f;
 	session->framedur = (int)(RecordSession::TIMEBASE / fps);

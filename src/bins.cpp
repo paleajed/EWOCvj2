@@ -6182,7 +6182,7 @@ void BinsMain::hap_encode(std::string srcpath,BinElement *binel, BinElement *bdm
 		av_log(nullptr, AV_LOG_ERROR, "Copying stream context failed\n");
 		av_log(nullptr, AV_LOG_ERROR, "Copying parameters for stream #%u failed\n");
     }
-    if (hdr) HapHdrEncoder::setup_stream(dest, dest_stream, source_dec_cpm);
+    if (hdr) HapHdrEncoder::setup_stream(dest, dest_stream, source_dec_cpm, srcpath.c_str());
     dest_stream->r_frame_rate = source_stream->r_frame_rate;
     //((AVOutputFormat*)(dest->oformat))->flags |= AVFMT_NOFILE;
     //avformat_init_output(dest, nullptr);
@@ -6592,7 +6592,7 @@ static void trim_video_thread(std::shared_ptr<TrimJob> job) {
         }
         if (hdr) {
             dstream->time_base = {fr.den, fr.num};
-            if (!HapHdrEncoder::setup_stream(dest, dstream, cpm)) break;
+            if (!HapHdrEncoder::setup_stream(dest, dstream, cpm, job->srcpath.c_str())) break;
         }
         else if (!ishap) {
             enc =avcodec_alloc_context3(hapcodec);
