@@ -31,6 +31,13 @@ void setBeatmatchDevice(int index);
 // room: 0=Mix, 1=Bins, 2=Style, 3=Gen, 4=Segment (matches ROOMMENU_OPTION in program.h)
 bool canSwitchToRoom(int room);
 void switchRoom(int room);
+// the secondary screen's room (only with a secondary screen)
+bool canSwitchToRoom2(int room);
+void switchRoom2(int room);
+bool hasSecondaryScreen();
+// "Set primary screen" (which 0) / "Set secondary screen" (which 1): the display names and the index of the current one
+std::vector<std::string> screenNames(int which, int &current);
+void setScreen(int which, int index);
 void documentation();
 void bugReport();
 

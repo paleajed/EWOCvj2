@@ -21,6 +21,8 @@ static NSMenu* g_newLayerMenu[2] = {nil, nil};
 static NSMenu* g_openLayerMenu[2] = {nil, nil};
 static NSMenu* g_openQueueMenu[2] = {nil, nil};
 static NSMenu* g_saveLayerMenu[2] = {nil, nil};
+// "Set Primary Screen" / "Set Secondary Screen" submenus (rebuilt right before display like the others)
+static NSMenu* g_screenMenu[2] = {nil, nil};
 
 // Target/action handler for every native menu item. A single Objective-C
 // object rather than one per item — items are disambiguated either by
@@ -45,6 +47,8 @@ static NSMenu* g_saveLayerMenu[2] = {nil, nil};
 - (void)preferences:(id)sender;
 - (void)configureMIDI:(id)sender;
 - (void)selectRoom:(id)sender;
+- (void)selectRoom2:(id)sender;
+- (void)selectScreen:(id)sender;
 - (void)selectBeatmatchDevice:(id)sender;
 - (void)documentation:(id)sender;
 - (void)bugReport:(id)sender;
@@ -81,6 +85,17 @@ static NSMenu* g_saveLayerMenu[2] = {nil, nil};
     EWOCMenuActions::switchRoom((int)item.tag);
 }
 
+- (void)selectRoom2:(id)sender {
+    NSMenuItem* item = (NSMenuItem*)sender;
+    EWOCMenuActions::switchRoom2((int)item.tag);
+}
+
+- (void)selectScreen:(id)sender {
+    // tag = which * 10000 + index in that screen's list
+    NSMenuItem* item = (NSMenuItem*)sender;
+    EWOCMenuActions::setScreen((int)(item.tag / 10000), (int)(item.tag % 10000));
+}
+
 - (void)selectBeatmatchDevice:(id)sender {
     NSMenuItem* item = (NSMenuItem*)sender;
     EWOCMenuActions::setBeatmatchDevice((int)item.tag);
@@ -113,6 +128,9 @@ static NSMenu* g_saveLayerMenu[2] = {nil, nil};
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
     if (menuItem.action == @selector(selectRoom:)) {
         return EWOCMenuActions::canSwitchToRoom((int)menuItem.tag) ? YES : NO;
+    }
+    if (menuItem.action == @selector(selectRoom2:)) {
+        return EWOCMenuActions::canSwitchToRoom2((int)menuItem.tag) ? YES : NO;
     }
     return YES;
 }
@@ -158,6 +176,24 @@ static NSMenu* g_saveLayerMenu[2] = {nil, nil};
         }
         if (menu == g_saveLayerMenu[deck]) {
             [self rebuildLayerSlotMenu:menu deck:deck action:@selector(saveLayerSlot:) includeNewSlot:NO];
+            return;
+        }
+    }
+
+    for (int which = 0; which < 2; which++) {
+        if (menu == g_screenMenu[which]) {
+            [menu removeAllItems];
+            int current = 0;
+            std::vector<std::string> names = EWOCMenuActions::screenNames(which, current);
+            for (int i = 0; i < (int)names.size(); i++) {
+                NSString* title = [NSString stringWithUTF8String:names[i].c_str()];
+                NSMenuItem* item = [menu addItemWithTitle:title action:@selector(selectScreen:) keyEquivalent:@""];
+                item.target = self;
+                item.tag = which * 10000 + i;
+                if (i == current) {
+                    item.state = NSControlStateValueOn;
+                }
+            }
             return;
         }
     }
@@ -328,11 +364,18 @@ void install() {
     beatmatchItem.submenu = beatmatchMenu;
     beatmatchMenu.delegate = g_target;
 
-    // --- Rooms menu ---
-    NSMenuItem* roomsMenuItem = [[NSMenuItem alloc] init];
-    [mainMenu addItem:roomsMenuItem];
-    NSMenu* roomsMenu = [[NSMenu alloc] initWithTitle:@"Rooms"];
-    roomsMenuItem.submenu = roomsMenu;
+    // the screens: the primary one runs the program (and the main window is on it, unless the mix room is on the secondary
+    // one), the secondary one is optional and shows a room of its own
+    NSMenuItem* primScreenItem = [configureMenu addItemWithTitle:@"Set Primary Screen" action:nil keyEquivalent:@""];
+    g_screenMenu[0] = [[NSMenu alloc] initWithTitle:@"Set Primary Screen"];
+    g_screenMenu[0].delegate = g_target;
+    primScreenItem.submenu = g_screenMenu[0];
+    NSMenuItem* secScreenItem = [configureMenu addItemWithTitle:@"Set Secondary Screen" action:nil keyEquivalent:@""];
+    g_screenMenu[1] = [[NSMenu alloc] initWithTitle:@"Set Secondary Screen"];
+    g_screenMenu[1].delegate = g_target;
+    secScreenItem.submenu = g_screenMenu[1];
+
+    // --- Rooms menus: the room of the primary screen, and of the secondary screen (greyed out without one) ---
     struct { NSString* title; NSInteger room; } rooms[] = {
         {@"Mix Room", EWOC_ROOM_MIX},
         {@"Bins Room", EWOC_ROOM_BINS},
@@ -340,8 +383,20 @@ void install() {
         {@"Gen Room", EWOC_ROOM_GEN},
         {@"Segment Room", EWOC_ROOM_SEGMENT},
     };
+    NSMenuItem* roomsMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:roomsMenuItem];
+    NSMenu* roomsMenu = [[NSMenu alloc] initWithTitle:@"Primary Room"];
+    roomsMenuItem.submenu = roomsMenu;
     for (auto& r : rooms) {
         NSMenuItem* item = addItem(roomsMenu, r.title, @selector(selectRoom:));
+        item.tag = r.room;
+    }
+    NSMenuItem* rooms2MenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:rooms2MenuItem];
+    NSMenu* rooms2Menu = [[NSMenu alloc] initWithTitle:@"Secondary Room"];   // (greyed out items without a secondary screen)
+    rooms2MenuItem.submenu = rooms2Menu;
+    for (auto& r : rooms) {
+        NSMenuItem* item = addItem(rooms2Menu, r.title, @selector(selectRoom2:));
         item.tag = r.room;
     }
 

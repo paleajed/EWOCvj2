@@ -156,21 +156,31 @@ On the extreme right of the bins screen, you find the wormgates to other rooms. 
 
 ### Second monitor
 
-With more than one display connected, the bins room, the style room, the gen room and the segment room can each be moved to a second monitor, leaving the main screen free for the mix room (or any other room).  The mix room itself always stays on the main screen.  This is handy for browsing bins or generating content on one screen while the mix stays in view on the other, for instance on a laptop with a monitor or beamer attached.
+The program can use two screens, each showing a room of its own: the mix room (or any other room) on one and for instance the bins room or the gen room on the other.  This is handy for browsing bins or generating content on one screen while the mix stays in view on the other, for instance on a laptop with a monitor or beamer attached.
 
-**Moving a room to the second monitor**
+**Choosing the screens**
 
-- Click the CHOOSE MONITOR box at the top of the room (top right in the bins room) and pick one of the displays in the menu that pops up.  Identical display names are told apart by a number added to their name.  The room now runs in a window of its own on that display, with the same controls it has on the main screen.
+- "Set primary screen" (in the main menu and in the "CONFIGURE" menu) pops up a list of all connected displays, the current one marked with a "v".  The primary screen is where the program runs: it starts on the display your system calls the main one, but you can pick any display, also when you have no secondary screen, and the program moves there.  Identical display names are told apart by a number added to their name.
 
-- The main screen is left as it was.  Use the wormgates to take the main screen to any other room; a room that is on the second monitor can't be opened on the main screen at the same time, so its wormgate is not shown there.
+- "Set secondary screen" pops up "None" and all displays except the primary one.  With a secondary screen, a second window opens on that display.
 
-- Only one room at a time can be on the second monitor.  Choosing CHOOSE MONITOR in another room sends that room there instead.
+- Displays that are neither the primary nor the secondary screen are the external displays: they are the ones offered for output windows ("Show on display"), beamers in projection mapping, the OSC display list and "Set output LUT".
 
-**The room on the second monitor**
+- The choices are kept in the preferences.  If a display is not connected at program start, the primary screen falls back to the main display and the secondary screen to "None".
 
-- It has its own wormgates, which work on that monitor only: from the bins room they lead to the style, gen and segment rooms, from those rooms back to the bins room.  Rooms the main screen is currently showing are left out.  Dragging content into a wormgate switches room as soon as the mouse goes into the gate, while moving towards the screen edge; coming back in through the gate doesn't switch.
+**Choosing the rooms**
 
-- The box that opened the monitor menu now says CLOSE.  Clicking it (in the room on the second monitor) closes that window; the main screen stays as it is.
+- The top menu bar has "PRIMARY ROOM" (which is where you switch rooms with one screen too).  With a secondary screen it also has "SECONDARY ROOM", and each can show ANY room.  The top menu bar appears on both screens: move the mouse to the top edge of either one.  (On macOS the native menu bar is always there.)
+
+- Choosing the room that is on the other screen at the moment swaps the two rooms.
+
+- The mix room can be on either screen.  When you put it on the secondary screen, the program window moves there and the other room takes its place on the primary screen.
+
+- The rooms of both screens are kept in the preferences.  When a secondary screen is chosen for the first time it shows the bins room, afterwards the room it had last.
+
+**The room on the other screen**
+
+- Wormgates work on each screen separately: from the bins room they lead to the style, gen and segment rooms (and to the mix room on the screen that has it), from those rooms back to the bins room.  Rooms that the other screen is showing are left out.  Dragging content into a wormgate switches room as soon as the mouse goes into the gate, while moving towards the screen edge; coming back in through the gate doesn't switch.
 
 - Text entry, menus and dragging work like on the main screen.
 
@@ -180,9 +190,11 @@ Content can be dragged from one monitor to the other, as if it were one big scre
 
 **Good to know**
 
-- The fullscreen preview of the gen room runs on the monitor the gen room is on.
+- The fullscreen preview of the gen room runs on the screen the gen room is on.
 
-- Moving a room to another monitor does not change the project; which room is where is not saved.
+- The screens and their rooms are program settings (kept in the preferences), not part of the project.
+
+- Setting "None" as secondary screen closes the second window; the primary screen keeps the room it shows.
 
 - Each extra window is drawn in lockstep with the main window, so very heavy rooms on a slow graphics card can lower the frame rate of the mix a little.
 

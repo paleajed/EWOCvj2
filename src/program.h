@@ -824,9 +824,7 @@ class Program {
         Menu *monitormenu = nullptr;
         Menu *loopbackmenu = nullptr;
         Menu *mixtargetmenu = nullptr;
-        Menu *bintargetmenu = nullptr;
         bool layerdragmenufloat = false;   // the drop choice menu (LAYER / VIDEO / IMAGE) was opened by the floating window
-        bool bintargetmenufloat = false;   // the monitor menu was opened in the floating window (only that window handles it)
 		Menu *mixenginemenu = nullptr;
         Menu *livemenu = nullptr;
         Menu *auinmenu = nullptr;
@@ -857,7 +855,8 @@ class Program {
         Menu* laylistmenu3 = nullptr;
         Menu* laylistmenu4 = nullptr;
         Menu* editmenu = nullptr;
-		Menu* roommenu = nullptr;
+		Menu* roommenu = nullptr;      // ROOMS (PRIMARY ROOM with a secondary screen)
+		Menu* room2menu = nullptr;     // SECONDARY ROOM
         Menu* helpmenu = nullptr;
         Menu* lpstmenu = nullptr;
         Menu* beatmenu = nullptr;
@@ -892,7 +891,11 @@ class Program {
         float mainwinmy = 0.0f;
         float mainwindx = 0.0f;
         float mainwindy = 0.0f;
-        bool mouse_exited_mainwindow_top();
+        bool mouse_exited_mainwindow_top(bool floatwin = false);
+        // the same for the floating window (its own position/direction, and the flags of its top bar)
+        float floatwinmx = 0.0f, floatwinmy = 0.0f, floatwindx = 0.0f, floatwindy = 0.0f;
+        bool floatexitedtop = false;
+        bool floatpendingexittop = false;
 #define FULLSCREEN_GENPREVIEW 6     // fullscreen value: the generation room's preview (0-3 monitors, 5 a layer)
 		int fullscreen = -1;
 		// the gen room's preview fullscreen on the display the gen room floats on (instead of fullscreen = FULLSCREEN_GENPREVIEW,
@@ -1745,6 +1748,18 @@ class Program {
         bool handle_button(Button *but, bool circlein, bool automation, bool copycomp = false);
 		int handle_menu(Menu* menu);
 		int handle_menu(Menu* menu, float xshift, float yshift);
+		int handle_menu_body(Menu* menu, float xshift, float yshift);
+		// the top menu bar (FILE, CONFIGURE, PRIMARY/SECONDARY ROOM, HELP) in the floating window (not on macOS: the native menu bar)
+		bool topmenufloat = false;      // the open top bar menu was opened in the floating window
+		struct FloatMenuPick {          // what was chosen there: the main thread carries it out (the thread must not)
+			Menu *menu = nullptr;
+			int ret = -1;
+			std::vector<int> results;
+		} floatpick;
+		bool floattopbar = false;       // the floating window shows the bar (only touched by its thread)
+		bool is_bar_menu(Menu *menu);
+		bool float_topbar_input();
+		void handle_float_topbar();
 		void handle_fullscreen();
 		void make_menu(std::string name, Menu *&menu, std::vector<std::string> &entries);
 		void create_effmenu();
@@ -1853,10 +1868,47 @@ class Program {
 		void handle_genmidimenu();
         void handle_monitormenu(int forcek = -1);	// forcek: carry out this monitor menu entry for the monitor in monitormenu->value, as if chosen (OSC)
         void make_mixtargetmenu();
-        void handle_bintargetmenu();
         std::string display_label(int index);   // the display name, with " 1", " 2", ... when several displays share it
+        // The screens (see the "Set primary screen" / "Set secondary screen" menus): the primary screen is the display the
+        // main window is on while it shows the primary room; the secondary screen (if any) shows the secondary room.  Both
+        // are kept as display labels (display_label()) in the preferences.  Displays that are neither the primary nor the
+        // secondary screen are the external ones (mix targets/beamers, projection mapping, OSC displays, output LUT).
+        std::string primaryscreen;     // "" = the system's primary display
+        std::string secondaryscreen;   // "" = none
+        int screenroom[2] = {0, 1};    // the room (ROOMMENU_OPTION) of the primary and of the secondary screen; remembered in the prefs
+        std::atomic<bool> stoptextinputpending{false};   // end_input() was called by the floating window's thread: the main loop stops the text input
+        bool floatrightmouse = false;   // a right click in the floating window, held back from the main window's rooms (see the_loop())
+        bool layoutdirty = false;    // the screens/rooms changed: apply_screen_layout() places the windows (main thread)
+        bool screenprefsapplied = false;   // the first layout from the preferences was done
+        int mainscreen = 0;            // the screen the main window is on: 0 primary, 1 secondary
+        Menu *primaryscreenmenu = nullptr;     // "Set primary screen": the displays
+        Menu *secondaryscreenmenu = nullptr;   // "Set secondary screen": None and the displays but the primary one
+        bool gotscreenmenus = false;
+        std::vector<int> secondarymenudisplays;   // the display of each entry of the secondary screen menu (-1 = None)
+        bool has_secondary() { return this->secondary_index() >= 0; }
+        void set_screen_room(int slot, int room);   // ROOMS menus: sets the room of a screen (swaps when the other screen has it)
+        int main_room();               // the room (ROOMMENU_OPTION) the main window shows
+        int float_room();              // the room the floating window shows
+        int room_on_screen(int slot);  // the room that is on a screen now
+        void sync_screen_rooms();      // screenroom[] = what the screens show now
+        bool room_available(int room); // the room is installed
+        void set_float_room(int room);
+        void place_rooms(int r0, int r1);   // the rooms of the primary and the secondary screen
+        void open_float_window(int display);   // the floating window (the screen without the main window) on a display
+        void close_outputs_on_display(int disp);
+        void place_on_main_display(SDL_Window *win);   // a dialog window in the middle of the main window's display
+        void handle_roommenu_slot(int slot);
+        void handle_room2menu();
+        std::vector<ROOMMENU_OPTION> room2menuoptions;
+        void apply_screen_layout();    // moves/opens/closes the windows according to the screens and their rooms
+        int screen_menu_entries(int which, std::vector<std::string> &names);   // entries + index of the current choice
+        void create_screenmenus();   // the "Set primary/secondary screen" submenus, made when the menu opens
+        void handle_screenmenu(int which, int index);   // which: 0 primary, 1 secondary
+        int primary_index();           // SDL display index of the primary screen
+        int secondary_index();         // SDL display index of the secondary screen, -1 = none
+        std::vector<int> external_displays();   // SDL display indices that are neither the primary nor the secondary screen
+        int external_display(int menuindex);    // the display index of entry 'menuindex' of such a list (-1 if there is none)
         const lut::Lut *output_lut(int screen);   // the calibration LUT of an output display (main thread), nullptr = none
-        void handle_roomfloat(int room = 0);   // the CHOOSE MONITOR / DOCK box of the style, gen and segment rooms; room: what floats (Bins::floatroom)
 		void handle_wipemenu();
 		void handle_transmenu();
 		void handle_laymenu1(int forceopt = -1);	// forceopt: carry out this layer menu entry (LAYMENU_OPTION) on mainmix->mouselayer, as if chosen (OSC)

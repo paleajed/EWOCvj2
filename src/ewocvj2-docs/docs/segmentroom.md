@@ -66,6 +66,6 @@ On the right side of the screen the "BINS" wormgate is shown that can transport 
 
 ### Second monitor
 
-With more than one display connected, the CHOOSE MONITOR box at the top of the segment room moves this room to another monitor, leaving the main screen free for the mix room or any other room.  Functionality explained in "Second monitor" on the [Bins room](binsroom.md#second-monitor) page.
+With a secondary screen set (see "Set secondary screen"), the segment room can be the room of either screen, chosen with the "PRIMARY ROOM" or "SECONDARY ROOM" menu in the top menu bar.  Functionality explained in "Second monitor" on the [Bins room](binsroom.md#second-monitor) page.
 
 ### 

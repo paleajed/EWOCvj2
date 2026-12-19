@@ -7815,10 +7815,9 @@ std::vector<std::string> do_text_input_multiple_lines(float x, float y, float sx
                 float textw = textwvec_total(widthVec);
 
                 if (mainprogram->inputtext == "") {
-                    int w2 = (smflag == 0) ? glob->w : smw;
-                    int h2 = (smflag == 0) ? glob->h : smh;
-                    int psize = (int)((sy * 24000.0f * h2 / 1346.0f) * (0.5625f / ((float)h2 / (float)w2)));
-                    mainprogram->texth = mainprogram->yscrtovtx(psize * 3);
+                    // no text to take the text height from: measure a letter of this size (a computed height came out too
+                    // tall, with these multi-line sizes)
+                    render_text_tracked("I", nullptr, white, x, cursorY, sx, sy, smflag, 0, 0, "true");
                 } else {
                     mainprogram->buth = mainprogram->texth;
                 }
@@ -7943,8 +7942,15 @@ void end_input() {
 	// Called from both main-window and prefs-window edit flows with no way
 	// to tell which one was actually active - stop both. Stopping text
 	// input on a window where it was never started is a harmless no-op.
-	SDL_StopTextInput(mainprogram->mainwindow);
-	SDL_StopTextInput(mainprogram->prefwindow);
+	if (SDL_IsMainThread()) {
+		SDL_StopTextInput(mainprogram->mainwindow);
+		SDL_StopTextInput(mainprogram->prefwindow);
+	}
+	else {
+		// (the floating window's thread: SDL does this on the main thread, which is waiting for this very thread at that
+		// point of its frame - a deadlock.  The main loop does it at the start of its next frame.)
+		mainprogram->stoptextinputpending = true;
+	}
 	mainprogram->cursorpos0 = -1;
 	mainprogram->cursorpos1 = -1;
 	mainprogram->cursorpos2 = -1;
@@ -8128,6 +8134,11 @@ void the_loop() {
     }
 #endif
 
+    if (mainprogram->stoptextinputpending.exchange(false)) {
+        SDL_StopTextInput(mainprogram->mainwindow);
+        SDL_StopTextInput(mainprogram->prefwindow);
+    }
+
     // check if user changed the screen resolution
     SDL_Rect rc;
 #ifdef MACOS
@@ -8137,7 +8148,9 @@ void the_loop() {
     // Using usable bounds made glob->w/h (the rendering/hit-testing canvas)
     // smaller than the real window every single frame, on top of throwing
     // off mouse-Y correction that assumed glob->h already matched.
-    SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &rc);
+    // (of the display the main window is on: it can be moved to the secondary screen, see Program::apply_screen_layout())
+    SDL_DisplayID maindisplay = SDL_GetDisplayForWindow(mainprogram->mainwindow);
+    SDL_GetDisplayBounds(maindisplay ? maindisplay : SDL_GetPrimaryDisplay(), &rc);
 #endif
     float oldw = glob->w;
     float oldh = glob->h;
@@ -8214,14 +8227,14 @@ void the_loop() {
         mainprogram->requesterwindow = SDL_CreateWindow("Quit EWOCvj2", glob->logicalW / 2,
                                                         glob->logicalH / 2, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN |
                                                                      SDL_WINDOW_HIGH_PIXEL_DENSITY);
-        SDL_SetWindowPosition(mainprogram->requesterwindow, glob->logicalW / 4, glob->logicalH / 4);
+        mainprogram->place_on_main_display(mainprogram->requesterwindow);
         mainprogram->config_midipresetswindow = SDL_CreateWindow("Tune MIDI", glob->logicalW / 2,
                                                                  glob->logicalH / 2, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN |
                                                                               SDL_WINDOW_HIGH_PIXEL_DENSITY);
-        SDL_SetWindowPosition(mainprogram->config_midipresetswindow, glob->logicalW / 4, glob->logicalH / 4);
+        mainprogram->place_on_main_display(mainprogram->config_midipresetswindow);
         mainprogram->prefwindow = SDL_CreateWindow("Preferences", glob->logicalW / 2, glob->logicalH / 2,
                                                    SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-        SDL_SetWindowPosition(mainprogram->prefwindow, glob->logicalW / 4, glob->logicalH / 4);
+        mainprogram->place_on_main_display(mainprogram->prefwindow);
 
         int wi, he;
         SDL_GetWindowSizeInPixels(mainprogram->prefwindow, &wi, &he);
@@ -8323,6 +8336,12 @@ void the_loop() {
         }
         if (brk) break;
     }
+    if (binsmain->selboxing && !mainprogram->leftmousedown) {
+        // a box select that is still on without the button held (its release went to the other window: the bins room
+        // that started it never saw it) is over: it would swallow every click and make the next ones count as releases
+        SDL_Window *owner = (binsmain->floating && binsmain->floatroom == 0) ? binsmain->win : mainprogram->mainwindow;
+        if (mainprogram->mouse_focus() != owner) binsmain->selboxing = false;
+    }
     if (mainprogram->leftmouse &&
         (laywiping || mainprogram->cwon || mainprogram->menuondisplay || mainprogram->wiping || mainmix->adaptparam ||
          mainmix->scrollon || binsmain->dragbin || mainmix->moving || mainprogram->dragbinel || mainprogram->drageff ||
@@ -8389,6 +8408,10 @@ void the_loop() {
             }
         }
     }
+    // a right click in another window is not for the rooms of this one (the bins room shows the overlay of every filled
+    // element for it, for instance): the floating window's frame gets it back
+    mainprogram->floatrightmouse = (mainprogram->mouse_focus() != mainprogram->mainwindow) && mainprogram->rightmouse;
+    if (mainprogram->floatrightmouse) mainprogram->rightmouse = false;
     if (mainprogram->mouse_focus() != mainprogram->mainwindow) {
         // when in prefs or config_midipresets_init windows
         mainprogram->mx = -100;
@@ -10751,6 +10774,11 @@ void the_loop() {
             mainprogram->exitedtop = true;
         }
     }
+    if (mainprogram->floatpendingexittop) {
+        // (the same for the floating window's top bar)
+        mainprogram->floatpendingexittop = false;
+        if (SDL_GetMouseFocus() == nullptr) mainprogram->floatexitedtop = true;
+    }
     if ((mainprogram->my <= 0 || mainprogram->exitedtop) && !mainprogram->transforming) {
 	    if (!mainprogram->prefon && !mainprogram->midipresets && mainprogram->quitting == "") {
             mainprogram->intopmenu = true;
@@ -10765,18 +10793,28 @@ void the_loop() {
 		mainprogram->frontbatch = true;
 		draw_box(lc, ac1, -1.0f, 1.0f - 0.075f, 0.156f, 0.075f, -1);
 		draw_box(lc, ac1, -1.0f + 0.156f, 1.0f - 0.075f, 0.156f, 0.075f, -1);
-		draw_box(lc, ac1, -1.0f + 0.312f, 1.0f - 0.075f, 0.156f, 0.075f, -1);
-		draw_box(lc, ac1, -1.0f + 0.468f, 1.0f - 0.075f, 0.156f, 0.075f, -1);
-		draw_box(lc, ac2, -1.0f + 0.624f, 1.0f - 0.075f, 2.0f - 0.624f, 0.075f, -1);
+		// the room boxes are wider with a secondary screen (PRIMARY ROOM / SECONDARY ROOM); HELP follows them
+		const bool twoscreens = mainprogram->has_secondary();
+		const float roomw = 0.2f;
+		const float helpx = 0.312f + roomw * (twoscreens ? 2.0f : 1.0f);
+		draw_box(lc, ac1, -1.0f + 0.312f, 1.0f - 0.075f, roomw, 0.075f, -1);
+		if (twoscreens) draw_box(lc, ac1, -1.0f + 0.312f + roomw, 1.0f - 0.075f, roomw, 0.075f, -1);
+		draw_box(lc, ac1, -1.0f + helpx, 1.0f - 0.075f, 0.156f, 0.075f, -1);
+		draw_box(lc, ac2, -1.0f + helpx + 0.156f, 1.0f - 0.075f, 2.0f - helpx - 0.156f, 0.075f, -1);
 		draw_box(nullptr, deepred, 1.0f - 0.05f, 1.0f - 0.075f, 0.05f, 0.075f, -1);
 		render_text("x", white, 0.966f, 1.019f - 0.075f, 0.0012f, 0.002f);
 		render_text("FILE", white, -1.0f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
 		render_text("CONFIGURE", white, -1.0f + 0.156f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
-		render_text("ROOMS", white, -1.0f + 0.312f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
-		render_text("HELP", white, -1.0f + 0.468f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+		render_text("PRIMARY ROOM", white, -1.0f + 0.312f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+		if (twoscreens) render_text("SECONDARY ROOM", white, -1.0f + 0.312f + roomw + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+		render_text("HELP", white, -1.0f + helpx + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
         mainprogram->frontbatch = false;
+        // (a bar menu that was open in the floating window gives way to this one)
+        if ((mainprogram->leftmouse || mainprogram->lmover) && mainprogram->my <= mainprogram->yvtxtoscr(0.075f)) {
+            mainprogram->topmenufloat = false;
+        }
         if (mainprogram->my > mainprogram->yvtxtoscr(0.075f)) {
-            if (!mainprogram->exitedtop && mainprogram->filemenu->state != 2 && mainprogram->editmenu->state != 2 && mainprogram->roommenu->state != 2 && mainprogram->helpmenu->state != 2) {
+            if (!mainprogram->exitedtop && mainprogram->filemenu->state != 2 && mainprogram->editmenu->state != 2 && mainprogram->roommenu->state != 2 && mainprogram->room2menu->state != 2 && mainprogram->helpmenu->state != 2) {
                 mainprogram->intopmenu = false;
             }
         }
@@ -10797,6 +10835,7 @@ void the_loop() {
                 mainprogram->editmenu->state = 3;
                 mainprogram->filemenu->state = 2;
 		        mainprogram->roommenu->state = 3;
+		        mainprogram->room2menu->state = 3;
 		        mainprogram->helpmenu->state = 3;
 			}
 		}
@@ -10807,26 +10846,40 @@ void the_loop() {
 		        mainprogram->filemenu->state = 3;
 		        mainprogram->editmenu->state = 2;
 		        mainprogram->roommenu->state = 3;
+		        mainprogram->room2menu->state = 3;
 		        mainprogram->helpmenu->state = 3;
 		    }
 		}
-		else if (mainprogram->mx < mainprogram->xvtxtoscr(0.468f)) {
+		else if (mainprogram->mx < mainprogram->xvtxtoscr(0.312f + roomw)) {
 		    if (mainprogram->leftmouse || mainprogram->lmover) {
 		        mainprogram->roommenu->menux = mainprogram->xvtxtoscr(0.312f);
 		        mainprogram->roommenu->menuy = mainprogram->yvtxtoscr(0.075f);
 		        mainprogram->filemenu->state = 3;
 		        mainprogram->editmenu->state = 3;
 		        mainprogram->roommenu->state = 2;
+		        mainprogram->room2menu->state = 3;
 		        mainprogram->helpmenu->state = 3;
 		    }
 		}
-		else if (mainprogram->mx < mainprogram->xvtxtoscr(0.624f)) {
+		else if (twoscreens && mainprogram->mx < mainprogram->xvtxtoscr(0.312f + roomw * 2.0f)) {
 		    if (mainprogram->leftmouse || mainprogram->lmover) {
-		        mainprogram->helpmenu->menux = mainprogram->xvtxtoscr(0.468f);
+		        mainprogram->room2menu->menux = mainprogram->xvtxtoscr(0.312f + roomw);
+		        mainprogram->room2menu->menuy = mainprogram->yvtxtoscr(0.075f);
+		        mainprogram->filemenu->state = 3;
+		        mainprogram->editmenu->state = 3;
+		        mainprogram->roommenu->state = 3;
+		        mainprogram->room2menu->state = 2;
+		        mainprogram->helpmenu->state = 3;
+		    }
+		}
+		else if (mainprogram->mx < mainprogram->xvtxtoscr(helpx + 0.156f)) {
+		    if (mainprogram->leftmouse || mainprogram->lmover) {
+		        mainprogram->helpmenu->menux = mainprogram->xvtxtoscr(helpx);
 		        mainprogram->helpmenu->menuy = mainprogram->yvtxtoscr(0.075f);
 		        mainprogram->filemenu->state = 3;
 		        mainprogram->editmenu->state = 3;
 		        mainprogram->roommenu->state = 3;
+		        mainprogram->room2menu->state = 3;
 		        mainprogram->helpmenu->state = 2;
 		    }
 		}
@@ -10921,7 +10974,12 @@ void the_loop() {
 
     mainprogram->handle_roommenu();
 
+    mainprogram->handle_room2menu();
+
     mainprogram->handle_helpmenu();
+
+    // the screens or their rooms changed (menus), or the first frame: the windows follow
+    if (mainprogram->layoutdirty || !mainprogram->screenprefsapplied) mainprogram->apply_screen_layout();
 
     mainprogram->handle_lpstmenu();
 
@@ -11101,21 +11159,12 @@ void the_loop() {
                 }
             }
         }
+        // (a click on the top bar sets the states of FILE, CONFIGURE and the room menus: one 2, the others 3)
+        const bool topbarclick = mainprogram->filemenu->state >= 2 && mainprogram->editmenu->state >= 2 && mainprogram->roommenu->state >= 2 && mainprogram->room2menu->state >= 2;
         for (int i = 0; i < mainprogram->menulist.size(); i++) {
-            if (mainprogram->menulist[i] == mainprogram->filemenu) {
-                if (mainprogram->filemenu->state >= 2 && mainprogram->editmenu->state >= 2 && mainprogram->roommenu->state >= 2) {
-                    continue;
-                }
-            }
-            else if (mainprogram->menulist[i] == mainprogram->editmenu) {
-                if (mainprogram->filemenu->state >= 2 && mainprogram->editmenu->state >= 2 && mainprogram->roommenu->state >= 2) {
-                    continue;
-                }
-            }
-            else if (mainprogram->menulist[i] == mainprogram->roommenu) {
-                if (mainprogram->filemenu->state >= 2 && mainprogram->editmenu->state >= 2 && mainprogram->roommenu->state >= 2) {
-                    continue;
-                }
+            if (topbarclick && (mainprogram->menulist[i] == mainprogram->filemenu || mainprogram->menulist[i] == mainprogram->editmenu ||
+                                mainprogram->menulist[i] == mainprogram->roommenu || mainprogram->menulist[i] == mainprogram->room2menu)) {
+                continue;
             }
             mainprogram->menulist[i]->state = 0;
             mainprogram->menulist[i]->currsub = -1;  // Reset all submenu states
@@ -11123,41 +11172,21 @@ void the_loop() {
             mainprogram->menulist[i]->splitScrollOffset = 0;  // Reset scroll
             mainprogram->menulist[i]->splitNeedsScrolling = false;  // Reset scrolling flag
         }
-        if (mainprogram->filemenu->state == 2 && mainprogram->editmenu->state == 3 && mainprogram->roommenu->state == 3) {
-            mainprogram->editmenu->state = 0;
-            mainprogram->editmenu->currsub = -1;  // Reset all submenu states
-            mainprogram->editmenu->splitColumnsOnLeft = -1;  // Reset split positioning
-            mainprogram->editmenu->splitScrollOffset = 0;  // Reset scroll
-            mainprogram->editmenu->splitNeedsScrolling = false;  // Reset scrolling flag
-            mainprogram->roommenu->state = 0;
-            mainprogram->roommenu->currsub = -1;  // Reset all submenu states
-            mainprogram->roommenu->splitColumnsOnLeft = -1;  // Reset split positioning
-            mainprogram->roommenu->splitScrollOffset = 0;  // Reset scroll
-            mainprogram->roommenu->splitNeedsScrolling = false;  // Reset scrolling flag
-        }
-        if (mainprogram->editmenu->state == 2 && mainprogram->filemenu->state == 3 && mainprogram->roommenu->state == 3) {
-            mainprogram->filemenu->state = 0;
-            mainprogram->filemenu->currsub = -1;  // Reset all submenu states
-            mainprogram->filemenu->splitColumnsOnLeft = -1;  // Reset split positioning
-            mainprogram->filemenu->splitScrollOffset = 0;  // Reset scroll
-            mainprogram->filemenu->splitNeedsScrolling = false;  // Reset scrolling flag
-            mainprogram->roommenu->state = 0;
-            mainprogram->roommenu->currsub = -1;  // Reset all submenu states
-            mainprogram->roommenu->splitColumnsOnLeft = -1;  // Reset split positioning
-            mainprogram->roommenu->splitScrollOffset = 0;  // Reset scroll
-            mainprogram->roommenu->splitNeedsScrolling = false;  // Reset scrolling flag
-        }
-        if (mainprogram->editmenu->state == 3 && mainprogram->filemenu->state == 3 && mainprogram->roommenu->state == 2) {
-            mainprogram->filemenu->state = 0;
-            mainprogram->filemenu->currsub = -1;  // Reset all submenu states
-            mainprogram->filemenu->splitColumnsOnLeft = -1;  // Reset split positioning
-            mainprogram->filemenu->splitScrollOffset = 0;  // Reset scroll
-            mainprogram->filemenu->splitNeedsScrolling = false;  // Reset scrolling flag
-            mainprogram->editmenu->state = 0;
-            mainprogram->editmenu->currsub = -1;  // Reset all submenu states
-            mainprogram->editmenu->splitColumnsOnLeft = -1;  // Reset split positioning
-            mainprogram->editmenu->splitScrollOffset = 0;  // Reset scroll
-            mainprogram->editmenu->splitNeedsScrolling = false;  // Reset scrolling flag
+        if (topbarclick) {
+            // the one that was clicked stays (state 2), the others of the bar (state 3) are closed
+            Menu *bar[4] = {mainprogram->filemenu, mainprogram->editmenu, mainprogram->roommenu, mainprogram->room2menu};
+            bool oneopen = false;
+            for (Menu *m : bar) if (m->state == 2) oneopen = true;
+            if (oneopen) {
+                for (Menu *m : bar) {
+                    if (m->state != 3) continue;
+                    m->state = 0;
+                    m->currsub = -1;  // Reset all submenu states
+                    m->splitColumnsOnLeft = -1;  // Reset split positioning
+                    m->splitScrollOffset = 0;  // Reset scroll
+                    m->splitNeedsScrolling = false;  // Reset scrolling flag
+                }
+            }
         }
         mainprogram->prevmenuchoices.clear();  // Clear submenu tracking
         binsmain->menuactbinel = nullptr;
@@ -14830,6 +14859,7 @@ int main(int argc, char* argv[]) {
                     }
                     if (binsmain->floating) {
                         if (e.window.windowID == SDL_GetWindowID(binsmain->win)) {
+                            if (mainprogram->mouse_exited_mainwindow_top(true)) mainprogram->floatpendingexittop = true;
                             SDL_RaiseWindow(mainprogram->mainwindow);
                             binsmain->inbinwin = false;
                         }
@@ -14839,9 +14869,13 @@ int main(int argc, char* argv[]) {
                 if (e.window.windowID == SDL_GetWindowID(mainprogram->mainwindow)) {
                     mainprogram->exitedtop = false;
                     mainprogram->pendingexittop = false;
+                    mainprogram->floatexitedtop = false;
+                    mainprogram->floatpendingexittop = false;
                 }
                 if (binsmain->floating) {
                     if (e.window.windowID == SDL_GetWindowID(binsmain->win)) {
+                        mainprogram->floatexitedtop = false;
+                        mainprogram->floatpendingexittop = false;
                         binsmain->inbinwin = true;
                     }
                 }
@@ -15539,6 +15573,12 @@ int main(int argc, char* argv[]) {
                     mainprogram->mainwinmy = e.motion.y;
                     mainprogram->mainwindx = mainprogram->mainwindx * 0.5f + e.motion.xrel * 0.5f;
                     mainprogram->mainwindy = mainprogram->mainwindy * 0.5f + e.motion.yrel * 0.5f;
+                }
+                if (binsmain->win && e.motion.windowID == SDL_GetWindowID(binsmain->win)) {
+                    mainprogram->floatwinmx = e.motion.x;
+                    mainprogram->floatwinmy = e.motion.y;
+                    mainprogram->floatwindx = mainprogram->floatwindx * 0.5f + e.motion.xrel * 0.5f;
+                    mainprogram->floatwindy = mainprogram->floatwindy * 0.5f + e.motion.yrel * 0.5f;
                 }
                 mainprogram->oldmx = mainprogram->mx;
                 mainprogram->oldmy = mainprogram->my;

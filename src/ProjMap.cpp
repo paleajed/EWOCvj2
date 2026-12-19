@@ -4647,9 +4647,10 @@ void refresh_device_lists() {
     int numd = 0;
     SDL_DisplayID *ids = SDL_GetDisplays(&numd);
     if (ids) SDL_free(ids);
-    int currdisp = EWOC_DisplayIDToIndex(SDL_GetDisplayForWindow(mainprogram->mainwindow));
+    const int currdisp = mainprogram->primary_index();
+    const int secdisp = mainprogram->secondary_index();
     for (int i = 0; i < numd; i++) {
-        if (i == currdisp) continue;
+        if (i == currdisp || i == secdisp) continue;   // (the screens of the rooms)
         P.beam->options.push_back(mainprogram->display_label(i));
         P.dispidx.push_back(i);
         const char *rawname = SDL_GetDisplayName(EWOC_DisplayIndexToID(i));

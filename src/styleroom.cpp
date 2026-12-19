@@ -510,8 +510,6 @@ void StylePreparationElement::check_upscale_complete() {
 }
 
 void StyleRoom::handle() {
-    mainprogram->handle_roomfloat(2);
-
     float border = 0.07f;
     {
         BoxRoundness round(0.066f);

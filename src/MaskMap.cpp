@@ -1037,9 +1037,10 @@ void refresh_disps() {
         all.push_back(in);
     }
     SDL_free(ids);
-    int curr = EWOC_DisplayIDToIndex(SDL_GetDisplayForWindow(mainprogram->mainwindow));
+    const int curr = mainprogram->primary_index();
+    const int sec = mainprogram->secondary_index();
     for (const Info &in : all) {
-        if (in.idx == curr) continue;
+        if (in.idx == curr || in.idx == sec) continue;   // (the screens of the rooms)
         // (the place among displays with the same name and size, left to right, top to bottom: not the display index, which
         // changes with the order the displays were plugged in)
         std::vector<const Info *> same;

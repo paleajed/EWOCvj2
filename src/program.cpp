@@ -2755,15 +2755,15 @@ float Program::yscrtovtx(float scrcoord) {
     }
 }
 
-bool Program::mouse_exited_mainwindow_top() {
+bool Program::mouse_exited_mainwindow_top(bool floatwin) {
     // Determines if the mouse left mainwindow through its top edge (into a desktop top bar, eg. Gnome's).
     // Neither Wayland nor XWayland tell a client where the pointer went after leaving its window, so this
     // projects the last known position along the smoothed movement direction and checks which window edge
     // is crossed first.  Works for fast flicks where the last reported position is still far from the top.
     int w, h;
-    SDL_GetWindowSize(this->mainwindow, &w, &h);
-    float px = this->mainwinmx;
-    float py = this->mainwinmy;
+    SDL_GetWindowSize(floatwin ? binsmain->win : this->mainwindow, &w, &h);
+    float px = floatwin ? this->floatwinmx : this->mainwinmx;
+    float py = floatwin ? this->floatwinmy : this->mainwinmy;
     if (py <= 2.0f) {
         // already at (or reported beyond) the top edge
         return true;
@@ -2772,8 +2772,8 @@ bool Program::mouse_exited_mainwindow_top() {
         // left from the lower window half: most likely a steep upward move into another window
         return false;
     }
-    float dx = this->mainwindx;
-    float dy = this->mainwindy;
+    float dx = floatwin ? this->floatwindx : this->mainwindx;
+    float dy = floatwin ? this->floatwindy : this->mainwindy;
     if (dy >= 0.0f) {
         // not moving upwards
         return false;
@@ -3188,10 +3188,18 @@ int Program::quit_requester() {
 	if (SDL_GetMouseFocus() == mainprogram->requesterwindow) {
 		float fmx = 0.0f, fmy = 0.0f;
 		SDL_GetMouseState(&fmx, &fmy);
-		mx = (int)fmx;
-		my = (int)fmy;
-		mx *= glob->dpiscale;
-		my *= glob->dpiscale;
+		// the position as a fraction of this window, on the canvas the boxes are made for (a quarter of the main canvas:
+		// the window may be another size than that when it is on a display with another scale)
+		int ww = 0, wh = 0;
+		SDL_GetWindowSize(mainprogram->requesterwindow, &ww, &wh);
+		if (ww > 0 && wh > 0) {
+			mx = (int)(fmx / ww * (glob->w / 2.0f));
+			my = (int)(fmy / wh * (glob->trueH / 2.0f));
+		}
+		else {
+			mx = (int)(fmx * glob->dpiscale);
+			my = (int)(fmy * glob->dpiscale);
+		}
 	}
 
 	mainprogram->insmall = true;
@@ -4694,6 +4702,111 @@ void output_video(EWindow* mwin) {
 }
 
 
+// The top menu bar in the floating window (the main window's version is in the_loop(); macOS has the native menu bar).
+// float_topbar_input() runs before the room of that window (a click on the bar is not for the room under it), the drawing and
+// the menus after it.  Returns whether the mouse is on the bar.
+bool Program::float_topbar_input() {
+#ifdef MACOS
+    return false;
+#else
+    if (this->floatexitedtop && this->quitting == "" && !this->prefon && !this->midipresets && !this->transforming) {
+        // the mouse left through the top edge into the desktop's own top bar: show ours (until it comes back)
+        this->floattopbar = true;
+        return false;
+    }
+    if (this->mouse_focus() != binsmain->win || this->quitting != "" || this->prefon || this->midipresets) {
+        if (this->quitting != "" || this->prefon || this->midipresets) this->floattopbar = false;
+        if (this->mouse_focus() != binsmain->win && !this->topmenufloat) this->floattopbar = false;
+        return false;
+    }
+    if (this->my <= 0 && !this->transforming) this->floattopbar = true;
+    if (!this->floattopbar) return false;
+    Menu *bar[5] = {this->filemenu, this->editmenu, this->roommenu, this->room2menu, this->helpmenu};
+    bool menuopen = false;
+    for (Menu *m : bar) if (m->state == 2) menuopen = true;
+    if (this->my > this->yvtxtoscr(0.075f)) {
+        if (!menuopen) this->floattopbar = false;
+        return false;
+    }
+    if (this->leftmouse || this->lmover) {
+        const bool twoscreens = this->has_secondary();
+        const float roomw = 0.2f;
+        const float helpx = 0.312f + roomw * (twoscreens ? 2.0f : 1.0f);
+        int which = -1;
+        if (this->mx < this->xvtxtoscr(0.156f)) which = 0;
+        else if (this->mx < this->xvtxtoscr(0.312f)) which = 1;
+        else if (this->mx < this->xvtxtoscr(0.312f + roomw)) which = 2;
+        else if (twoscreens && this->mx < this->xvtxtoscr(0.312f + roomw * 2.0f)) which = 3;
+        else if (this->mx < this->xvtxtoscr(helpx + 0.156f)) which = 4;
+        else if (this->mx > binsmain->globw - this->xvtxtoscr(0.05f)) {
+            this->quitting = "closed window";
+        }
+        if (which >= 0) {
+            const float menux[5] = {0.0f, 0.156f, 0.312f, 0.312f + roomw, helpx};
+            Menu *clicked = bar[which];
+            clicked->menux = this->xvtxtoscr(menux[which]);
+            clicked->menuy = this->yvtxtoscr(0.075f);
+            if (which == 0) {
+                // (the submenus of FILE start under it as well)
+                Menu *subs[] = {this->filenewmenu, this->fileopenmenu, this->filesavemenu, this->laylistmenu1, this->laylistmenu2};
+                for (Menu *s : subs) {
+                    s->menux = 0;
+                    s->menuy = this->yvtxtoscr(0.075f);
+                }
+            }
+            for (int b = 0; b < 5; b++) {
+                bar[b]->state = (b == which) ? 2 : 3;
+                if (b != which) bar[b]->currsub = -1;
+            }
+            this->topmenufloat = true;
+            this->floatpick.menu = nullptr;
+        }
+        this->leftmouse = false;
+        this->lmover = false;
+    }
+    return true;
+#endif
+}
+
+void Program::handle_float_topbar() {
+#ifndef MACOS
+    if (this->floattopbar) {
+        float lc[] = { 0.0, 0.0, 0.0, 1.0 };
+        float ac1[] = { 0.3, 0.3, 0.3, 1.0 };
+        float ac2[] = { 0.6, 0.6, 0.6, 1.0 };
+        float deepred[] = { 1.0, 0.0, 0.0, 1.0 };
+        const bool twoscreens = this->has_secondary();
+        const float roomw = 0.2f;
+        const float helpx = 0.312f + roomw * (twoscreens ? 2.0f : 1.0f);
+        this->frontbatch = true;
+        draw_box(lc, ac1, -1.0f, 1.0f - 0.075f, 0.156f, 0.075f, -1);
+        draw_box(lc, ac1, -1.0f + 0.156f, 1.0f - 0.075f, 0.156f, 0.075f, -1);
+        draw_box(lc, ac1, -1.0f + 0.312f, 1.0f - 0.075f, roomw, 0.075f, -1);
+        if (twoscreens) draw_box(lc, ac1, -1.0f + 0.312f + roomw, 1.0f - 0.075f, roomw, 0.075f, -1);
+        draw_box(lc, ac1, -1.0f + helpx, 1.0f - 0.075f, 0.156f, 0.075f, -1);
+        draw_box(lc, ac2, -1.0f + helpx + 0.156f, 1.0f - 0.075f, 2.0f - helpx - 0.156f, 0.075f, -1);
+        draw_box(nullptr, deepred, 1.0f - 0.05f, 1.0f - 0.075f, 0.05f, 0.075f, -1);
+        render_text("x", white, 0.966f, 1.019f - 0.075f, 0.0012f, 0.002f);
+        render_text("FILE", white, -1.0f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+        render_text("CONFIGURE", white, -1.0f + 0.156f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+        render_text("PRIMARY ROOM", white, -1.0f + 0.312f + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+        if (twoscreens) render_text("SECONDARY ROOM", white, -1.0f + 0.312f + roomw + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+        render_text("HELP", white, -1.0f + helpx + 0.0117f, 1.0f - 0.075f + 0.0225f, 0.00045f, 0.00075f);
+        this->frontbatch = false;
+    }
+    if (this->topmenufloat) {
+        // (what the main thread's handlers of these menus do beforehand - building their entries - it does every frame
+        // anyway; what is chosen is handed over to them, see handle_menu())
+        this->frontbatch = true;
+        Menu *bar[5] = {this->filemenu, this->editmenu, this->roommenu, this->room2menu, this->helpmenu};
+        for (Menu *m : bar) {
+            if (m->state == 2) this->handle_menu(m);
+        }
+        this->frontbatch = false;
+    }
+#endif
+}
+
 void handle_binwin() {
     SDL_GL_MakeCurrent(binsmain->win, binsmain->glc);
     // The main thread waits for this window's frame every frame, so a swap that waits for the display's refresh would be
@@ -4715,6 +4828,7 @@ void handle_binwin() {
         int bumy = mainprogram->my;
         bool buma = mainprogram->menuactivation;
         bool bulmo = mainprogram->lmover;
+        bool buleftmouse = false, buleftmousedown = false, restoreleft = false;
         // (a release in the main window is not for this window: its bins code would take it for a drop on the grey area
         // and cancel the drag that the main window just handled or is still handling)
         mainprogram->lmover = mainprogram->binlmover;
@@ -4722,12 +4836,26 @@ void handle_binwin() {
             mainprogram->mx = mainprogram->binmx;
             mainprogram->my = mainprogram->binmy;
             mainprogram->menuactivation = mainprogram->binmenuactivation;
+            if (mainprogram->floatrightmouse) mainprogram->rightmouse = true;   // (kept from the main window's frame)
         }
         else if (mainprogram->mouse_focus() == mainprogram->mainwindow) {
             mainprogram->mx = 99999;
             mainprogram->my = 99999;
             mainprogram->menuactivation = false;
             mainprogram->rightmouse = false;
+        }
+        else {
+            // another window (the quit window, preferences, ...): a click there is not for this room, and its code would
+            // take it (leftmouse = false) before that window's own code in the main thread gets to see it
+            mainprogram->mx = 99999;
+            mainprogram->my = 99999;
+            mainprogram->menuactivation = false;
+            mainprogram->rightmouse = false;
+            buleftmouse = mainprogram->leftmouse;
+            buleftmousedown = mainprogram->leftmousedown;
+            mainprogram->leftmouse = false;
+            mainprogram->leftmousedown = false;
+            restoreleft = true;
         }
         // everything is drawn straight into this window: batched draws would be flushed by the main thread into the main
         // window later in the frame (a room, unlike the bins, draws most of its UI unqueued)
@@ -4763,6 +4891,15 @@ void handle_binwin() {
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         binsmain->inbin = true;
+        // the top menu bar of this window: a click on it is not for the room under it
+        const bool floatbar = mainprogram->genpreviewfloat ? false : mainprogram->float_topbar_input();
+        const int barmx = mainprogram->mx, barmy = mainprogram->my;
+        if (floatbar) {
+            mainprogram->mx = 99999;
+            mainprogram->my = 99999;
+            // (the press on the bar: the bins room would start a box select from that far away position)
+            mainprogram->leftmousedown = false;
+        }
         // diagnostics for the flashing main window: with the environment variable EWOC_FLOATNOOP set, this window only
         // shows its grey clear colour (no room code runs here, and the window can't be docked until a restart)
         // (2: only a few boxes with borders, 3: the same with text too)
@@ -4821,6 +4958,10 @@ void handle_binwin() {
             const int fr = binsmain->floatroom;
             mainprogram->handle_wormgate(fr == 0 ? 1 : (fr == 1 ? 3 : (fr == 2 ? 2 : 4)));
         }
+
+        mainprogram->mx = barmx;
+        mainprogram->my = barmy;
+        if (floatnoop == 0 && !mainprogram->genpreviewfloat) mainprogram->handle_float_topbar();
 
         if (mainprogram->layerdragmenu->state == 2 && mainprogram->layerdragmenufloat) {
             // the drop choice menu of a layer dropped in the bins (the mix room handles its own, see the_loop())
@@ -4895,6 +5036,10 @@ void handle_binwin() {
         // for the main loop, which would close that menu again and end the drag)
         if (!mainprogram->lmover) mainprogram->binlmover = false;
         mainprogram->lmover = bulmo;
+        if (restoreleft) {
+            mainprogram->leftmouse = buleftmouse;
+            mainprogram->leftmousedown = buleftmousedown;
+        }
         mainprogram->directmode = budirectmode;
         binsmain->inbinwin = buinbinwin;
         //glob->w = mainprogram->globw;
@@ -5245,7 +5390,50 @@ static int menu_filtered_count(Menu *m) {
     return cnt;
 }
 
+bool Program::is_bar_menu(Menu *menu) {
+    return menu && (menu == this->filemenu || menu == this->editmenu || menu == this->roommenu ||
+                    menu == this->room2menu || menu == this->helpmenu);
+}
+
 int Program::handle_menu(Menu* menu, float xshift, float yshift) {
+    // The menus of the top bar can be opened in either window.  The window that opened one handles it; the floating
+    // window's thread must not carry out what is chosen (file dialogs, window calls, quitting: the main thread's work), so
+    // it hands the choice over and the main thread's handler of that menu picks it up in the next frame.
+    if (submenuDepth == 0 && this->is_bar_menu(menu)) {
+        if (binsmain->inbin) {
+            // (the floating window's thread)
+            if (!this->topmenufloat) return -1;
+            int ret = this->handle_menu_body(menu, xshift, yshift);
+            if (this->menuchosen) {
+                this->floatpick.menu = menu;
+                this->floatpick.ret = ret;
+                this->floatpick.results = this->menuresults;
+                this->menuchosen = false;
+                this->menuresults.clear();
+                ret = -1;
+            }
+            return ret;
+        }
+        if (this->topmenufloat) {
+            if (this->floatpick.menu == menu) {
+                int ret = this->floatpick.ret;
+                this->menuresults = this->floatpick.results;
+                this->menuchosen = true;
+                this->floatpick.menu = nullptr;
+                this->topmenufloat = false;
+                for (Menu *m : this->menulist) {
+                    m->state = 0;
+                    m->currsub = -1;
+                }
+                return ret;
+            }
+            return -1;
+        }
+    }
+    return this->handle_menu_body(menu, xshift, yshift);
+}
+
+int Program::handle_menu_body(Menu* menu, float xshift, float yshift) {
     // The shared option-picker popup (mainprogram->optionmenu) is reused by every
     // FF_TYPE_OPTION param in the app - widen it only when it's currently showing one of the
     // videogen room's LoRA dropdowns (their "[online] <repo>" entries run long), and restore
@@ -5734,26 +5922,14 @@ int Program::handle_menu(Menu* menu, float xshift, float yshift) {
     	for (int i = 0; i < mainprogram->menulist.size(); i++) {
             if (std::find(mainprogram->actmenulist.begin(), mainprogram->actmenulist.end(), menu) == mainprogram->actmenulist.end()) {
                 if (mainprogram->menulist[i] != menu) {
-                    if (mainprogram->menulist[i] == mainprogram->filemenu) {
-                        if (mainprogram->filemenu->state >= 2 && (mainprogram->editmenu->state >= 2 || mainprogram->roommenu->state >= 2 || mainprogram->helpmenu->state >= 2)) {
-                            continue;
-                        }
+                    // the menus of the top bar (FILE, CONFIGURE, ROOMS / PRIMARY ROOM, SECONDARY ROOM, HELP) keep each other open
+                    Menu *bar[5] = {mainprogram->filemenu, mainprogram->editmenu, mainprogram->roommenu, mainprogram->room2menu, mainprogram->helpmenu};
+                    bool inbar = false, otheropen = false;
+                    for (int b = 0; b < 5; b++) {
+                        if (mainprogram->menulist[i] == bar[b]) inbar = true;
+                        else if (bar[b] && bar[b]->state >= 2) otheropen = true;
                     }
-                    else if (mainprogram->menulist[i] == mainprogram->editmenu) {
-                        if (mainprogram->editmenu->state >= 2 && (mainprogram->filemenu->state >= 2 || mainprogram->roommenu->state >= 2 || mainprogram->helpmenu->state >= 2)) {
-                            continue;
-                        }
-                    }
-                    else if (mainprogram->menulist[i] == mainprogram->roommenu) {
-                        if (mainprogram->roommenu->state >= 2 && (mainprogram->filemenu->state >= 2 || mainprogram->editmenu->state >= 2 || mainprogram->helpmenu->state >= 2)) {
-                            continue;
-                        }
-                    }
-                    else if (mainprogram->menulist[i] == mainprogram->helpmenu) {
-                        if (mainprogram->helpmenu->state >= 2 && (mainprogram->filemenu->state >= 2 || mainprogram->editmenu->state >= 2 || mainprogram->roommenu->state >= 2)) {
-                            continue;
-                        }
-                    }
+                    if (inbar && mainprogram->menulist[i]->state >= 2 && otheropen) continue;
                     mainprogram->menulist[i]->state = 0;
                     mainprogram->menulist[i]->currsub = -1;  // Reset submenu state for inactive menus
                     mainprogram->menulist[i]->splitColumnsOnLeft = -1;  // Reset split positioning
@@ -6571,7 +6747,8 @@ void Program::make_mixtargetmenu() {
         if (ids) SDL_free(ids);
     }
     std::vector<std::string> mixtargets;
-    if (numd == 1)
+    const std::vector<int> extdisplays = mainprogram->external_displays();   // (neither the primary nor the secondary screen)
+    if (extdisplays.empty())
     {
     	mainprogram->nomixtargets = true;
 	    mixtargets.push_back("No external displays");
@@ -6580,7 +6757,7 @@ void Program::make_mixtargetmenu() {
 	{
 		mainprogram->nomixtargets = false;
 	}
-    for (int i = 1; i < numd; i++) {
+    for (int i : extdisplays) {
         std::string dname = mainprogram->display_label(i);
         bool active = false;
         for (int j = 0; j < mainprogram->outputentries.size(); j++) {
@@ -6721,10 +6898,10 @@ void Program::handle_monitormenu(int forcek) {
             }
         }
         else if (k == 3) {
-            if (numd > 1) {
+            if (!mainprogram->external_displays().empty()) {
                 // chosen output screen already used? re-use window
-                int currdisp = EWOC_DisplayIDToIndex(SDL_GetDisplayForWindow(mainprogram->mainwindow));
-                int disp = mainprogram->menuresults[0] + (mainprogram->menuresults[0] >= currdisp);
+                int disp = mainprogram->external_display(mainprogram->menuresults[0]);
+                if (disp < 0) disp = mainprogram->menuresults[0] + 1;   // (menu out of date)
                 bool switched = false;
                 for (int i = 0; i < takenentries.size(); i++) {
                     if (takenentries[i]->screen == disp) {
@@ -6915,64 +7092,23 @@ void Program::handle_monitormenu(int forcek) {
     }
 }
 
-void Program::handle_roomfloat(int room) {
-    // The "CHOOSE MONITOR" / "CLOSE" box of the non-mix rooms (style, gen, segment; the bins room has its own copy in
-    // bins.cpp): only with more than one display.  Leftclick pops up the monitor target menu (see handle_bintargetmenu()),
-    // while the screen is floating it docks it again.  'room' is what goes to the other display (Bins::floatroom): 0 = the
-    // bins screen, 1 = the gen room, 2 = the style room, 3 = the segment room itself (the main window then shows the mix
-    // room, and gets the room back on docking).
-    int numd = 0;
-    SDL_DisplayID *displays = SDL_GetDisplays(&numd);
-    if (displays) SDL_free(displays);
-    if (numd > 1) {
-        draw_box(white, black, binsmain->floatbox, -1);
-        const bool mine = binsmain->floating && binsmain->floatroom == room;   // (another room may be the floating one)
-        if (mine)
-            render_text("CLOSE", white, binsmain->floatbox->vtxcoords->x1 + 0.02f,
-                        binsmain->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
-        else
-            render_text("CHOOSE MONITOR", white, binsmain->floatbox->vtxcoords->x1 + 0.02f,
-                        binsmain->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
-        if (binsmain->floatbox->in()) {
-            if (mainprogram->leftmouse || mainprogram->rightmouse) {
-                if (!mine) {
-                    binsmain->floatpending = room;
-                    std::vector<std::string> bintargets;
-                    for (int i = 1; i < numd; i++) {
-                        bintargets.push_back(mainprogram->display_label(i));
-                    }
-                    mainprogram->make_menu("bintargetmenu", mainprogram->bintargetmenu, bintargets);
-                    mainprogram->bintargetmenu->state = 2;
-                    mainprogram->bintargetmenufloat = binsmain->inbin;
-                    mainprogram->bintargetmenu->menux = mainprogram->mx;
-                    mainprogram->bintargetmenu->menuy = mainprogram->my;
-                } else if (mainprogram->mouse_focus() == binsmain->win) {
-                    // (only a click in the floating window itself: the main window's pointer position is not meant for it)
-                    // closes the second display's window; the main window stays as it is
-                    binsmain->floating = false;
-                }
-            }
-        }
-    }
-
-    mainprogram->handle_bintargetmenu();
+void Program::place_on_main_display(SDL_Window *win) {
+    // the dialog windows (preferences, MIDI, requester) go in the middle of the display the main window is on
+    if (!win || !this->mainwindow) return;
+    SDL_Rect rc = {0, 0, 0, 0};
+    SDL_GetDisplayBounds(SDL_GetDisplayForWindow(this->mainwindow), &rc);
+    SDL_SetWindowPosition(win, rc.x + (int)(glob->logicalW / 4), rc.y + (int)(glob->logicalH / 4));
 }
 
-void Program::handle_bintargetmenu() {
-    int k = -1;
-    // The main window and the floating window both run a room (and so this function) every frame: while the menu is open
-    // only the window it was opened in handles it, or the other one would close it again (its pointer is elsewhere).
-    if (mainprogram->bintargetmenu->state == 2 && mainprogram->bintargetmenufloat != binsmain->inbin) return;
-    // handle bintargetmenu
-    k =mainprogram->handle_menu(mainprogram->bintargetmenu);
-    if (k > -1) {
-        // (another room may be floating already: its window thread then just starts showing this room)
+void Program::open_float_window(int display) {
+    // The window of the screen that does not show the main window: opened (or moved) on a display; the thread
+    // handle_binwin() runs its frames.  What it shows is Bins::floatroom.
+    {
         const bool wasfloating = binsmain->floating && binsmain->floatingsync;
-        binsmain->floatroom = binsmain->floatpending;
+        const bool samedisplay = wasfloating && binsmain->floatset && binsmain->screen == display;
+        if (samedisplay) return;
         binsmain->floating = true;
-        if (binsmain->floatroom > 0) mainprogram->menuSwitchRoom(ROOM_MIX);   // the room goes to the other display
-        else mainprogram->binsroom = false;
-        k++;
+        const int k = display;
         binsmain->screen = k;
         SDL_Rect rc1;
         SDL_GetDisplayBounds(EWOC_DisplayIndexToID(k), &rc1);
@@ -7037,13 +7173,91 @@ void Program::handle_bintargetmenu() {
 
         SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
     }
+}
 
-    if (mainprogram->menuchosen) {
-        mainprogram->menuchosen = false;
-        mainprogram->menuactivation = 0;
-        mainprogram->menuresults.clear();
-        mainprogram->recundo = true;
+void Program::close_outputs_on_display(int disp) {
+    // an output window (mix target / beamer) on a display that became the primary or the secondary screen goes away
+    for (int i = (int)this->outputentries.size() - 1; i >= 0; i--) {
+        OutputEntry *entry = this->outputentries[i];
+        if (entry->screen != disp) continue;
+        SDL_GL_MakeCurrent(entry->win->win, NULL);
+        glFinish();
+        SDL_GL_DestroyContext(entry->win->glc);
+        SDL_HideWindow(entry->win->win);
+        SDL_Delay(10);
+        this->outputentries.erase(this->outputentries.begin() + i);
+        this->add_to_winpool(entry->win->win, entry->win->w, entry->win->h);
+        this->mixwindows.erase(std::remove(this->mixwindows.begin(), this->mixwindows.end(), entry->win), this->mixwindows.end());
+        delete entry->win;
+        SDL_GL_MakeCurrent(this->mainwindow, glc);
     }
+}
+
+void Program::apply_screen_layout() {
+    // The screens or their rooms changed (menus, preferences at startup): the windows follow.  The main window is on the
+    // display of the screen whose room is the main window's room (the mix room can only be there); when there is a secondary
+    // screen the floating window is on the display of the other one, and otherwise it is closed.  Main thread.
+    this->layoutdirty = false;
+    const int prim = this->primary_index();
+    const int sec = this->secondary_index();
+    const bool first = !this->screenprefsapplied;
+    this->screenprefsapplied = true;
+
+    if (sec < 0) {
+        // one screen: the main window only
+        if (binsmain->floating) {
+            this->sync_screen_rooms();   // (the room of the floating window is the one to come back to)
+            binsmain->floating = false;
+        }
+        this->mainscreen = 0;
+    }
+    else {
+        if (!binsmain->floating || first) {
+            // a secondary screen was chosen (or is restored): the primary room is the main window's, the secondary room the
+            // one it had when it was last used; they can't be the same
+            int r0 = first ? this->screenroom[0] : this->main_room();
+            int r1 = this->screenroom[1];
+            if (!this->room_available(r0)) r0 = ROOM_MIX;
+            if (!this->room_available(r1)) r1 = ROOM_BINS;
+            if (r1 == r0) r1 = (r0 == ROOM_BINS) ? ROOM_MIX : ROOM_BINS;
+            this->mainscreen = 0;
+            this->place_rooms(r0, r1);
+        }
+        this->open_float_window(this->mainscreen == 0 ? sec : prim);
+    }
+
+    // the main window to the display of its screen
+    const int maindisp = (sec >= 0 && this->mainscreen == 1) ? sec : prim;
+    const SDL_DisplayID target = EWOC_DisplayIndexToID(maindisp);
+    if (SDL_GetDisplayForWindow(this->mainwindow) != target) {
+        SDL_Rect rc = {0, 0, 0, 0};
+#ifdef MACOS
+        SDL_GetDisplayBounds(target, &rc);
+        SDL_SetWindowFullscreen(this->mainwindow, false);
+        SDL_SyncWindow(this->mainwindow);
+        SDL_SetWindowPosition(this->mainwindow, rc.x, rc.y);
+        SDL_SetWindowSize(this->mainwindow, rc.w, rc.h);
+        SDL_SetWindowFullscreen(this->mainwindow, true);
+        SDL_SyncWindow(this->mainwindow);
+#else
+        SDL_GetDisplayUsableBounds(target, &rc);
+        SDL_SetWindowPosition(this->mainwindow, rc.x, rc.y);
+        SDL_SetWindowSize(this->mainwindow, rc.w, rc.h - 1);
+        SDL_SyncWindow(this->mainwindow);
+#endif
+    }
+
+    // output windows on displays that are screens now
+    this->close_outputs_on_display(prim);
+    if (sec >= 0) this->close_outputs_on_display(sec);
+    this->gotscreenmenus = false;
+    this->gotoutluts = false;
+
+    // the dialogs open on the display of the main window
+    this->place_on_main_display(this->prefwindow);
+    this->place_on_main_display(this->config_midipresetswindow);
+    this->place_on_main_display(this->requesterwindow);
+    SDL_GL_MakeCurrent(this->mainwindow, glc);
 }
 
 void Program::handle_wipemenu() {
@@ -7735,8 +7949,8 @@ void Program::handle_laymenu1(int forceopt) {
             // chosen output screen already used? re-use window
 			if (!this->nomixtargets)
 			{
-				int currdisp = EWOC_DisplayIDToIndex(SDL_GetDisplayForWindow(this->mainwindow));
-				int disp = this->menuresults[0] + (this->menuresults[0] >= currdisp);
+				int disp = this->external_display(this->menuresults[0]);
+				if (disp < 0) disp = this->menuresults[0] + 1;   // (menu out of date)
 				bool switched = false;
 				for (int i = 0; i < takenentries.size(); i++) {
 					if (takenentries[i]->screen == disp) {
@@ -8118,6 +8332,7 @@ void Program::handle_clipmenu() {
 void Program::handle_mainmenu() {
     this->create_auinmenu();
     this->create_outlutmenu();
+    this->create_screenmenus();
 	int k = -1;
 	// Draw and Program::handle mainmenu
 	k = this->handle_menu(this->mainmenu);
@@ -8245,7 +8460,10 @@ void Program::handle_mainmenu() {
         this->handle_outlutmenu(this->menuresults.size() > 0 ? this->menuresults[0] : -1,
                                 this->menuresults.size() > 1 ? this->menuresults[1] : -1);
     }
-    else if (k == 11) {
+    else if (k == 11 || k == 12) {
+        this->handle_screenmenu(k - 11, this->menuresults.size() > 0 ? this->menuresults[0] : -1);
+    }
+    else if (k == 13) {
         this->quitting = "quitted";
     }
 
@@ -8583,6 +8801,7 @@ void Program::handle_filemenu() {
 void Program::handle_editmenu() {
     this->create_auinmenu();
     this->create_outlutmenu();
+    this->create_screenmenus();
     int k = -1;
     // Draw and Program::handle editmenu
     k = mainprogram->handle_menu(mainprogram->editmenu);
@@ -8663,6 +8882,9 @@ void Program::handle_editmenu() {
         this->handle_outlutmenu(this->menuresults.size() > 0 ? this->menuresults[0] : -1,
                                 this->menuresults.size() > 1 ? this->menuresults[1] : -1);
     }
+    else if (k == 5 || k == 6) {
+        this->handle_screenmenu(k - 5, this->menuresults.size() > 0 ? this->menuresults[0] : -1);
+    }
 
     if (mainprogram->menuchosen) {
         mainprogram->menuchosen = false;
@@ -8672,79 +8894,126 @@ void Program::handle_editmenu() {
     }
 }
 
-void Program::handle_roommenu()
-{
-	std::vector<std::string> rooms;
-	this->roommenuoptions.clear();
-	if (!this->mixroom)
-	{
-		rooms.push_back("Mix room");
-		this->roommenuoptions.push_back(ROOM_MIX);
-	}
-	if (!this->binsroom)
-	{
-		rooms.push_back("Bins room");
-		this->roommenuoptions.push_back(ROOM_BINS);
-	}
-	if (mainstyleroom->reconetInstalled && !this->styleroom) {
-		rooms.push_back("Style room");
-		this->roommenuoptions.push_back(ROOM_STYLE);
-	}
-	if (mainvideogenroom->anyBackendInstalled() && !this->genroom) {
-		rooms.push_back("Gen room");
-		this->roommenuoptions.push_back(ROOM_GEN);
-	}
-	if (mainsegmentationroom->samInstalled && !this->segmentationroom) {
-		rooms.push_back("Segment room");
-		this->roommenuoptions.push_back(ROOM_SEGMENT);
-	}
-	mainprogram->make_menu("roommenu", mainprogram->roommenu, rooms);
+// the rooms of the two screens: a room number is a ROOMMENU_OPTION; the main window shows the room of the flags
+// mixroom/binsroom/..., the floating window the one of binsmain->floatroom (0 bins, 1 gen, 2 style, 3 segment)
 
-	int k = -1;
-	// Draw and Program::handle editmenu
-	k = mainprogram->handle_menu(mainprogram->roommenu);
-	if (k > -1)
+static void refresh_clip_thumbs();
+
+int Program::main_room() {
+    if (this->binsroom) return ROOM_BINS;
+    if (this->styleroom) return ROOM_STYLE;
+    if (this->genroom) return ROOM_GEN;
+    if (this->segmentationroom) return ROOM_SEGMENT;
+    return ROOM_MIX;
+}
+
+int Program::float_room() {
+    static const int floatrooms[4] = {ROOM_BINS, ROOM_GEN, ROOM_STYLE, ROOM_SEGMENT};
+    return floatrooms[std::min(std::max(binsmain->floatroom, 0), 3)];
+}
+
+int Program::room_on_screen(int slot) {
+    // the room that is on a screen now (the wormgates change it too); the secondary screen has none without a secondary
+    if (slot == 1 && !this->has_secondary()) return this->screenroom[1];
+    if (slot == this->mainscreen || !this->has_secondary()) return this->main_room();
+    return this->float_room();
+}
+
+void Program::sync_screen_rooms() {
+    // what the rooms are now, for the preferences and for swapping
+    this->screenroom[this->mainscreen] = this->main_room();
+    if (this->has_secondary() && binsmain->floating) this->screenroom[1 - this->mainscreen] = this->float_room();
+}
+
+bool Program::room_available(int room) {
+    switch (room) {
+        case ROOM_MIX: case ROOM_BINS: return true;
+        case ROOM_STYLE: return mainstyleroom->reconetInstalled;
+        case ROOM_GEN: return mainvideogenroom->anyBackendInstalled();
+        case ROOM_SEGMENT: return mainsegmentationroom->samInstalled;
+    }
+    return false;
+}
+
+void Program::set_screen_room(int slot, int room) {
+    // a room is chosen for a screen: the room that is on the other screen takes the place of the one this screen had (swap)
+    if (slot < 0 || slot > 1 || !this->room_available(room)) return;
+    if (!this->has_secondary()) {
+        if (slot != 0) return;
+        this->menuSwitchRoom((ROOMMENU_OPTION)room);
+        this->mainscreen = 0;
+        this->screenroom[0] = room;
+        return;
+    }
+    this->sync_screen_rooms();
+    int rooms[2] = {this->screenroom[0], this->screenroom[1]};
+    if (rooms[1 - slot] == room) rooms[1 - slot] = rooms[slot];
+    rooms[slot] = room;
+    this->place_rooms(rooms[0], rooms[1]);
+    if (room == ROOM_BINS) refresh_clip_thumbs();
+}
+
+void Program::place_rooms(int r0, int r1) {
+    // the rooms of the primary and the secondary screen (with a secondary screen): the main window and the floating window
+    // show them.  The mix room can only be in the main window; without it, the main window stays on its screen.
+    int rooms[2] = {r0, r1};
+    this->screenroom[0] = r0;
+    this->screenroom[1] = r1;
+    if (rooms[0] == ROOM_MIX) this->mainscreen = 0;
+    else if (rooms[1] == ROOM_MIX) this->mainscreen = 1;
+    this->menuSwitchRoom((ROOMMENU_OPTION)rooms[this->mainscreen]);
+    this->set_float_room(rooms[1 - this->mainscreen]);
+    this->layoutdirty = true;
+}
+
+void Program::set_float_room(int room) {
+    // the room of the floating window
+    int fr = room == ROOM_GEN ? 1 : room == ROOM_STYLE ? 2 : room == ROOM_SEGMENT ? 3 : 0;
+    if (binsmain->floatroom == fr) return;
+    binsmain->floatroom = fr;
+}
+
+static void refresh_clip_thumbs() {
+    // as when the bins room is entered through a wormgate: the layers with several clips get a fresh thumbnail
+    for (int i = 0; i < 4; i++) {
+        for (Layer *lay: mainmix->layers[i]) {
+            if (lay->clips->size() > 1) {
+                lay->compswitched = true;
+                GLuint tex = copy_tex(lay->node->vidbox->tex, 192, 108);
+                save_thumb(lay->currcliptexpath, tex);
+            }
+        }
+    }
+}
+
+void Program::handle_roommenu_slot(int slot)
+{
+	Menu *menu = slot == 0 ? this->roommenu : this->room2menu;
+	std::vector<std::string> rooms;
+	std::vector<ROOMMENU_OPTION> options;
+	const int current = this->room_on_screen(slot);
+	static const char *names[5] = {"Mix room", "Bins room", "Style room", "Gen room", "Segment room"};
+	for (int r = ROOM_MIX; r <= ROOM_SEGMENT; r++) {
+		if (r == current || !this->room_available(r)) continue;
+		rooms.push_back(names[r]);
+		options.push_back((ROOMMENU_OPTION)r);
+	}
+	if (slot == 0) this->roommenuoptions = options;
+	else this->room2menuoptions = options;
+	mainprogram->make_menu(slot == 0 ? "roommenu" : "room2menu", menu, rooms);
+
+	int k = mainprogram->handle_menu(menu);
+	if (k > -1 && k < (int)options.size())
 	{
-		if (this->roommenuoptions[k] == ROOM_MIX)
-		{
-			mainprogram->mixroom = true;
-			mainprogram->binsroom = false;
-			mainprogram->styleroom = false;
-			mainprogram->genroom = false;
-			mainprogram->segmentationroom = false;
-		}
-		else if (this->roommenuoptions[k] == ROOM_BINS)
-		{
-			mainprogram->mixroom = false;
-			mainprogram->binsroom = true;
-			mainprogram->styleroom = false;
-			mainprogram->genroom = false;
-			mainprogram->segmentationroom = false;
-		}
-		else if (this->roommenuoptions[k] == ROOM_STYLE)
-		{
-			mainprogram->mixroom = false;
-			mainprogram->binsroom = false;
-			mainprogram->styleroom = true;
-			mainprogram->genroom = false;
-			mainprogram->segmentationroom = false;
-		}
-		else if (this->roommenuoptions[k] == ROOM_GEN)
-		{
-			mainprogram->mixroom = false;
-			mainprogram->binsroom = false;
-			mainprogram->styleroom = false;
-			mainprogram->genroom = true;
-			mainprogram->segmentationroom = false;
-		}
-		else if (this->roommenuoptions[k] == ROOM_SEGMENT)
-		{
-			mainprogram->mixroom = false;
-			mainprogram->binsroom = false;
-			mainprogram->styleroom = false;
-			mainprogram->genroom = false;
-			mainprogram->segmentationroom = true;
-		}
+		// (diagnostics: which menu was chosen from, and where the rooms are, for the room menus of the floating window)
+		printf("[room menu] slot %d, entry %d = room %d; before: main window on screen %d, rooms primary %d secondary %d\n",
+		       slot, k, (int)options[k], this->mainscreen, this->room_on_screen(0), this->room_on_screen(1));
+		fflush(stdout);
+		this->set_screen_room(slot, options[k]);
+		printf("[room menu] after: main window on screen %d, rooms primary %d secondary %d\n",
+		       this->mainscreen, this->screenroom[0], this->screenroom[1]);
+		fflush(stdout);
+		if (this->has_secondary()) this->prefs->save();
 
 		if (mainprogram->menuchosen) {
 			mainprogram->menuchosen = false;
@@ -8753,6 +9022,17 @@ void Program::handle_roommenu()
 			mainprogram->recundo = true;
 		}
 	}
+}
+
+void Program::handle_roommenu()
+{
+	this->handle_roommenu_slot(0);
+}
+
+void Program::handle_room2menu()
+{
+	if (this->has_secondary()) this->handle_roommenu_slot(1);
+	else this->room2menu->state = 0;
 }
 
 void open_url_in_browser(const std::string& url) {
@@ -8976,14 +9256,8 @@ void Program::menuSetBeatmatchDevice(int index) {
 }
 
 bool Program::menuCanSwitchToRoom(ROOMMENU_OPTION room) {
-    switch (room) {
-        case ROOM_MIX: return !this->mixroom;
-        case ROOM_BINS: return !this->binsroom;
-        case ROOM_STYLE: return mainstyleroom->reconetInstalled && !this->styleroom;
-        case ROOM_GEN: return mainvideogenroom->anyBackendInstalled() && !this->genroom;
-        case ROOM_SEGMENT: return mainsegmentationroom->samInstalled && !this->segmentationroom;
-    }
-    return false;
+    // (the primary screen's room: the other screen's room can be taken as well, they swap)
+    return this->room_available(room) && room != this->room_on_screen(0);
 }
 
 void Program::menuSwitchRoom(ROOMMENU_OPTION room) {
@@ -9087,7 +9361,16 @@ namespace EWOCMenuActions {
     std::string currentAudioDevice() { return mainprogram->audevice; }
     void setBeatmatchDevice(int index) { mainprogram->menuSetBeatmatchDevice(index); }
     bool canSwitchToRoom(int room) { return mainprogram->menuCanSwitchToRoom((ROOMMENU_OPTION)room); }
-    void switchRoom(int room) { mainprogram->menuSwitchRoom((ROOMMENU_OPTION)room); }
+    void switchRoom(int room) { mainprogram->set_screen_room(0, room); if (mainprogram->has_secondary()) mainprogram->prefs->save(); }
+    bool canSwitchToRoom2(int room) { return mainprogram->has_secondary() && mainprogram->room_available(room) && room != mainprogram->room_on_screen(1); }
+    void switchRoom2(int room) { mainprogram->set_screen_room(1, room); mainprogram->prefs->save(); }
+    bool hasSecondaryScreen() { return mainprogram->has_secondary(); }
+    std::vector<std::string> screenNames(int which, int &current) {
+        std::vector<std::string> names;
+        current = mainprogram->screen_menu_entries(which, names);
+        return names;
+    }
+    void setScreen(int which, int index) { mainprogram->handle_screenmenu(which, index); }
     void documentation() { mainprogram->menuDocumentation(); }
     void bugReport() { mainprogram->menuBugReport(); }
     int layerCount(int deck) { return mainprogram->menuLayerCount(deck); }
@@ -13165,6 +13448,22 @@ void Preferences::load() {
             safegetline(rfile, lutname);
             if (!device.empty() && !lutname.empty()) mainprogram->outputluts[device] = lutname;
         }
+        else if (istring == "PRIMARYSCREEN") {
+            safegetline(rfile, istring);
+            mainprogram->primaryscreen = istring;
+        }
+        else if (istring == "SECONDARYSCREEN") {
+            safegetline(rfile, istring);
+            mainprogram->secondaryscreen = istring;
+        }
+        else if (istring == "PRIMARYROOM") {
+            safegetline(rfile, istring);
+            mainprogram->screenroom[0] = std::atoi(istring.c_str());
+        }
+        else if (istring == "SECONDARYROOM") {
+            safegetline(rfile, istring);
+            mainprogram->screenroom[1] = std::atoi(istring.c_str());
+        }
         else if (istring == "EXPOSURE") {
             safegetline(rfile, istring);
             projmap_set_exposure(std::stof(istring));
@@ -13309,6 +13608,11 @@ void Preferences::save() {
         wfile << dl.second;
         wfile << "\n";
     }
+    wfile << "PRIMARYSCREEN\n" << mainprogram->primaryscreen << "\n";
+    wfile << "SECONDARYSCREEN\n" << mainprogram->secondaryscreen << "\n";
+    mainprogram->sync_screen_rooms();
+    wfile << "PRIMARYROOM\n" << std::to_string(mainprogram->screenroom[0]) << "\n";
+    wfile << "SECONDARYROOM\n" << std::to_string(mainprogram->screenroom[1]) << "\n";
     wfile << "EXPOSURE\n";
     wfile << std::to_string(projmap_exposure());
     wfile << "\n";
@@ -14803,9 +15107,6 @@ void Program::define_menus() {
     std::vector<std::string> mixtargets;
     this->make_menu("monitormenu", this->monitormenu, mixtargets);
 
-    std::vector<std::string> bintargets;
-    this->make_menu("bintargetmenu", this->bintargetmenu, bintargets);
-
     std::vector<std::string> livesources;
     this->make_menu("livemenu", this->livemenu, livesources);
 
@@ -15165,6 +15466,10 @@ void Program::define_menus() {
     generic.push_back("Install AI modules");
     generic.push_back("submenu outlutdevmenu");
     generic.push_back("Set output LUT");
+    generic.push_back("submenu primaryscreenmenu");
+    generic.push_back("Set primary screen");
+    generic.push_back("submenu secondaryscreenmenu");
+    generic.push_back("Set secondary screen");
     generic.push_back("Quit");
     this->make_menu("mainmenu", this->mainmenu, generic);
 
@@ -15252,7 +15557,17 @@ void Program::define_menus() {
     edit.push_back("Install AI modules");
     edit.push_back("submenu outlutdevmenu");
     edit.push_back("Set output LUT");
+    edit.push_back("submenu primaryscreenmenu");
+    edit.push_back("Set primary screen");
+    edit.push_back("submenu secondaryscreenmenu");
+    edit.push_back("Set secondary screen");
     this->make_menu("editmenu", this->editmenu, edit);
+
+    // (the room menus are filled each frame by handle_roommenu() / handle_room2menu())
+    std::vector<std::string> roomdummy;
+    roomdummy.push_back("Mix room");
+    this->make_menu("roommenu", this->roommenu, roomdummy);
+    this->make_menu("room2menu", this->room2menu, roomdummy);
 
     std::vector<std::string> help;
     help.push_back("Documentation");
@@ -22682,7 +22997,7 @@ void Program::create_outlutmenu() {
         this->outlutdevnames.clear();
         std::vector<std::string> devices;
         if (this->outlutmenus.size() < (size_t)std::max(numd, 1)) this->outlutmenus.resize(std::max(numd, 1), nullptr);
-        for (int i = 1; i < numd; i++) {
+        for (int i : this->external_displays()) {   // (neither the primary nor the secondary screen)
             std::string dname = this->display_label(i);
             this->outlutdevnames.push_back(dname);
             auto cur = this->outputluts.find(dname);
@@ -22704,6 +23019,82 @@ void Program::create_outlutmenu() {
         this->outlutdevmenu->box->upscrtovtx();
     }
     else this->gotoutluts = false;
+}
+
+int Program::screen_menu_entries(int which, std::vector<std::string> &names) {
+    // the entries of the "Set primary screen" (which 0: all displays) and "Set secondary screen" (which 1: None, and the
+    // displays but the primary one) menus, and the index of the current choice
+    int numd = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&numd);
+    if (ids) SDL_free(ids);
+    const int prim = this->primary_index();
+    const int sec = this->secondary_index();
+    int cur = 0;
+    names.clear();
+    if (which == 0) {
+        for (int i = 0; i < numd; i++) {
+            if (i == prim) cur = (int)names.size();
+            names.push_back(this->display_label(i));
+        }
+    }
+    else {
+        this->secondarymenudisplays.clear();
+        names.push_back("None");
+        this->secondarymenudisplays.push_back(-1);
+        for (int i = 0; i < numd; i++) {
+            if (i == prim) continue;
+            if (i == sec) cur = (int)names.size();
+            names.push_back(this->display_label(i));
+            this->secondarymenudisplays.push_back(i);
+        }
+    }
+    return cur;
+}
+
+void Program::create_screenmenus() {
+    // "Set primary screen" / "Set secondary screen": all the displays (the secondary list without the primary one, and with
+    // None), the current choice marked with a v.  Made when the menu opens.
+    if (this->mainmenu->state > 1 || this->editmenu->state > 1) {
+        if (this->gotscreenmenus) return;
+        this->gotscreenmenus = true;
+        std::vector<std::string> primlist, seclist;
+        for (int which = 0; which < 2; which++) {
+            std::vector<std::string> names;
+            const int cur = this->screen_menu_entries(which, names);
+            for (int i = 0; i < (int)names.size(); i++) {
+                (which == 0 ? primlist : seclist).push_back((i == cur ? "v  " : "   ") + names[i]);
+            }
+        }
+        this->make_menu("primaryscreenmenu", this->primaryscreenmenu, primlist);
+        this->primaryscreenmenu->box->upscrtovtx();
+        this->make_menu("secondaryscreenmenu", this->secondaryscreenmenu, seclist);
+        this->secondaryscreenmenu->box->upscrtovtx();
+    }
+    else this->gotscreenmenus = false;
+}
+
+void Program::handle_screenmenu(int which, int index) {
+    // a display was chosen in the "Set primary screen" / "Set secondary screen" menu: remembered in the preferences
+    int numd = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&numd);
+    if (ids) SDL_free(ids);
+    const int prim = this->primary_index();
+    const int sec = this->secondary_index();
+    if (which == 0) {
+        if (index < 0 || index >= numd || index == prim) return;
+        // (choosing the secondary display as primary swaps the two displays: each room moves with its screen's role)
+        if (index == sec) this->secondaryscreen = this->display_label(prim);
+        this->primaryscreen = this->display_label(index);
+    }
+    else {
+        if (index < 0 || index >= (int)this->secondarymenudisplays.size()) return;
+        const int d = this->secondarymenudisplays[index];
+        if (d == sec) return;
+        this->secondaryscreen = d < 0 ? "" : this->display_label(d);
+    }
+    this->prefs->save();
+    this->gotscreenmenus = false;
+    this->layoutdirty = true;
 }
 
 void Program::handle_outlutmenu(int devindex, int lutindex) {
@@ -22734,6 +23125,50 @@ std::string Program::display_label(int index) {
         }
     }
     return same > 1 ? name + " " + std::to_string(nth) : name;
+}
+
+int Program::primary_index() {
+    int numd = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&numd);
+    if (ids) SDL_free(ids);
+    if (!this->primaryscreen.empty()) {
+        for (int i = 0; i < numd; i++) {
+            if (this->display_label(i) == this->primaryscreen) return i;
+        }
+    }
+    // (the system's primary one; also when the display that was chosen isn't connected now)
+    int sys = EWOC_DisplayIDToIndex(SDL_GetPrimaryDisplay());
+    return sys >= 0 && sys < numd ? sys : 0;
+}
+
+int Program::secondary_index() {
+    if (this->secondaryscreen.empty()) return -1;
+    int numd = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&numd);
+    if (ids) SDL_free(ids);
+    const int prim = this->primary_index();
+    for (int i = 0; i < numd; i++) {
+        if (i != prim && this->display_label(i) == this->secondaryscreen) return i;
+    }
+    return -1;
+}
+
+std::vector<int> Program::external_displays() {
+    int numd = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&numd);
+    if (ids) SDL_free(ids);
+    const int prim = this->primary_index();
+    const int sec = this->secondary_index();
+    std::vector<int> ext;
+    for (int i = 0; i < numd; i++) {
+        if (i != prim && i != sec) ext.push_back(i);
+    }
+    return ext;
+}
+
+int Program::external_display(int menuindex) {
+    std::vector<int> ext = this->external_displays();
+    return menuindex >= 0 && menuindex < (int)ext.size() ? ext[menuindex] : -1;
 }
 
 const lut::Lut *Program::output_lut(int screen) {

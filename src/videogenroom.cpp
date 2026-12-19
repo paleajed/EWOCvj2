@@ -3674,9 +3674,6 @@ void VideoGenRoom::handle() {
         return;
     }
 
-    // monitor target menu: the room on a second display
-    mainprogram->handle_roomfloat(1);
-
    // Process any pending output from ComfyUI (must be done in main thread for OpenGL)
     processPendingOutput(this);
 

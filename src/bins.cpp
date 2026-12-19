@@ -870,15 +870,6 @@ BinsMain::BinsMain() {
     this->binsscrolldown->upvtxtoscr();
     this->binsscrolldown->tooltiptitle = "Scroll bins list down ";
     this->binsscrolldown->tooltip = "Leftclicking scrolls the bins list down ";
-
-    this->floatbox = new Boxx;
-    this->floatbox->vtxcoords->x1 = 0.8f;
-    this->floatbox->vtxcoords->y1 = 0.95f;
-    this->floatbox->vtxcoords->w = 0.15f;
-    this->floatbox->vtxcoords->h = 0.05f;
-    this->floatbox->upvtxtoscr();
-    this->floatbox->tooltiptitle = "Show on / close second monitor ";
-    this->floatbox->tooltip = "Leftclick pops up a menu of monitors to show this room on (the main screen shows the mix screen meanwhile). On the second monitor, leftclick closes that screen again, leaving the main screen as it is. ";
 }
 
 void BinsMain::solve_nameclashes() {
@@ -1006,39 +997,6 @@ void BinsMain::handle(bool draw) {
     for (int i = 0; i < this->bins.size(); i++) {
         this->bins[i]->path = mainprogram->project->binsdir + this->bins[i]->name + ".bin";
     }
-
-    int numd = 0;
-    {
-        SDL_DisplayID* displays = SDL_GetDisplays(&numd);
-        if (displays) SDL_free(displays);
-    }
-    if (numd > 1) {
-        draw_box(this->floatbox, -1);
-        const bool mine = this->floating && this->floatroom == 0;   // (another room may be the floating one)
-        if (mine) render_text("CLOSE", white, this->floatbox->vtxcoords->x1 + 0.02f, this->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
-        else render_text("CHOOSE MONITOR", white, this->floatbox->vtxcoords->x1 + 0.02f, this->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
-        if (this->floatbox->in()) {
-            if (mainprogram->leftmouse || mainprogram->rightmouse) {
-                if (!mine) {
-                    this->floatpending = 0;
-                    std::vector<std::string> bintargets;
-                    for (int i = 1; i < numd; i++) {
-                        bintargets.push_back(mainprogram->display_label(i));
-                    }
-                    mainprogram->make_menu("bintargetmenu", mainprogram->bintargetmenu, bintargets);
-                    mainprogram->bintargetmenu->state = 2;
-                    mainprogram->bintargetmenufloat = binsmain->inbin;
-                    mainprogram->bintargetmenu->menux = mainprogram->mx;
-                    mainprogram->bintargetmenu->menuy = mainprogram->my;
-                }
-                else {
-                    this->floating = false;
-                }
-            }
-        }
-    }
-
-    mainprogram->handle_bintargetmenu();
 
 	if (this->renamingelem) {
 		if (mainprogram->renaming == EDIT_NONE) {
@@ -1585,8 +1543,7 @@ void BinsMain::handle(bool draw) {
 				if (this->menubinel->name != "") full = true;
 			}
 			if (mainprogram->leftmousedown && !full && !this->inputtexes.size() && !mainprogram->intopmenu && mainprogram->renaming == EDIT_NONE && mainprogram->quitting == "" &&
-			    !this->floatbox->in() &&
-			    !(this->inbin && mainprogram->mouse_focus() != this->win)) {   // (nor for a click in the main window: the floating bins' frame sees it too, and a box select in progress turns every click there into a "mouse released over something else" (see the_loop()) - it stays dead) (not on the CHOOSE MONITOR / DOCK box: its click would count as the end of a box select)
+			    mainprogram->mouse_focus() == (this->inbin ? this->win : mainprogram->mainwindow)) {   // (nor for a click in the main window: the floating bins' frame sees it too, and a box select in progress turns every click there into a "mouse released over something else" (see the_loop()) - it stays dead)
 				if (!this->selboxing) {
 					this->selboxing = true;
 					this->selboxx = mainprogram->mx;

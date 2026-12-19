@@ -27,7 +27,7 @@ Style *training* (the RECOnet install) needs an **NVIDIA GPU** on Windows and Li
 
 Realtime rendering of styles is offered with the standard install (no optional AI installs) .  Some styles are supplied with the install.  You can add .onnx style files from other sources by adding them to %LOCALAPPDATA%\EWOCvj2\models\styles (on Windows, i.e. C:\Users\&lt;your name&gt;\AppData\Local\EWOCvj2\models\styles).
 
-When installed you can reach the style room by either selecting the style room from the top "ROOMS" menu (which is hidden until you hit the top screen edge) or by first moving from mix to bins room , and then moving from bins to style room by their respective wormgates (see "Wormgate to other rooms"). 
+When installed you can reach the style room by either selecting the style room from the top "PRIMARY ROOM" menu (which is hidden until you hit the top screen edge) or by first moving from mix to bins room , and then moving from bins to style room by their respective wormgates (see "Wormgate to other rooms"). 
 
 ### 
 
@@ -103,6 +103,6 @@ On the right side of the screen the "BINS" wormgate is shown that can transport 
 
 ### Second monitor
 
-With more than one display connected, the CHOOSE MONITOR box at the top of the style room moves this room to another monitor, leaving the main screen free for the mix room or any other room.  Functionality explained in "Second monitor" on the [Bins room](binsroom.md#second-monitor) page.
+With a secondary screen set (see "Set secondary screen"), the style room can be the room of either screen, chosen with the "PRIMARY ROOM" or "SECONDARY ROOM" menu in the top menu bar.  Functionality explained in "Second monitor" on the [Bins room](binsroom.md#second-monitor) page.
 
 ### 

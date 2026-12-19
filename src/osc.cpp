@@ -2899,10 +2899,7 @@ static void send_list(const std::string &what) {
 	}
 	else if (what == "displays") {
 		// the other displays, in the order of the "Show on display" menus (number 1 is the first)
-		int numd = 0;
-		SDL_DisplayID *ids = SDL_GetDisplays(&numd);
-		if (ids) SDL_free(ids);
-		for (int i = 1; i < numd; i++) {
+		for (int i : mainprogram->external_displays()) {
 			names.push_back(mainprogram->display_label(i));
 		}
 	}

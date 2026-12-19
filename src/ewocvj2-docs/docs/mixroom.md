@@ -511,15 +511,17 @@ First, you can just rightmouse click anywhere on the screen where there are no U
 
 - "Set output LUT": calibrates an output display with a 3D LUT.  A menu pops up with the output displays (the same ones as in "Show on display" of the monitor menus; identical monitors are told apart by adding " 1", " 2", ... to their name).  Choose a display and a submenu pops up with "None" and all available LUTs (see "LUT effect" in "Effects box"), the current one marked with a "v".  The chosen LUT is applied to everything shown on the output windows on that display, at full strength: the LUT is supposed to be made for that display, so there is no intensity setting.  The settings are kept per display in the preferences and so stay over program runs.  They are not part of the project.  The same entry is in the "CONFIGURE" menu below.
 
+- "Set primary screen" and "Set secondary screen": choose the display the program runs on and an optional second display with a room of its own, see "Second monitor" in the Bins room.  The displays that are neither of those are the external displays used for output.  The same entries are in the "CONFIGURE" menu below.
+
 - "Quit": quits the program. A requester will pop up that allows just quitting, quitting after saving the current project at the current timepoint, or cancelling the quit operation.
 
 Second way to enter the main menu is by moving the mouse to the upper screen border.  A menubar will appear:
 
 - "FILE": allows project operations, loading deck and mi files and loading content in specific layers/layer queues.
 
-- "CONFIGURE": allows preference operations, setting the beatmatch device and setting the output LUTs of the output displays.
+- "CONFIGURE": allows preference operations, setting the beatmatch device, setting the output LUTs of the output displays and choosing the primary and secondary screen.
 
-- "ROOMS": allows switching rooms.
+- "PRIMARY ROOM": allows switching rooms.  With a secondary screen, a "SECONDARY ROOM" menu appears next to it: each screen can show any room, and choosing the room of the other screen swaps the two.
 
 - "HELP": contains a link to the online documentation
 

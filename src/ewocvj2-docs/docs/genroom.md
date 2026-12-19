@@ -190,6 +190,6 @@ On the right side of the screen the "BINS" wormgate is shown that can transport 
 
 ### Second monitor
 
-With more than one display connected, the CHOOSE MONITOR box at the top of the gen room moves this room to another monitor, leaving the main screen free for the mix room or any other room.  The fullscreen preview then runs on that monitor too.  Functionality explained in "Second monitor" on the [Bins room](binsroom.md#second-monitor) page.
+With a secondary screen set (see "Set secondary screen"), the gen room can be the room of either screen, chosen with the "PRIMARY ROOM" or "SECONDARY ROOM" menu in the top menu bar.  The fullscreen preview then runs on the screen the gen room is on.  Functionality explained in "Second monitor" on the [Bins room](binsroom.md#second-monitor) page.
 
 ### 
