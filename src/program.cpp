@@ -11,6 +11,7 @@
 //#include <boost/algorithm/string.hpp>
 
 #include <cstdio>
+#include <numeric>
 #include <ostream>
 #include <istream>
 #include <iostream>
@@ -4882,6 +4883,15 @@ void handle_binwin() {
         mainprogram->bvbuf = mainprogram->binvbuf;
         mainprogram->btbuf = mainprogram->bintbuf;
 
+        {
+            // (under Wayland the fullscreen size arrives some frames after the window is made: follow it)
+            int wi = 0, he = 0;
+            SDL_GetWindowSizeInPixels(binsmain->win, &wi, &he);
+            if (wi > 0 && he > 0 && ((float) wi != binsmain->globw || (float) he != binsmain->globh)) {
+                binsmain->globw = (float) wi;
+                binsmain->globh = (float) he;
+            }
+        }
         glViewport(0, 0, binsmain->globw, binsmain->globh);
         // (lines and triangles are drawn at depth 1.0: with the depth test on - a preview layer's rendering may have left
         // it on in this context - they would only show in some frames)
@@ -7100,6 +7110,16 @@ void Program::place_on_main_display(SDL_Window *win) {
     SDL_SetWindowPosition(win, rc.x + (int)(glob->logicalW / 4), rc.y + (int)(glob->logicalH / 4));
 }
 
+void Program::set_dialog_viewport(SDL_Window *win) {
+    // The dialog windows are made for half the main canvas, but their size in pixels is that only on the display they were
+    // made for: after the main window moved to a display with another scale they have twice or half of it, and a viewport
+    // of half the canvas then fills a corner.  (The boxes are hit-tested as fractions of the window, so they stay right.)
+    int pw = 0, ph = 0;
+    if (win) SDL_GetWindowSizeInPixels(win, &pw, &ph);
+    if (pw > 0 && ph > 0) glViewport(0, 0, pw, ph);
+    else glViewport(0, 0, glob->w / 2.0f, glob->trueH / 2.0f);
+}
+
 void Program::open_float_window(int display) {
     // The window of the screen that does not show the main window: opened (or moved) on a display; the thread
     // handle_binwin() runs its frames.  What it shows is Bins::floatroom.
@@ -7118,6 +7138,9 @@ void Program::open_float_window(int display) {
         int h = rc2.h;
         w = std::min(rc1.w, rc2.w);
         h = std::min(rc1.h, rc2.h);
+        // (Wayland can't position a window: the display is named through a fullscreen window, see place_output_window())
+        const char *drv = SDL_GetCurrentVideoDriver();
+        const bool wayland = drv && strcmp(drv, "wayland") == 0;
         if (!binsmain->floatset) {
             SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
             SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
@@ -7125,9 +7148,16 @@ void Program::open_float_window(int display) {
             binsmain->win = SDL_CreateWindow(PROGRAM_NAME, w, h,
                                              SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
                                              SDL_WINDOW_HIGH_PIXEL_DENSITY);
-            SDL_SetWindowPosition(binsmain->win, rc1.x, rc1.y);
-            SDL_SetWindowSize(binsmain->win, w, h);
-            SDL_SyncWindow(binsmain->win);
+            if (wayland) {
+                place_output_window(binsmain->win, rc1);
+                w = rc1.w;
+                h = rc1.h;
+            }
+            else {
+                SDL_SetWindowPosition(binsmain->win, rc1.x, rc1.y);
+                SDL_SetWindowSize(binsmain->win, w, h);
+                SDL_SyncWindow(binsmain->win);
+            }
             binsmain->glc = SDL_GL_CreateContext(binsmain->win);
             SDL_GL_MakeCurrent(binsmain->win, binsmain->glc);
             int wi, he;
@@ -7138,7 +7168,23 @@ void Program::open_float_window(int display) {
             glUseProgram(mainprogram->ShaderProgram);
 
             // the thread of this window works with a program of its own (made at startup, see the_loop's init)
-            if (mainprogram->floatprogram) glUseProgram(mainprogram->floatprogram);
+            if (mainprogram->floatprogram) {
+                glUseProgram(mainprogram->floatprogram);
+#ifndef USE_GLES
+                // The copy of the shader program has the sampler units of its own uniforms: without them all the samplers
+                // are on unit 0, sampler2D and the buffer samplers together, and every draw fails with
+                // GL_INVALID_OPERATION under Mesa (grey window).  The same units as the main program's (see
+                // Program::handle_batches / the box batch set-up in start.cpp).
+                std::vector<GLint> bs(mainprogram->maxboxtexes);
+                std::iota(bs.begin(), bs.end(), 0);
+                mainprogram->floatcache->setSamplerArray("boxSampler", bs.data(), mainprogram->maxboxtexes);
+                mainprogram->floatcache->setSampler("boxcolSampler", mainprogram->maxtexes - 2);
+                mainprogram->floatcache->setSampler("boxtexSampler", mainprogram->maxtexes - 1);
+                mainprogram->floatcache->setSampler("Sampler0", 0);
+                mainprogram->floatcache->setSampler("endSampler0", 1);
+                mainprogram->floatcache->setSampler("endSampler1", 2);
+#endif
+            }
 
             glGenBuffers(1, &mainprogram->binvbuf);
             glGenBuffers(1, &mainprogram->bintbuf);
@@ -7156,10 +7202,15 @@ void Program::open_float_window(int display) {
         }
         else {
             // the window of an earlier float: to the display chosen now
-            SDL_SetWindowPosition(binsmain->win, rc1.x, rc1.y);
-            SDL_SetWindowSize(binsmain->win, w, h);
-            SDL_ShowWindow(binsmain->win);
-            SDL_SyncWindow(binsmain->win);
+            if (wayland) {
+                place_output_window(binsmain->win, rc1);
+            }
+            else {
+                SDL_SetWindowPosition(binsmain->win, rc1.x, rc1.y);
+                SDL_SetWindowSize(binsmain->win, w, h);
+                SDL_ShowWindow(binsmain->win);
+                SDL_SyncWindow(binsmain->win);
+            }
             int wi, he;
             SDL_GetWindowSizeInPixels(binsmain->win, &wi, &he);
             binsmain->globw = (float) wi;
@@ -7240,10 +7291,22 @@ void Program::apply_screen_layout() {
         SDL_SetWindowFullscreen(this->mainwindow, true);
         SDL_SyncWindow(this->mainwindow);
 #else
-        SDL_GetDisplayUsableBounds(target, &rc);
-        SDL_SetWindowPosition(this->mainwindow, rc.x, rc.y);
-        SDL_SetWindowSize(this->mainwindow, rc.w, rc.h - 1);
-        SDL_SyncWindow(this->mainwindow);
+        const char *drv = SDL_GetCurrentVideoDriver();
+        if (drv && strcmp(drv, "wayland") == 0) {
+            // (Wayland can't position a window: it goes fullscreen on the display, see place_output_window(); the window
+            // size is measured every frame, so the main loop follows)
+            SDL_GetDisplayBounds(target, &rc);
+            this->place_output_window(this->mainwindow, rc);
+            // (the window that was fullscreen on this display until a moment ago - the bins window - may be left in front of
+            // it: the main window is in the window list but not shown until it is activated)
+            SDL_RaiseWindow(this->mainwindow);
+        }
+        else {
+            SDL_GetDisplayUsableBounds(target, &rc);
+            SDL_SetWindowPosition(this->mainwindow, rc.x, rc.y);
+            SDL_SetWindowSize(this->mainwindow, rc.w, rc.h - 1);
+            SDL_SyncWindow(this->mainwindow);
+        }
 #endif
     }
 
@@ -10032,7 +10095,7 @@ void Program::preferences() {
         glDrawBuffer_Back();
 		// trueH, not h: prefwindow is a separate, full-size SDL window, not
 		// shrunk for the webcam margin like mainwindow's own canvas is.
-		glViewport(0, 0, glob->w / 2.0f, glob->trueH / 2.0f);
+		mainprogram->set_dialog_viewport(mainprogram->prefwindow);
 		glEnable(GL_BLEND);
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 		SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -11538,7 +11601,7 @@ bool Program::config_midipresets_init() {
         glDrawBuffer_Back();
         // trueH, not h: config_midipresetswindow is a separate, full-size SDL
         // window, not shrunk for the webcam margin like mainwindow's own canvas is.
-        glViewport(0, 0, glob->w / 2.0f, glob->trueH / 2.0f);
+        mainprogram->set_dialog_viewport(mainprogram->config_midipresetswindow);
 		glEnable(GL_BLEND);
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 		SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -14612,12 +14675,40 @@ void Program::swap_main_window() {
 }
 
 void Program::place_output_window(SDL_Window *win, const SDL_Rect &display) {
-    // a maximized or fullscreen window does not move to another display: back to a plain one first
-    SDL_SetWindowFullscreen(win, false);
-    SDL_RestoreWindow(win);
-    SDL_SetWindowPosition(win, display.x, display.y);
-    SDL_ShowWindow(win);   // (a window taken from the pool was hidden when it was put there)
-    SDL_SetWindowSize(win, display.w, display.h);
+    const char *drv = SDL_GetCurrentVideoDriver();
+    const bool wayland = drv && strcmp(drv, "wayland") == 0;
+    if (wayland && (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN)) {
+        // (under Wayland a fullscreen window moves to another display by itself, when the display of its fullscreen mode
+        // changes: leaving fullscreen first and coming back made the compositor drop it behind the other windows)
+        SDL_ShowWindow(win);
+    }
+    else {
+        // a maximized or fullscreen window does not move to another display: back to a plain one first
+        SDL_SetWindowFullscreen(win, false);
+        SDL_RestoreWindow(win);
+        SDL_SetWindowPosition(win, display.x, display.y);
+        SDL_ShowWindow(win);   // (a window taken from the pool was hidden when it was put there)
+        SDL_SetWindowSize(win, display.w, display.h);
+    }
+    // under Wayland a window can't be positioned, so the display it goes fullscreen on has to be named: the display
+    // of the fullscreen mode (a desktop mode, so no video mode change) decides it. Found by the display's position.
+    SDL_DisplayID target = 0;
+    int numd = 0;
+    if (SDL_DisplayID *ids = SDL_GetDisplays(&numd)) {
+        for (int i = 0; i < numd; i++) {
+            SDL_Rect r;
+            if (SDL_GetDisplayBounds(ids[i], &r) && r.x == display.x && r.y == display.y && r.w == display.w &&
+                r.h == display.h) {
+                target = ids[i];
+                break;
+            }
+        }
+        SDL_free(ids);
+    }
+    if (target) {
+        const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(target);
+        if (dm) SDL_SetWindowFullscreenMode(win, dm);
+    }
     SDL_SetWindowFullscreen(win, true);
     SDL_SyncWindow(win);
     printf("Output window: wanted the display at %d,%d (%dx%d), it is on the one with number %d\n", display.x,

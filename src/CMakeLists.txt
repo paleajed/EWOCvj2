@@ -591,6 +591,19 @@ if (UNIX AND NOT APPLE)
     else()
         message(WARNING "libcurl not found - ComfyUI integration will not be available")
     endif()
+
+    # Example 3D LUTs for the LUT effect (src/LUT/*.cube, see LUT.h).  The user LUT folder on Linux is ~/.ewocvj2/LUT
+    # (lut::user_dir()), which the effect's file browser lists too, so a plain build (no AppImage, no install into
+    # /usr/share) has the example LUTs.  Same always-run target as the Windows one, so that a new .cube file is deployed
+    # by the next build even when the exe itself doesn't need to be relinked.
+    add_custom_target(DeployLUT ALL
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/LUT"
+            "$ENV{HOME}/.ewocvj2/LUT"
+        COMMENT "Deploying example LUTs into ~/.ewocvj2/LUT"
+    )
+    # (an IDE run configuration builds only the EWOCvj2 target, not "all": make that target pull this one in)
+    add_dependencies(EWOCvj2 DeployLUT)
 endif (UNIX AND NOT APPLE)
 
 # ONNX Runtime for AI Style Transfer

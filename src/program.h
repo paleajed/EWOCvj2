@@ -1896,6 +1896,7 @@ class Program {
         void place_rooms(int r0, int r1);   // the rooms of the primary and the secondary screen
         void open_float_window(int display);   // the floating window (the screen without the main window) on a display
         void close_outputs_on_display(int disp);
+        void set_dialog_viewport(SDL_Window *win);   // the viewport of a dialog window: all of its pixels
         void place_on_main_display(SDL_Window *win);   // a dialog window in the middle of the main window's display
         void handle_roommenu_slot(int slot);
         void handle_room2menu();

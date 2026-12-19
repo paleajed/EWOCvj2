@@ -3697,6 +3697,7 @@ std::vector<float> render_text(const std::string& stext, const char* ctext, floa
         }
 #endif
 
+
         // Render pass
         for (auto cp : codepoints) {
             FT_Face use_face = face;
@@ -3709,7 +3710,14 @@ std::vector<float> render_text(const std::string& stext, const char* ctext, floa
                 continue;
             FT_GlyphSlot g = use_face->glyph;
             FT_Render_Glyph(g, FT_RENDER_MODE_NORMAL);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, x, -g->bitmap_top + 60 * glob->h / 2400.0f + (8 * glob->dpiscale * (smflag > 0)), g->bitmap.width, g->bitmap.rows, GL_RED, GL_UNSIGNED_BYTE, g->bitmap.buffer);
+#ifdef MACOS
+            const float smoffset = 8 * glob->dpiscale * (smflag > 0);
+#else
+            // (the baseline has to follow the size of the text, which follows the canvas: 8 * dpiscale is 16 on the 2x
+            // display this was tuned on, but 8 on a 4K display at scale 1, which cut the top off tall characters)
+            const float smoffset = 16.0f * glob->h / 2400.0f * (smflag > 0);
+#endif
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x, -g->bitmap_top + 60 * glob->h / 2400.0f + smoffset, g->bitmap.width, g->bitmap.rows, GL_RED, GL_UNSIGNED_BYTE, g->bitmap.buffer);
             x += (g->advance.x/64.0f);
         }
 
@@ -8240,11 +8248,27 @@ void the_loop() {
         SDL_GetWindowSizeInPixels(mainprogram->prefwindow, &wi, &he);
         smw = (float) wi;
         smh = (float) he;
+#ifndef MACOS
+        // (the size of these windows is half of the main canvas by construction, on the display they are meant for: a
+        // hidden window that was just made can report the scale of another display under Wayland, and the text of the
+        // dialogs is made for smw/smh while it is drawn on a viewport of half the main canvas)
+        smw = std::floor(glob->w / 2.0f);
+        smh = std::floor(glob->trueH / 2.0f);
+#endif
 
         for (auto gs : mainprogram->guitextmap) {
             delete gs.second;
         }
         mainprogram->guitextmap.clear();
+        // (the text of the dialogs was made for the old smw/smh)
+        for (auto gs : mainprogram->prguitextmap) {
+            delete gs.second;
+        }
+        mainprogram->prguitextmap.clear();
+        for (auto gs : mainprogram->tmguitextmap) {
+            delete gs.second;
+        }
+        mainprogram->tmguitextmap.clear();
     }
 
     for (int i = 0; i < mainprogram->menulist.size(); i++) {
@@ -11219,7 +11243,7 @@ void the_loop() {
         glDrawBuffer_Back();
         // trueH, not h: requesterwindow is a separate, full-size SDL window,
         // not shrunk for the webcam margin like mainwindow's own canvas is.
-        glViewport(0, 0, glob->w / 2.0f, glob->trueH / 2.0f);
+        mainprogram->set_dialog_viewport(mainprogram->requesterwindow);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -11247,7 +11271,7 @@ void the_loop() {
         glDrawBuffer_Back();
 		// trueH, not h: requesterwindow is a separate, full-size SDL window,
 		// not shrunk for the webcam margin like mainwindow's own canvas is.
-		glViewport(0, 0, glob->w / 2.0f, glob->trueH / 2.0f);
+		mainprogram->set_dialog_viewport(mainprogram->requesterwindow);
 		glEnable(GL_BLEND);
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 		SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -15557,15 +15581,24 @@ int main(int argc, char* argv[]) {
                 // requesterwindow, config_midipresetswindow etc. are separate,
                 // full-size SDL windows, so the offset must not apply to
                 // motion events targeting them.
-                mainprogram->mx = (int)(e.motion.x * glob->dpiscale);
+                // (the floating window can be on a display with another scale than the main window: its events are
+                // in its own points, and its boxes are made for its own pixels)
+                float motionscale = glob->dpiscale;
+                if (binsmain->win && e.motion.windowID == SDL_GetWindowID(binsmain->win)) {
+                    int lw = 0, lh = 0, pw = 0, ph = 0;
+                    SDL_GetWindowSize(binsmain->win, &lw, &lh);
+                    SDL_GetWindowSizeInPixels(binsmain->win, &pw, &ph);
+                    if (lw > 0 && pw > 0) motionscale = (float) pw / (float) lw;
+                }
+                mainprogram->mx = (int)(e.motion.x * motionscale);
 #ifdef MACOS
                 if (e.motion.windowID == SDL_GetWindowID(mainprogram->mainwindow)) {
                     mainprogram->my = (int)(e.motion.y * glob->dpiscale) - (int)(MARGIN_TOP_WEBCAM_POINTS * glob->dpiscale);
                 } else {
-                    mainprogram->my = (int)(e.motion.y * glob->dpiscale);
+                    mainprogram->my = (int)(e.motion.y * motionscale);
                 }
 #else
-                mainprogram->my = (int)(e.motion.y * glob->dpiscale);
+                mainprogram->my = (int)(e.motion.y * motionscale);
 #endif
                 if (e.motion.windowID == SDL_GetWindowID(mainprogram->mainwindow)) {
                     // position and smoothed direction for mouse_exited_mainwindow_top()
@@ -16556,7 +16589,7 @@ int main(int argc, char* argv[]) {
                         SDL_GL_MakeCurrent(mainprogram->requesterwindow, glc);
                         glBindFramebuffer(GL_FRAMEBUFFER, 0);
                         glDrawBuffer_Back();
-                        glViewport(0, 0, glob->w / 2.0f, glob->trueH / 2.0f);
+                        mainprogram->set_dialog_viewport(mainprogram->requesterwindow);
                         glEnable(GL_BLEND);
                         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 

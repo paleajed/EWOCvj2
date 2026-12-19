@@ -1311,10 +1311,9 @@ bool open_out_window(Out *o, int disp) {
         mwin->win = mainprogram->create_output_window([&]() { return SDL_CreateWindowWithProperties(pr); });
         SDL_DestroyProperties(pr);
     }
-    SDL_SetWindowPosition(mwin->win, rc1.x, rc1.y);
-    SDL_ShowWindow(mwin->win);   // (a window taken from the pool was hidden when it was put there)
-    SDL_SetWindowSize(mwin->win, rc1.w, rc1.h);
-    SDL_SetWindowFullscreen(mwin->win, true);   // (borderless fullscreen on this display: above the taskbar)
+    // (borderless fullscreen on this display: above the taskbar; also names the display under Wayland, which can't
+    // position windows)
+    mainprogram->place_output_window(mwin->win, rc1);
     maskmap_hide_pointer(mwin->win, true);
     mainprogram->mixwindows.push_back(mwin);
     mwin->glc = SDL_GL_CreateContext(mwin->win);
