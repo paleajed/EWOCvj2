@@ -2903,8 +2903,7 @@ static void send_list(const std::string &what) {
 		SDL_DisplayID *ids = SDL_GetDisplays(&numd);
 		if (ids) SDL_free(ids);
 		for (int i = 1; i < numd; i++) {
-			const char *dname = SDL_GetDisplayName(EWOC_DisplayIndexToID(i));
-			names.push_back(dname ? dname : "");
+			names.push_back(mainprogram->display_label(i));
 		}
 	}
 	else if (what == "bins") {

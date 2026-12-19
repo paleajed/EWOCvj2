@@ -132,6 +132,7 @@ struct ScopedClearLdLibraryPath {
 #include <libavutil/channel_layout.h>
 
 #include "AIStyleTransfer.h"
+#include "LUT.h"
 
 // my own header
 #include "program.h"
@@ -2174,6 +2175,50 @@ void Program::handle_wormgate(int room) {
     // draw and handle wormgates
     // wormgates allow switching between rooms
     // you can also drag content through them by dragging up to the screen edge
+	// the room on the other display can't be entered here as well: no wormgates to it (floatroom: 0 = bins, 1 = gen,
+    // 2 = style, 3 = segment)
+    // (called from the floating window's own frame too, for the room on the other display: its gates switch that window
+    // between the bins and the rooms, instead of switching the main window)
+    const bool inthread = binsmain->inbin;
+    // which way the pointer moves (a drag only goes through a gate on its way out, not when it comes back in)
+    static int lastmx[2] = { -1, -1 };
+    int pointerdx = 0;
+    {
+        int &lm = lastmx[inthread ? 1 : 0];
+        if (lm >= 0 && lm < 90000 && mainprogram->mx >= 0 && mainprogram->mx < 90000) pointerdx = mainprogram->mx - lm;
+        lm = mainprogram->mx;
+    }
+    const bool fl = binsmain->floating;
+    if (!inthread && fl && binsmain->floatroom == 0) return;     // every other room's only gate leads to the bins
+    // (no gates to what the other window shows)
+    const bool showstyle = inthread ? !mainprogram->styleroom : !(fl && binsmain->floatroom == 2);
+    const bool showgen = inthread ? !mainprogram->genroom : !(fl && binsmain->floatroom == 1);
+    const bool showseg = inthread ? !mainprogram->segmentationroom : !(fl && binsmain->floatroom == 3);
+    const bool showbins = !(inthread && mainprogram->binsroom);
+    if (inthread && room != 1 && !showbins) return;
+
+    // switches the floating window to what a gate leads to
+    auto floatswitch = [&](Boxx *gate) {
+        if (room == 1) {
+            if (gate == mainprogram->wormgate3->box) binsmain->floatroom = 2;
+            else if (gate == mainprogram->wormgate4->box) binsmain->floatroom = 1;
+            else if (gate == mainprogram->wormgate5->box) binsmain->floatroom = 3;
+        }
+        else {
+            binsmain->floatroom = 0;
+            for (int i = 0; i < 4; i++) {
+                for (Layer *lay: mainmix->layers[i]) {
+                    if (lay->clips->size() > 1) {
+                        lay->compswitched = true;
+                        GLuint tex = copy_tex(lay->node->vidbox->tex, 192, 108);
+                        save_thumb(lay->currcliptexpath, tex);
+                    }
+                }
+            }
+        }
+        mainprogram->recundo = false;
+    };
+
 	std::vector<Button*> buttons;
     if (room == 0) {
         buttons.push_back(mainprogram->wormgate1);
@@ -2183,14 +2228,14 @@ void Program::handle_wormgate(int room) {
         mainprogram->wormgate2->box->upvtxtoscr();
     }
     else if (room == 1) {
-        buttons.push_back(mainprogram->wormgate2);
-        if (mainstyleroom->reconetInstalled) {
+        if (!inthread) buttons.push_back(mainprogram->wormgate2);   // (the mix room is on the main window)
+        if (mainstyleroom->reconetInstalled && showstyle) {
             buttons.push_back(mainprogram->wormgate3);
         }
-        if (mainvideogenroom->anyBackendInstalled()) {
+        if (mainvideogenroom->anyBackendInstalled() && showgen) {
             buttons.push_back(mainprogram->wormgate4);
         }
-        if (mainsegmentationroom->samInstalled) {
+        if (mainsegmentationroom->samInstalled && showseg) {
             buttons.push_back(mainprogram->wormgate5);
         }
         mainprogram->wormgate2->box->vtxcoords->y1 = -0.0f;
@@ -2224,21 +2269,23 @@ void Program::handle_wormgate(int room) {
 	}
 	else if (room == 1) {
         box = mainprogram->wormgate2->box;
-        register_triangle_draw(lightgrey, lightgrey, 1.0f - box->vtxcoords->w - 0.15f * 0.866f, box->vtxcoords->y1 + 0.025f, 0.15f, 0.3f, RIGHT, OPEN, true);
-        render_text("MIX", lightgrey, 0.85f, 0.16f, 0.0006f, 0.001f);
-        if (mainstyleroom->reconetInstalled) {
+        if (!inthread) {
+            register_triangle_draw(lightgrey, lightgrey, 1.0f - box->vtxcoords->w - 0.15f * 0.866f, box->vtxcoords->y1 + 0.025f, 0.15f, 0.3f, RIGHT, OPEN, true);
+            render_text("MIX", lightgrey, 0.85f, 0.16f, 0.0006f, 0.001f);
+        }
+        if (mainstyleroom->reconetInstalled && showstyle) {
             box = mainprogram->wormgate3->box;
             register_triangle_draw(lightgrey, lightgrey, 1.0f - box->vtxcoords->w - 0.15f * 0.866f,
                                    box->vtxcoords->y1 + 0.025f, 0.15f, 0.3f, RIGHT, OPEN, true);
             render_text("STYLE", lightgrey, 0.85f, -0.1733f, 0.0006f, 0.001f);
         }
-        if (mainvideogenroom->anyBackendInstalled()) {
+        if (mainvideogenroom->anyBackendInstalled() && showgen) {
             box = mainprogram->wormgate4->box;
             register_triangle_draw(lightgrey, lightgrey, 1.0f - box->vtxcoords->w - 0.15f * 0.866f,
                                    box->vtxcoords->y1 + 0.025f, 0.15f, 0.3f, RIGHT, OPEN, true);
             render_text("GEN", lightgrey, 0.85f, -0.5066f, 0.0006f, 0.001f);
         }
-        if (mainsegmentationroom->samInstalled) {
+        if (mainsegmentationroom->samInstalled && showseg) {
             box = mainprogram->wormgate5->box;
             register_triangle_draw(lightgrey, lightgrey, 1.0f - box->vtxcoords->w - 0.15f * 0.866f,
                                    box->vtxcoords->y1 + 0.025f, 0.15f, 0.3f, RIGHT, OPEN, true);
@@ -2263,12 +2310,29 @@ void Program::handle_wormgate(int room) {
     }
 
 	//draw and handle BINS wormgate
+    // (in the floating window's frame everything is drawn in order straight away: a box that is queued or batched would
+    // end up over the chevron triangles that follow it, which are drawn immediately)
+    // (the floating window's version of mainprogram->inwormgate, which the main loop resets with the main window's mouse)
+    static bool floatstay = false;
+    bool anyhover = false;
+    const bool budirect0 = mainprogram->directmode, bufront0 = mainprogram->frontbatch;
+    if (inthread) {
+        mainprogram->directmode = true;
+        mainprogram->frontbatch = false;
+    }
 	if (mainprogram->fullscreen == -1) {
         for (int i = 0; i < buttons.size(); i++) {
             Boxx *box = buttons[i]->box;
+            bool hoverlater = false;
             if (box->in()) {
+                anyhover = true;
                 binsmain->selboxing = false;
-            	if (box == mainprogram->wormgate1->box)
+                if (inthread) {
+                    // (the hovered gate is plain light blue, over its chevrons: the main window gets that from its batched
+                    // boxes being drawn after the immediate triangles; here everything is immediate, so draw it after them)
+                    hoverlater = true;
+                }
+            	else if (box == mainprogram->wormgate1->box)
             	{
             		{
             			BoxRoundness round(mainprogram->paramroundness, false, false, true, true);
@@ -2285,6 +2349,8 @@ void Program::handle_wormgate(int room) {
             	if (!mainprogram->menuondisplay) {
                     if (mainprogram->leftmouse) {
                         mainprogram->leftmouse = false;
+                      if (inthread) floatswitch(box);
+                      else {
                         mainprogram->binsroom = !mainprogram->binsroom;
                         if (mainprogram->binsroom) {
                             mainprogram->mixroom = false;
@@ -2315,6 +2381,7 @@ void Program::handle_wormgate(int room) {
                                 }
                             }
                         }
+                      }
                     }
                     if (mainprogram->menuactivation) {
                         mainprogram->parammenu1->state = 2;
@@ -2325,7 +2392,7 @@ void Program::handle_wormgate(int room) {
                 }
                 if (mainprogram->dragbinel) {
                     //dragging something inside wormgate
-                    if (!mainprogram->inwormgate && !mainprogram->menuondisplay) {
+                    if (!(inthread ? floatstay : mainprogram->inwormgate) && !mainprogram->menuondisplay) {
                         // Edge-of-screen trigger. Was an exact equality check
                         // against glob->w - 1 for the right edge, but mx is
                         // computed as (int)(e.motion.x * dpiscale) - the max
@@ -2335,10 +2402,17 @@ void Program::handle_wormgate(int room) {
                         // glob->w - 1, so the right-side wormgates could never
                         // trigger. The left edge (mx == 0) happened to be
                         // scale-invariant, which is why only that side worked.
-                        bool atRightEdge = mainprogram->mx >= (int)(glob->w - 1);
+                        bool atRightEdge = mainprogram->mx >= (int)((inthread ? binsmain->globw : glob->w) - 1);
                         bool atLeftEdge = mainprogram->mx <= 0;
                         bool atEdge = (box != mainprogram->wormgate1->box) ? atRightEdge : atLeftEdge;
-                        if (atEdge) {
+                        // (dragging into the gate is enough: there is no need to reach the precise screen edge, but only
+                        // while moving towards that edge: coming back in through the gate is not meant to switch)
+                        if (box == mainprogram->wormgate1->box ? pointerdx < 0 : pointerdx > 0) atEdge = true;
+                        if (atEdge && inthread) {
+                            floatswitch(box);
+                            floatstay = true;
+                        }
+                        else if (atEdge) {
                             if (!mainprogram->binsroom) {
                                 set_queueing(false);
                             }
@@ -2374,6 +2448,7 @@ void Program::handle_wormgate(int room) {
                     }
                 }
             } else {
+                const bool budm = mainprogram->directmode;   // (the floating window's frame is direct all through)
                 mainprogram->directmode = true;
             	if (box == mainprogram->wormgate1->box)
             	{
@@ -2389,7 +2464,7 @@ void Program::handle_wormgate(int room) {
             			draw_box(lightgrey, lightblue, box, -1);
             		}
             	}
-                mainprogram->directmode = false;
+                mainprogram->directmode = inthread ? budm : false;
             }
             {
                 // Chevron-arrow decoration strip filling the wormgate box's
@@ -2409,8 +2484,19 @@ void Program::handle_wormgate(int room) {
                                        box->vtxcoords->w / 2.0f, box->vtxcoords->w, ystep, RIGHT);
                 }
             }
+            if (hoverlater) {
+                BoxRoundness round(mainprogram->paramroundness, box != mainprogram->wormgate1->box,
+                                   box != mainprogram->wormgate1->box, box == mainprogram->wormgate1->box,
+                                   box == mainprogram->wormgate1->box);
+                draw_box(lightgrey, lightblue, box, -1);
+            }
         }
  	}
+    if (inthread) {
+        if (!anyhover) floatstay = false;
+        mainprogram->directmode = budirect0;
+        mainprogram->frontbatch = bufront0;
+    }
 }
 
 
@@ -4463,6 +4549,10 @@ void output_video(EWindow* mwin) {
 			if (mwin->sdrtex) glDeleteTextures(1, &mwin->sdrtex);
 			mwin->sdrfbo = mwin->sdrtex = 0;
 			mwin->sdrw = mwin->sdrh = 0;
+			if (mwin->lutfbo) glDeleteFramebuffers(1, &mwin->lutfbo);
+			if (mwin->luttex) glDeleteTextures(1, &mwin->luttex);
+			mwin->lutfbo = mwin->luttex = 0;
+			mwin->lutw = mwin->luth = 0;
 			mwin->closethread = false;
 			if (localUniformCache) delete localUniformCache;
 			return;
@@ -4524,6 +4614,32 @@ void output_video(EWindow* mwin) {
 		}
 #endif
 
+		// calibration LUT of the display: drawn into a canvas first, then through the LUT onto the target that is bound now
+		// (the window, the HDR canvas or the float canvas of the tone mapping)
+		const lut::Lut *outlut = mwin->renderData.lut;
+		const bool lutpass = outlut && mwin->w > 0 && mwin->h > 0;
+		GLint lutdest = 0;
+		if (lutpass) {
+			glGetIntegerv(GL_FRAMEBUFFER_BINDING, &lutdest);
+			if (mwin->w != mwin->lutw || mwin->h != mwin->luth) {
+				if (mwin->lutfbo) glDeleteFramebuffers(1, &mwin->lutfbo);
+				if (mwin->luttex) glDeleteTextures(1, &mwin->luttex);
+				glGenTextures(1, &mwin->luttex);
+				glBindTexture(GL_TEXTURE_2D, mwin->luttex);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16F, mwin->w, mwin->h);
+				glGenFramebuffers(1, &mwin->lutfbo);
+				glBindFramebuffer(GL_FRAMEBUFFER, mwin->lutfbo);
+				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mwin->luttex, 0);
+				mwin->lutw = mwin->w;
+				mwin->luth = mwin->h;
+			}
+			glBindFramebuffer(GL_FRAMEBUFFER, mwin->lutfbo);
+		}
+
 		glViewport(0.0f, 0.0f, mwin->w, mwin->h);
 		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT);
@@ -4545,6 +4661,12 @@ void output_video(EWindow* mwin) {
 		}
 		glBindVertexArray(mwin->vao);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		if (lutpass) {
+			glBindFramebuffer(GL_FRAMEBUFFER, lutdest);
+			lut::render(mwin->luttex, mwin->w, mwin->h, outlut, nullptr, 1.0f, 1.0f, 0.0f);
+			glUseProgram(shaderProgram);
+			glActiveTexture(GL_TEXTURE0);
+		}
 		if (sdrpass) {
 			glBindFramebuffer(GL_FRAMEBUFFER, 0);
 			glViewport(0, 0, mwin->w, mwin->h);
@@ -4574,31 +4696,57 @@ void output_video(EWindow* mwin) {
 
 void handle_binwin() {
     SDL_GL_MakeCurrent(binsmain->win, binsmain->glc);
+    // The main thread waits for this window's frame every frame, so a swap that waits for the display's refresh would be
+    // added to the main loop's frame time (a 30 fps project then drops below it).
+    SDL_GL_SetSwapInterval(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDrawBuffer_Back();
 
     binsmain->floatingsync = true;
     while (binsmain->floating) {
         std::unique_lock<std::mutex> lock(binsmain->syncmutex);
+        binsmain->floatstage = 1;
         binsmain->sync.wait(lock, [&] { return binsmain->syncnow; });
         binsmain->syncnow = false;
         lock.unlock();
+        binsmain->floatstage = 2;
 
         int bumx = mainprogram->mx;
         int bumy = mainprogram->my;
         bool buma = mainprogram->menuactivation;
         bool bulmo = mainprogram->lmover;
-        if (mainprogram->binlmover) mainprogram->lmover = true;
-        if (SDL_GetMouseFocus() == binsmain->win) {
+        // (a release in the main window is not for this window: its bins code would take it for a drop on the grey area
+        // and cancel the drag that the main window just handled or is still handling)
+        mainprogram->lmover = mainprogram->binlmover;
+        if (mainprogram->mouse_focus() == binsmain->win) {
             mainprogram->mx = mainprogram->binmx;
             mainprogram->my = mainprogram->binmy;
             mainprogram->menuactivation = mainprogram->binmenuactivation;
         }
-        else if (SDL_GetMouseFocus() == mainprogram->mainwindow) {
+        else if (mainprogram->mouse_focus() == mainprogram->mainwindow) {
             mainprogram->mx = 99999;
             mainprogram->my = 99999;
             mainprogram->menuactivation = false;
             mainprogram->rightmouse = false;
+        }
+        // everything is drawn straight into this window: batched draws would be flushed by the main thread into the main
+        // window later in the frame (a room, unlike the bins, draws most of its UI unqueued)
+        const bool budirectmode = mainprogram->directmode;
+        mainprogram->directmode = true;
+        // the boxes of this frame are made for this window's size (Boxx::upvtxtoscr()), whatever the mouse enter/leave
+        // events (which toggle inbinwin, also while the windows raise each other) made of it
+        const bool buinbinwin = binsmain->inbinwin;
+        binsmain->inbinwin = true;
+        // (what the main thread had at this point of its frame - another window's VAO and buffers while its quit
+        // window is open, for instance - is given back at the end of this frame)
+        const GLuint bubvao = mainprogram->bvao, bubvbuf = mainprogram->bvbuf, bubtbuf = mainprogram->btbuf;
+        const auto buglobw = mainprogram->globw, buglobh = mainprogram->globh;
+        const GLuint buprogram = mainprogram->ShaderProgram;
+        UniformCache *bucache = mainprogram->uniformCache;
+        if (mainprogram->floatprogram) {
+            mainprogram->ShaderProgram = mainprogram->floatprogram;
+            mainprogram->uniformCache = mainprogram->floatcache;
+            glUseProgram(mainprogram->floatprogram);
         }
         mainprogram->globw = glob->w;
         mainprogram->globh = glob->h;
@@ -4607,14 +4755,82 @@ void handle_binwin() {
         mainprogram->btbuf = mainprogram->bintbuf;
 
         glViewport(0, 0, binsmain->globw, binsmain->globh);
+        // (lines and triangles are drawn at depth 1.0: with the depth test on - a preview layer's rendering may have left
+        // it on in this context - they would only show in some frames)
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
         glClearColor(0.2f, 0.2f, 0.2f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         binsmain->inbin = true;
-        binsmain->handle(true);
+        // diagnostics for the flashing main window: with the environment variable EWOC_FLOATNOOP set, this window only
+        // shows its grey clear colour (no room code runs here, and the window can't be docked until a restart)
+        // (2: only a few boxes with borders, 3: the same with text too)
+        static const int floatnoop = getenv("EWOC_FLOATNOOP") ? std::max(1, atoi(getenv("EWOC_FLOATNOOP"))) : 0;
+        if (floatnoop == 1) {
+            // (nothing)
+        }
+        else if (floatnoop >= 2) {
+            for (int i = 0; i < 20; i++) {
+                const float x = -0.9f + (i % 5) * 0.36f, y = 0.6f - (i / 5) * 0.4f;
+                draw_box(white, darkgreen2, x, y, 0.3f, 0.3f, -1);
+                if (floatnoop >= 3) render_text("TEST BOX", white, x + 0.02f, y + 0.1f, 0.00045f, 0.00075f);
+            }
+        }
+        else if (binsmain->floatroom == 1 && mainprogram->genpreviewfloat) {
+            // the gen room's preview fullscreen on this display, letterboxed on black (as Program::handle_fullscreen() does on
+            // the main window); a click in this window leaves it (the ESC key is handled in the event loop)
+            auto item = mainvideogenroom->currentPreviewItem;
+            if (item && item->tex != (GLuint)-1) {
+                float w = 2.0f, h = 2.0f;
+                if (item->layer && item->layer->decresult && item->layer->decresult->width > 0 && item->layer->decresult->height > 0) {
+                    const float screenaspect = binsmain->globw / binsmain->globh;
+                    const float texaspect = (float)item->layer->decresult->width / (float)item->layer->decresult->height;
+                    if (texaspect > screenaspect) h = 2.0f * screenaspect / texaspect;
+                    else w = 2.0f * texaspect / screenaspect;
+                }
+                draw_box(black, black, -1.0f, -1.0f, 2.0f, 2.0f, -1);
+                draw_box(nullptr, black, -w / 2.0f, -h / 2.0f, w, h, item->tex);
+            }
+            else mainprogram->genpreviewfloat = false;
+            if (mainprogram->mouse_focus() == binsmain->win && (mainprogram->leftmouse || mainprogram->rightmouse)) {
+                mainprogram->genpreviewfloat = false;
+            }
+            // the room underneath gets no input meanwhile
+            mainprogram->leftmouse = false;
+            mainprogram->leftmousedown = false;
+            mainprogram->rightmouse = false;
+            mainprogram->menuactivation = false;
+            mainprogram->mousewheel = 0.0f;
+            mainprogram->tooltipmilli = 0.0f;
+        }
+        else if (binsmain->floatroom > 0) {
+            // a room on this display (the same calls as its main window branch in the_loop())
+            if (binsmain->floatroom == 1) mainvideogenroom->handle();
+            else if (binsmain->floatroom == 2) mainstyleroom->handle();
+            else mainsegmentationroom->handle();
+            if (mainmix->adaptparam) {
+                mainmix->handle_adaptparam();
+            }
+        }
+        else binsmain->handle(true);
 
-        if (mainprogram->dragbinel && mainprogram->layerdragmenu->state != 2) {
-            // draw texture of element being dragged
+        if (floatnoop == 0 && !mainprogram->genpreviewfloat && mainprogram->fullscreen == -1 && !mainmix->retargeting) {
+            // the wormgates of the room on this display: they lead between the bins and the rooms (0 = bins: room 1 of
+            // handle_wormgate(), 1 = gen: 3, 2 = style: 2, 3 = segment: 4)
+            const int fr = binsmain->floatroom;
+            mainprogram->handle_wormgate(fr == 0 ? 1 : (fr == 1 ? 3 : (fr == 2 ? 2 : 4)));
+        }
+
+        if (mainprogram->layerdragmenu->state == 2 && mainprogram->layerdragmenufloat) {
+            // the drop choice menu of a layer dropped in the bins (the mix room handles its own, see the_loop())
+            mainprogram->frontbatch = true;
+            mainprogram->handle_layerdragmenu();
+            mainprogram->frontbatch = false;
+        }
+
+        if (mainprogram->dragbinel && mainprogram->layerdragmenu->state != 2 && mainprogram->mouse_focus() == binsmain->win) {
+            // draw texture of element being dragged (the main window draws it while the mouse is over that)
             float boxwidth = 0.3f;
             float nmx = mainprogram->xscrtovtx(mainprogram->mx) + boxwidth / 2.0f;
             float nmy = 2.0 - mainprogram->yscrtovtx(mainprogram->my) - boxwidth / 2.0f;
@@ -4622,17 +4838,27 @@ void handle_binwin() {
             draw_box(nullptr, black, -1.0f - 0.5 * boxwidth + nmx, -1.0f - 0.5 * boxwidth + nmy, boxwidth, boxwidth, mainprogram->dragbinel->tex);
             mainprogram->frontbatch = false;
         }
+        binsmain->floatstage = 3;
+        // What the room code did meanwhile (hovering a filled bin element opens a preview layer, which renders into
+        // framebuffers of its own) may have left another framebuffer, viewport or shader program bound: the queued
+        // elements (the yellow grid lines, the preview) would then end up elsewhere, for the frames that it happens.
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDrawBuffer_Back();
+        glViewport(0, 0, binsmain->globw, binsmain->globh);
+        if (mainprogram->floatprogram) glUseProgram(mainprogram->floatprogram);
+        glBindVertexArray(mainprogram->binvao);
+        glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         // draw frontbatch one by one: lines, triangles, menus, drag tex
         for (int i = 0; i < mainprogram->binguielems.size(); i++) {
             GUI_Element *elem = mainprogram->binguielems[i];
             if (elem->type == GUI_LINE) {
-                //draw_line(elem->line);
+                draw_line(elem->line);
                 delete elem->line;
             }
             else if (elem->type == GUI_TRIANGLE) {
-                //draw_triangle(elem->triangle);
+                draw_triangle(elem->triangle);
                 delete elem->triangle;
             } else {
                 if (!elem->box->circle && elem->box->text) {
@@ -4648,10 +4874,14 @@ void handle_binwin() {
         }
         mainprogram->binguielems.clear();
 
-        mainprogram->bvao = mainprogram->boxvao;
-        mainprogram->bvbuf = mainprogram->boxvbuf;
-        mainprogram->btbuf = mainprogram->boxtbuf;
-        if (SDL_GetMouseFocus() != mainprogram->mainwindow) {
+        mainprogram->bvao = bubvao;
+        mainprogram->bvbuf = bubvbuf;
+        mainprogram->btbuf = bubtbuf;
+        mainprogram->globw = buglobw;
+        mainprogram->globh = buglobh;
+        mainprogram->ShaderProgram = buprogram;
+        mainprogram->uniformCache = bucache;
+        if (mainprogram->mouse_focus() != mainprogram->mainwindow) {
             mainprogram->mx = -1;
             mainprogram->my = 100;
             mainprogram->menuactivation = false;
@@ -4661,11 +4891,23 @@ void handle_binwin() {
             mainprogram->my = bumy;
             mainprogram->menuactivation = buma;
         }
+        // (a release this window's bins code took care of - a drop that opened the choice menu, say - is not a click outside
+        // for the main loop, which would close that menu again and end the drag)
+        if (!mainprogram->lmover) mainprogram->binlmover = false;
         mainprogram->lmover = bulmo;
+        mainprogram->directmode = budirectmode;
+        binsmain->inbinwin = buinbinwin;
         //glob->w = mainprogram->globw;
         //glob->h = mainprogram->globh;
 
         binsmain->inbin = false;
+
+        // The thread and the main thread share the shader program, its uniform values (and the cache of them) and the
+        // text textures made here, but have their own GL contexts: what was only queued here may be executed after what the
+        // main thread sends next (white boxes, black screens, depending on the GPU load).  Finish it before releasing
+        // the main thread (as output_video() does).
+        binsmain->floatstage = 4;
+        glFinish();
 
         {
             std::unique_lock<std::mutex> lock(binsmain->syncendmutex);
@@ -4673,9 +4915,16 @@ void handle_binwin() {
         }
         binsmain->syncend.notify_all();
 
+        binsmain->floatstage = 5;
         SDL_GL_SwapWindow(binsmain->win);
     }
-    binsmain->floatingsync = false;
+    {
+        // (the main thread may be waiting for a frame that will not come any more)
+        std::unique_lock<std::mutex> lock(binsmain->syncendmutex);
+        binsmain->floatingsync = false;
+    }
+    binsmain->syncend.notify_all();
+    mainprogram->genpreviewfloat = false;
     SDL_HideWindow(binsmain->win);
 
     binsmain->inbinwin = false;
@@ -6332,10 +6581,10 @@ void Program::make_mixtargetmenu() {
 		mainprogram->nomixtargets = false;
 	}
     for (int i = 1; i < numd; i++) {
-        std::string dname = SDL_GetDisplayName(EWOC_DisplayIndexToID(i));
+        std::string dname = mainprogram->display_label(i);
         bool active = false;
         for (int j = 0; j < mainprogram->outputentries.size(); j++) {
-            if (dname == SDL_GetDisplayName(EWOC_DisplayIndexToID(mainprogram->outputentries[j]->screen))) {
+            if (dname == mainprogram->display_label(mainprogram->outputentries[j]->screen)) {
                 bool cond;
                 if (mainprogram->monitormenu->value == 4) {
                     cond = (mainprogram->outputentries[j]->win->lay == mainmix->mouselayer);
@@ -6666,30 +6915,83 @@ void Program::handle_monitormenu(int forcek) {
     }
 }
 
+void Program::handle_roomfloat(int room) {
+    // The "CHOOSE MONITOR" / "CLOSE" box of the non-mix rooms (style, gen, segment; the bins room has its own copy in
+    // bins.cpp): only with more than one display.  Leftclick pops up the monitor target menu (see handle_bintargetmenu()),
+    // while the screen is floating it docks it again.  'room' is what goes to the other display (Bins::floatroom): 0 = the
+    // bins screen, 1 = the gen room, 2 = the style room, 3 = the segment room itself (the main window then shows the mix
+    // room, and gets the room back on docking).
+    int numd = 0;
+    SDL_DisplayID *displays = SDL_GetDisplays(&numd);
+    if (displays) SDL_free(displays);
+    if (numd > 1) {
+        draw_box(white, black, binsmain->floatbox, -1);
+        const bool mine = binsmain->floating && binsmain->floatroom == room;   // (another room may be the floating one)
+        if (mine)
+            render_text("CLOSE", white, binsmain->floatbox->vtxcoords->x1 + 0.02f,
+                        binsmain->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
+        else
+            render_text("CHOOSE MONITOR", white, binsmain->floatbox->vtxcoords->x1 + 0.02f,
+                        binsmain->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
+        if (binsmain->floatbox->in()) {
+            if (mainprogram->leftmouse || mainprogram->rightmouse) {
+                if (!mine) {
+                    binsmain->floatpending = room;
+                    std::vector<std::string> bintargets;
+                    for (int i = 1; i < numd; i++) {
+                        bintargets.push_back(mainprogram->display_label(i));
+                    }
+                    mainprogram->make_menu("bintargetmenu", mainprogram->bintargetmenu, bintargets);
+                    mainprogram->bintargetmenu->state = 2;
+                    mainprogram->bintargetmenufloat = binsmain->inbin;
+                    mainprogram->bintargetmenu->menux = mainprogram->mx;
+                    mainprogram->bintargetmenu->menuy = mainprogram->my;
+                } else if (mainprogram->mouse_focus() == binsmain->win) {
+                    // (only a click in the floating window itself: the main window's pointer position is not meant for it)
+                    // closes the second display's window; the main window stays as it is
+                    binsmain->floating = false;
+                }
+            }
+        }
+    }
+
+    mainprogram->handle_bintargetmenu();
+}
+
 void Program::handle_bintargetmenu() {
     int k = -1;
+    // The main window and the floating window both run a room (and so this function) every frame: while the menu is open
+    // only the window it was opened in handles it, or the other one would close it again (its pointer is elsewhere).
+    if (mainprogram->bintargetmenu->state == 2 && mainprogram->bintargetmenufloat != binsmain->inbin) return;
     // handle bintargetmenu
-    k = mainprogram->handle_menu(mainprogram->bintargetmenu);
+    k =mainprogram->handle_menu(mainprogram->bintargetmenu);
     if (k > -1) {
+        // (another room may be floating already: its window thread then just starts showing this room)
+        const bool wasfloating = binsmain->floating && binsmain->floatingsync;
+        binsmain->floatroom = binsmain->floatpending;
         binsmain->floating = true;
-        mainprogram->binsroom = false;
+        if (binsmain->floatroom > 0) mainprogram->menuSwitchRoom(ROOM_MIX);   // the room goes to the other display
+        else mainprogram->binsroom = false;
+        k++;
+        binsmain->screen = k;
+        SDL_Rect rc1;
+        SDL_GetDisplayBounds(EWOC_DisplayIndexToID(k), &rc1);
+        SDL_Rect rc2;
+        SDL_GetDisplayUsableBounds(EWOC_DisplayIndexToID(k), &rc2);
+        int w = rc2.w;
+        int h = rc2.h;
+        w = std::min(rc1.w, rc2.w);
+        h = std::min(rc1.h, rc2.h);
         if (!binsmain->floatset) {
-            k++;
-            binsmain->screen = k;
-            SDL_Rect rc1;
-            SDL_GetDisplayBounds(EWOC_DisplayIndexToID(k), &rc1);
-            SDL_Rect rc2;
-            SDL_GetDisplayUsableBounds(EWOC_DisplayIndexToID(k), &rc2);
-            int w = rc2.w;
-            int h = rc2.h;
-            w = std::min(rc1.w, rc2.w);
-            h = std::min(rc1.h, rc2.h);
             SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
             SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+            // (not maximized: a maximized window stays on the display it was made on, see place_output_window())
             binsmain->win = SDL_CreateWindow(PROGRAM_NAME, w, h,
-                                             SDL_WINDOW_OPENGL | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
+                                             SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS |
                                              SDL_WINDOW_HIGH_PIXEL_DENSITY);
             SDL_SetWindowPosition(binsmain->win, rc1.x, rc1.y);
+            SDL_SetWindowSize(binsmain->win, w, h);
+            SDL_SyncWindow(binsmain->win);
             binsmain->glc = SDL_GL_CreateContext(binsmain->win);
             SDL_GL_MakeCurrent(binsmain->win, binsmain->glc);
             int wi, he;
@@ -6698,6 +7000,9 @@ void Program::handle_bintargetmenu() {
             binsmain->globh = (float) he;
 
             glUseProgram(mainprogram->ShaderProgram);
+
+            // the thread of this window works with a program of its own (made at startup, see the_loop's init)
+            if (mainprogram->floatprogram) glUseProgram(mainprogram->floatprogram);
 
             glGenBuffers(1, &mainprogram->binvbuf);
             glGenBuffers(1, &mainprogram->bintbuf);
@@ -6714,11 +7019,21 @@ void Program::handle_bintargetmenu() {
             binsmain->floatset = true;
         }
         else {
+            // the window of an earlier float: to the display chosen now
+            SDL_SetWindowPosition(binsmain->win, rc1.x, rc1.y);
+            SDL_SetWindowSize(binsmain->win, w, h);
             SDL_ShowWindow(binsmain->win);
+            SDL_SyncWindow(binsmain->win);
+            int wi, he;
+            SDL_GetWindowSizeInPixels(binsmain->win, &wi, &he);
+            binsmain->globw = (float) wi;
+            binsmain->globh = (float) he;
         }
 
-        std::thread binwin(handle_binwin);
-        binwin.detach();
+        if (!wasfloating) {
+            std::thread binwin(handle_binwin);
+            binwin.detach();
+        }
 
         SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
     }
@@ -7802,6 +8117,7 @@ void Program::handle_clipmenu() {
 
 void Program::handle_mainmenu() {
     this->create_auinmenu();
+    this->create_outlutmenu();
 	int k = -1;
 	// Draw and Program::handle mainmenu
 	k = this->handle_menu(this->mainmenu);
@@ -7926,6 +8242,10 @@ void Program::handle_mainmenu() {
         this->leftmouse = false;
     }
     else if (k == 10) {
+        this->handle_outlutmenu(this->menuresults.size() > 0 ? this->menuresults[0] : -1,
+                                this->menuresults.size() > 1 ? this->menuresults[1] : -1);
+    }
+    else if (k == 11) {
         this->quitting = "quitted";
     }
 
@@ -8262,6 +8582,7 @@ void Program::handle_filemenu() {
 
 void Program::handle_editmenu() {
     this->create_auinmenu();
+    this->create_outlutmenu();
     int k = -1;
     // Draw and Program::handle editmenu
     k = mainprogram->handle_menu(mainprogram->editmenu);
@@ -8337,6 +8658,10 @@ void Program::handle_editmenu() {
         this->displayplugins = 1;
         this->aiinstallscroll = 0;
         this->leftmouse = false;
+    }
+    else if (k == 4) {
+        this->handle_outlutmenu(this->menuresults.size() > 0 ? this->menuresults[0] : -1,
+                                this->menuresults.size() > 1 ? this->menuresults[1] : -1);
     }
 
     if (mainprogram->menuchosen) {
@@ -10277,6 +10602,9 @@ void Program::tooltips_handle(int win) {
 	// draw tooltip
 	float orange[] = { 1.0f, 0.5f, 0.0f, 1.0f };
 	float fac = 1.0f;
+
+	// the pointer is in the floating window: its boxes (set as tooltipbox by the thread drawing that window) are not on this one
+	if (binsmain->floating && mainprogram->mouse_focus() == binsmain->win) return;
 
 	mainprogram->frontbatch = true;
 
@@ -12831,6 +13159,12 @@ void Preferences::load() {
             std::filesystem::path p(istring);
             if (std::filesystem::exists(p)) mainprogram->currelemsdir = istring;
         }
+        else if (istring == "OUTPUTLUT") {
+            std::string device, lutname;
+            safegetline(rfile, device);
+            safegetline(rfile, lutname);
+            if (!device.empty() && !lutname.empty()) mainprogram->outputluts[device] = lutname;
+        }
         else if (istring == "EXPOSURE") {
             safegetline(rfile, istring);
             projmap_set_exposure(std::stof(istring));
@@ -12967,6 +13301,14 @@ void Preferences::save() {
     wfile << "CURRELEMSDIR\n";
     wfile << mainprogram->currelemsdir;
     wfile << "\n";
+    for (auto &dl : mainprogram->outputluts) {
+        // calibration LUT of an output device
+        wfile << "OUTPUTLUT\n";
+        wfile << dl.first;
+        wfile << "\n";
+        wfile << dl.second;
+        wfile << "\n";
+    }
     wfile << "EXPOSURE\n";
     wfile << std::to_string(projmap_exposure());
     wfile << "\n";
@@ -14303,6 +14645,7 @@ void Program::create_effmenu() {
     effects.push_back("BOXBLUR");
     effects.push_back("CHROMASTRETCH");
     effects.push_back("UPSCALING");
+    effects.push_back("LUT");   // index 43 = LUT (EFFECT_TYPE)
     // The menu is the built-in effects sorted by name, followed by the FFGL and ISF effects sorted by name.  Every entry
     // carries the code it stands for (EFFECT_TYPE, 1000 + FFGL index or 2000 + ISF index) so that equal names, which
     // are numbered below, can not get mixed up.  Equal names keep the order built-in, FFGL, ISF.
@@ -14820,6 +15163,8 @@ void Program::define_menus() {
     generic.push_back("submenu auinmenu");
     generic.push_back("Beatmatch device");
     generic.push_back("Install AI modules");
+    generic.push_back("submenu outlutdevmenu");
+    generic.push_back("Set output LUT");
     generic.push_back("Quit");
     this->make_menu("mainmenu", this->mainmenu, generic);
 
@@ -14905,6 +15250,8 @@ void Program::define_menus() {
     edit.push_back("submenu auinmenu");
     edit.push_back("Beatmatch device");
     edit.push_back("Install AI modules");
+    edit.push_back("submenu outlutdevmenu");
+    edit.push_back("Set output LUT");
     this->make_menu("editmenu", this->editmenu, edit);
 
     std::vector<std::string> help;
@@ -19472,6 +19819,7 @@ void Shelf::handle() {
                             		elem->tex = copy_tex(mainprogram->dragbinel->tex);
                             		this->prevnum = -1;
                             		mainprogram->layerdragmenu->state = 2;
+                            		mainprogram->layerdragmenufloat = binsmain->inbin;
                             		mainprogram->layerdragmenu->menux = mainprogram->mx;
                             		mainprogram->layerdragmenu->menuy = mainprogram->my;
                             		mainprogram->layerdragshelfelem = elem;
@@ -22317,6 +22665,82 @@ void Program::stop_audio_thread() {
     for (int i = 0; i < 100 && !this->authreadexited; i++) {
         SDL_Delay(10);
     }
+}
+
+void Program::create_outlutmenu() {
+    // "Set output LUT": a menu with the output devices (the displays other than the main one, like the mixtargetmenu),
+    // each with a submenu of the available LUTs and None, the current one marked with a v.  Made when the menu opens.
+    if (this->mainmenu->state > 1 || this->editmenu->state > 1) {
+        if (this->gotoutluts) return;
+        this->gotoutluts = true;
+        int numd = 0;
+        {
+            SDL_DisplayID *ids = SDL_GetDisplays(&numd);
+            if (ids) SDL_free(ids);
+        }
+        const std::vector<std::string> &names = lut::names();   // [0] is "(none)"
+        this->outlutdevnames.clear();
+        std::vector<std::string> devices;
+        if (this->outlutmenus.size() < (size_t)std::max(numd, 1)) this->outlutmenus.resize(std::max(numd, 1), nullptr);
+        for (int i = 1; i < numd; i++) {
+            std::string dname = this->display_label(i);
+            this->outlutdevnames.push_back(dname);
+            auto cur = this->outputluts.find(dname);
+            std::string current = cur == this->outputluts.end() ? "" : cur->second;
+            std::vector<std::string> luts;
+            for (size_t j = 0; j < names.size(); j++) {
+                std::string lname = j == 0 ? "None" : names[j];
+                bool isit = j == 0 ? current.empty() : names[j] == current;
+                luts.push_back((isit ? "v  " : "   ") + lname);
+            }
+            std::string menuname = "outlutmenu" + std::to_string(i);
+            this->make_menu(menuname, this->outlutmenus[i], luts);
+            this->outlutmenus[i]->box->upscrtovtx();
+            devices.push_back("submenu " + menuname);
+            devices.push_back("  " + dname);
+        }
+        if (devices.empty()) devices.push_back("No external displays");
+        this->make_menu("outlutdevmenu", this->outlutdevmenu, devices);
+        this->outlutdevmenu->box->upscrtovtx();
+    }
+    else this->gotoutluts = false;
+}
+
+void Program::handle_outlutmenu(int devindex, int lutindex) {
+    // a LUT was chosen for an output device in the "Set output LUT" menu: remembered in the preferences
+    if (devindex < 0 || devindex >= (int)this->outlutdevnames.size()) return;
+    const std::vector<std::string> &names = lut::names();
+    if (lutindex < 0 || lutindex >= (int)names.size()) return;
+    const std::string &dname = this->outlutdevnames[devindex];
+    if (lutindex == 0) this->outputluts.erase(dname);
+    else this->outputluts[dname] = names[lutindex];
+    this->prefs->save();
+}
+
+std::string Program::display_label(int index) {
+    // Identical monitors have the same name: the 2nd, 3rd, ... of them (in the order of the displays) get " 2", " 3", ...
+    // and the 1st gets " 1" as well as soon as there is a 2nd, so every display has a name of its own.
+    const char *nm = SDL_GetDisplayName(EWOC_DisplayIndexToID(index));
+    std::string name = nm ? nm : "Display " + std::to_string(index);
+    int numd = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&numd);
+    if (ids) SDL_free(ids);
+    int same = 0, nth = 0;
+    for (int i = 0; i < numd; i++) {
+        const char *other = SDL_GetDisplayName(EWOC_DisplayIndexToID(i));
+        if (other && name == other) {
+            same++;
+            if (i <= index) nth++;
+        }
+    }
+    return same > 1 ? name + " " + std::to_string(nth) : name;
+}
+
+const lut::Lut *Program::output_lut(int screen) {
+    // the calibration LUT (nullptr = none) of the display that output windows of entry 'screen' are on; main thread only
+    if (this->outputluts.empty()) return nullptr;
+    auto it = this->outputluts.find(this->display_label(screen));
+    return it == this->outputluts.end() ? nullptr : lut::load_named(it->second);
 }
 
 void Program::create_auinmenu() {

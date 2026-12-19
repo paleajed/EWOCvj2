@@ -101,4 +101,8 @@ Enter a name in the name box, do settings, then click "TRAIN" to start a trainin
 
 On the right side of the screen the "BINS" wormgate is shown that can transport you to the media bins screen. Functionality explained in "Wormgates" on the "Bins room" page.
 
+### Second monitor
+
+With more than one display connected, the CHOOSE MONITOR box at the top of the style room moves this room to another monitor, leaving the main screen free for the mix room or any other room.  Functionality explained in "Second monitor" on the [Bins room](binsroom.md#second-monitor) page.
+
 ### 

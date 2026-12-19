@@ -264,11 +264,31 @@ Click on the name of an added effect to get a menu allowing to change the effect
 A list of available effects plus parameters will be added to the documentation later on, for now, experiment! All effects in EWOCvj are being
 calculated on the GPU.
 
+#### LUT effect
+
+The "LUT" effect applies 3D colour lookup tables (LUTs) to the layer: colour grading looks, film emulations, or any LUT made in your grading software.  It has these parameters:
+
+- "LUT1" and "LUT2": option boxes, click one to pick a LUT from the list of available LUTs.  "(none)" is the identity LUT (no colour change).
+
+- "INTENSITY1" and "INTENSITY2": how strongly LUT1 and LUT2 are applied, from 0 (the original colours) to 1 (the full LUT).
+
+- "CROSSFADE": fades from LUT1 (0) to LUT2 (1), so you can morph between two looks, or fade a single LUT in by leaving one of the two on "(none)".  Like any parameter it can be MIDI-controlled or animated with curve automation.
+
+EWOCvj2 comes with a set of example LUTs (black and white, sepia, teal and orange, ...).  Both .cube files (1D LUTs are not supported) and Hald CLUT images (png/jpg/tif with "hald" in the file name) are supported.  Put your own LUTs in the following locations (subfolders are fine; the LUT list is made when the program starts, so restart it after adding LUTs):
+
+|         | LUTs                   |
+| ------- | ---------------------- |
+| Windows | %ProgramData%/LUT      |
+| macOS   | ~/Library/Graphics/LUT |
+| Linux   | ~/.ewocvj2/LUT         |
+
+The same LUTs can be used to calibrate an output display, see "Set output LUT" in "Main menus".
+
 On the left of the effects box there is a toggle box that toggles between two separate effectcategory streams:
 
-- "Layer effects": normal effect stream applied onto the layer image.
+- "Layer mode": normal effect stream applied onto the layer image.
 
-- "Stream effects": a compound effect stream, applied on the resulting image of all previous layers combined together up to and including this layer.
+- "Stream mode": a compound effect stream, applied on the resulting image of all previous layers combined together up to and including this layer.
 
 This box will be colored green when stream effects are on as a reminder.  Also when layer effects are on and there are stream effects in place, the box will be colored red, again, as a reminder.  When stream effects are in place and you're in the stream effect  view, the current layer image will show the compound after stream effects (instead of only the layer after layer effects). 
 
@@ -489,13 +509,15 @@ First, you can just rightmouse click anywhere on the screen where there are no U
 
 - "Beatmatch device": pops up a submenu that allows setting the audio input device used for taking input from to steer beatmatching.
 
+- "Set output LUT": calibrates an output display with a 3D LUT.  A menu pops up with the output displays (the same ones as in "Show on display" of the monitor menus; identical monitors are told apart by adding " 1", " 2", ... to their name).  Choose a display and a submenu pops up with "None" and all available LUTs (see "LUT effect" in "Effects box"), the current one marked with a "v".  The chosen LUT is applied to everything shown on the output windows on that display, at full strength: the LUT is supposed to be made for that display, so there is no intensity setting.  The settings are kept per display in the preferences and so stay over program runs.  They are not part of the project.  The same entry is in the "CONFIGURE" menu below.
+
 - "Quit": quits the program. A requester will pop up that allows just quitting, quitting after saving the current project at the current timepoint, or cancelling the quit operation.
 
 Second way to enter the main menu is by moving the mouse to the upper screen border.  A menubar will appear:
 
 - "FILE": allows project operations, loading deck and mi files and loading content in specific layers/layer queues.
 
-- "CONFIGURE": allows preference operations.
+- "CONFIGURE": allows preference operations, setting the beatmatch device and setting the output LUTs of the output displays.
 
 - "ROOMS": allows switching rooms.
 
@@ -532,11 +554,11 @@ Choosing this main menu option lands you in the preferences window.  At the left
   - "Stash HAP encoded videos": will copy/stash the original video files that have been encoded to HAP to a subfolder of your Videos folder.
   
   - "Cache first frames of shelf decks and mixes": on by default.  When on, the first frame of every video layer of the decks and mixes in the shortcut shelf is decoded in the background and kept in memory, so that triggering such an element shows picture immediately instead of waiting for the videos to open (see "Shortcut shelf").  Turn it off to save memory and background processing: all cached frames are released at once.  Turning it on again starts caching again.
-
+  
   - "16-bit processing (experimental)": off by default.  When on, layers, effects and mixes are processed with 16 bits per channel (floating point) instead of 8: less banding in fades, blends and effect chains, and 10-bit and HDR videos keep their precision.  It costs about twice the video memory and some speed.  With it off, everything works exactly as before in 8 bit.  Takes effect after restarting the program.
-
+  
   - "10-bit output (experimental)": off by default, and only shown when "16-bit processing" is on.  Output windows are then sent to the display with 10 bits per channel instead of 8, which gives smoother gradients.  The graphics driver and the display have to be set to 10 bits per channel too, otherwise nothing is gained.  If no 10-bit window can be made the program falls back to 8 bit.  This is not HDR output.  Takes effect after restarting the program.
-
+  
   - "HDR output (experimental)": off by default, Windows only.  Mixes HDR and SDR content and shows the result in real HDR on the output windows and the control window (the layer, deck and output monitors) of displays that have HDR switched on in Windows.  Details:
     
     - HDR videos (PQ or HLG, and Hap HDR) are shown at the brightness the file states (in nits), brighter than SDR white; SDR content looks as it always did, and effects or mix modes (like Add) can push it past white, so it glows.  The program uses the "SDR content brightness" slider of Windows (Settings, Display, HDR) of your screen to decide how bright SDR white is.

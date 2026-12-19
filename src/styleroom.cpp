@@ -510,36 +510,7 @@ void StylePreparationElement::check_upscale_complete() {
 }
 
 void StyleRoom::handle() {
-    int numd = 0;
-    SDL_DisplayID* displays = SDL_GetDisplays(&numd);
-    if (displays) SDL_free(displays);
-    if (numd > 1) {
-        draw_box(binsmain->floatbox, -1);
-        if (binsmain->floating)
-            render_text("DOCK", white, binsmain->floatbox->vtxcoords->x1 + 0.02f,
-                        binsmain->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
-        else
-            render_text("CHOOSE MONITOR", white, binsmain->floatbox->vtxcoords->x1 + 0.02f,
-                        binsmain->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
-        if (binsmain->floatbox->in()) {
-            if (mainprogram->leftmouse || mainprogram->rightmouse) {
-                if (!binsmain->floating) {
-                    std::vector<std::string> bintargets;
-                    for (int i = 1; i < numd; i++) {
-                        bintargets.push_back(SDL_GetDisplayName(EWOC_DisplayIndexToID(i)));
-                    }
-                    mainprogram->make_menu("bintargetmenu", mainprogram->bintargetmenu, bintargets);
-                    mainprogram->bintargetmenu->state = 2;
-                    mainprogram->bintargetmenu->menux = mainprogram->mx;
-                    mainprogram->bintargetmenu->menuy = mainprogram->my;
-                } else {
-                    binsmain->floating = false;
-                }
-            }
-        }
-    }
-
-    mainprogram->handle_bintargetmenu();
+    mainprogram->handle_roomfloat(2);
 
     float border = 0.07f;
     {

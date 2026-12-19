@@ -107,6 +107,7 @@
 #include <lo/lo_cpp.h>
 
 #include "ImageLoader.h"
+#include "LUT.h"
 #include "logtee.h"
 #include "Updater.h"
 #include "CrashReporter.h"
@@ -2893,6 +2894,7 @@ void register_line_draw(float* linec, float x1, float y1, float x2, float y2, bo
         delete gelem->line;
         delete gelem;
     }
+	else if (binsmain->inbin) mainprogram->binguielems.push_back(gelem);   // (the floating window draws it itself)
 	else mainprogram->guielems.push_back(gelem);
 }
 
@@ -2944,7 +2946,7 @@ void draw_line(gui_line *line) {
     // line, every frame) - under macOS's GL-over-Metal translation that's a
     // real Metal object alloc/free each time. One persistent buffer reused
     // via glBufferSubData does the same job for a fraction of the cost.
-    static GLuint fvbuf = 0, fvao = 0;
+    static thread_local GLuint fvbuf = 0, fvao = 0;   // (VAOs are not shared between GL contexts: one per thread)
     if (fvbuf == 0) {
         glGenBuffers(1, &fvbuf);
         glGenVertexArrays(1, &fvao);
@@ -3140,13 +3142,17 @@ void draw_box(float* linec, float* areac, float x, float y, float wi, float he, 
 
 void draw_box(float* linec, float* areac, float x, float y, float wi, float he, float dx, float dy, float scale,
               float opacity, int circle, GLuint tex, float smw, float smh, bool text, bool vertical, bool inverted) {
-    if ((!mainprogram->startloop || mainprogram->directmode) || (!mainprogram->frontbatch && 0)) {
+    // In the floating window (handle_binwin()) everything is drawn straight away, whatever a room does with directmode (the
+    // gen room switches it off again after its prompt box): batched draws would be flushed onto the main window.  Only the
+    // front batch is still queued there, for that window's own pass over it.
+    if (((!mainprogram->startloop || mainprogram->directmode || binsmain->inbin) && !(binsmain->inbin && mainprogram->frontbatch)) || (!mainprogram->frontbatch && 0)) {
 		if (text && !circle) {
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 			mainprogram->uniformCache->setBool("textmode", true);
 		}
-		draw_direct(linec, areac, x, y, wi, he, dx, dy, scale, opacity, circle, tex, smw, smh, vertical, inverted);
+		// (a textured box without a colour is fine for the batched path, but draw_direct() draws only with one)
+		draw_direct(linec, (!areac && tex != (GLuint)-1) ? black : areac, x, y, wi, he, dx, dy, scale, opacity, circle, tex, smw, smh, vertical, inverted);
 		if (text && !circle) {
 			mainprogram->uniformCache->setBool("textmode", false);
 		}
@@ -3405,7 +3411,7 @@ void draw_triangle(gui_triangle *triangle) {
 
     // Same reasoning as draw_line(): reuse one persistent buffer+VAO instead
     // of gen/delete-ing a fresh Metal object pair for every triangle.
-    static GLuint fvbuf = 0, fvao = 0;
+    static thread_local GLuint fvbuf = 0, fvao = 0;   // (VAOs are not shared between GL contexts: one per thread)
     if (fvbuf == 0) {
         glGenBuffers(1, &fvbuf);
         glGenVertexArrays(1, &fvao);
@@ -3461,8 +3467,8 @@ void draw_triangle_row(float* areac, float x1, float ystart, float yend, float x
         }
     }
 
-    static GLuint fvbuf = 0, fvao = 0;
-    static size_t fvbufCapacity = 0;
+    static thread_local GLuint fvbuf = 0, fvao = 0;   // (VAOs are not shared between GL contexts: one per thread)
+    static thread_local size_t fvbufCapacity = 0;
     if (fvbuf == 0) {
         glGenBuffers(1, &fvbuf);
         glGenVertexArrays(1, &fvao);
@@ -4457,7 +4463,8 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
             // A plain shader effect that is not the layer's last one, unmasked and fully wet needs no
             // second (shift/mask/dry-wet) pass: it can render straight into effect->fbo.
             const bool foldTwoPass = !lasteffect && !needsDrywetCopy && effect->masktex == -1;
-            const bool needsTemp = effect->ffglnr != -1 || effect->isfnr != -1 || effect->aistylnr != -1 || !foldTwoPass;
+            const bool needsTemp = effect->ffglnr != -1 || effect->isfnr != -1 || effect->aistylnr != -1 ||
+                                   effect->type == LUT || !foldTwoPass;
 
             glActiveTexture(GL_TEXTURE0);
             if (effect->fbo == -1) {
@@ -4772,6 +4779,36 @@ void onestepfrom(bool stage, Node *node, Node *prevnode, GLuint prevfbotex, GLui
                     draw_direct(nullptr, black, -1.0f, -1.0f, 2.0f, 2.0f, lasteffect ? tc_dx_eff : 0.0f, lasteffect ? tc_dy_eff : 0.0f, lasteffect ? tc_scale_eff : 1.0f, op, 0, effect->tempfbotex, 0, 0, false, false, lasteffect ? tc_scaley_eff : 1.0f);
                 }
 
+            } else if (effect->type == LUT && effect->onoffbutton->value) {
+                // 3D LUT: the LUT program (LUT.cpp) renders the layer into tempfbo, then the same step 2 as the standard
+                // shader path (shift, mask, dry/wet) writes it into effect->fbo
+                if (!lay->onhold) {
+                    auto lutof = [](Param *par) -> const lut::Lut * {
+                        int idx = (int)(par->value + 0.5f);
+                        return idx >= 0 && idx < (int)par->options.size() ? lut::load_named(par->options[idx]) : nullptr;
+                    };
+                    const lut::Lut *lut1 = lutof(effect->params[0]);
+                    const lut::Lut *lut2 = lutof(effect->params[1]);
+                    glBindFramebuffer(GL_FRAMEBUFFER, effect->tempfbo);
+                    glDrawBuffer_FBO();
+                    glClearColor(0.f, 0.f, 0.f, 0.f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    lut::render(prevfbotex, mainprogram->ow[stage], mainprogram->oh[stage], lut1, lut2,
+                                effect->params[2]->value, effect->params[3]->value, effect->params[4]->value);
+                    glUseProgram(mainprogram->ShaderProgram);
+
+                    mainprogram->uniformCache->setInt("interm", 2);
+                    mainprogram->uniformCache->setBool("usemask", umask);
+                    glBindFramebuffer(GL_FRAMEBUFFER, effect->fbo);
+                    glDrawBuffer_FBO();
+                    glClearColor(0.f, 0.f, 0.f, 0.f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    if (stage) glViewport(0, 0, mainprogram->ow[1], mainprogram->oh[1]);
+                    else glViewport(0, 0, mainprogram->ow[0], mainprogram->oh[0]);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, effect->tempfbotex);
+                    draw_direct(nullptr, black, -1.0f, 1.0f, 2.0f, -2.0f, lasteffect ? tc_dx_eff : 0.0f, lasteffect ? tc_dy_eff : 0.0f, lasteffect ? tc_scale_eff : 1.0f, op, 0, effect->tempfbotex, 0, 0, false, false, lasteffect ? tc_scaley_eff : 1.0f);
+                }
             } else if (effect->aistylnr != -1 && effect->onoffbutton->value) {
                 AIStyleEffect* aiEffect = dynamic_cast<AIStyleEffect*>(effect);
                 if (aiEffect) {
@@ -8310,8 +8347,41 @@ void the_loop() {
         mainprogram->lmover = false;
     }
 
+    mainprogram->mousewin = nullptr;
+    if (binsmain->floating && binsmain->floatset && binsmain->win) {
+        // Holding a mouse button (a drag) captures the mouse for the window it was pressed in: SDL then keeps reporting
+        // that window as the one with the mouse, with coordinates outside it, also when the mouse is over the other one.
+        // Dragging from one window to the other (and dropping there) needs the real window and position: from the
+        // global mouse position.
+        float gx = 0.0f, gy = 0.0f;
+        SDL_GetGlobalMouseState(&gx, &gy);
+        auto contains = [&](SDL_Window *w) {
+            int wx, wy, ww, wh;
+            SDL_GetWindowPosition(w, &wx, &wy);
+            SDL_GetWindowSize(w, &ww, &wh);
+            return gx >= wx && gx < wx + ww && gy >= wy && gy < wy + wh;
+        };
+        SDL_Window *foc = SDL_GetMouseFocus();
+        SDL_Window *target = nullptr;
+        if ((foc == mainprogram->mainwindow || foc == binsmain->win) && contains(foc)) target = foc;
+        else if (contains(binsmain->win)) target = binsmain->win;
+        else if (contains(mainprogram->mainwindow)) target = mainprogram->mainwindow;
+        if (target && target != foc && foc != nullptr) {
+            mainprogram->mousewin = target;
+            int wx, wy;
+            SDL_GetWindowPosition(target, &wx, &wy);
+            mainprogram->mx = (int)((gx - wx) * glob->dpiscale);
+            mainprogram->my = (int)((gy - wy) * glob->dpiscale);
+            mainprogram->binmx = mainprogram->mx;
+            mainprogram->binmy = mainprogram->my;
+        }
+    }
+
     if (binsmain->floating) {
-        if (SDL_GetMouseFocus() == binsmain->win) {
+        // (the enter/leave events of the windows can get lost, which left the main window with the other window's size
+        // for its boxes: clicks missed, menus appeared in the wrong place)
+        if (binsmain->floatset && binsmain->win) binsmain->inbinwin = (mainprogram->mouse_focus() == binsmain->win);
+        if (mainprogram->mouse_focus() == binsmain->win) {
             mainprogram->binmenuactivation = mainprogram->menuactivation;
             if (mainprogram->lmover) {
                 mainprogram->lmover = false;
@@ -8319,7 +8389,7 @@ void the_loop() {
             }
         }
     }
-    if (SDL_GetMouseFocus() != mainprogram->mainwindow) {
+    if (mainprogram->mouse_focus() != mainprogram->mainwindow) {
         // when in prefs or config_midipresets_init windows
         mainprogram->mx = -100;
         mainprogram->my = 100;
@@ -9690,7 +9760,7 @@ void the_loop() {
         }
     }
 
-    else if (mainprogram->binsroom && !binsmain->floating) {
+    else if (mainprogram->binsroom && !(binsmain->floating && binsmain->floatroom == 0)) {
         // big one this: this if decides if code for bins or mix screen is executed
         // the following statement is defined in bins.cpp
         // the 'true' value triggers the full version of this function: it draws the screen also
@@ -9700,7 +9770,7 @@ void the_loop() {
         display_mix();   // for NDI throughput of output monitors
     }
 
-    else if (mainprogram->styleroom && !binsmain->floating) {
+    else if (mainprogram->styleroom && !(binsmain->floating && binsmain->floatroom == 2)) {
         // big one this: this if decides if code for bins or mix screen is executed
         // the following statement is defined in bins.cpp
         // the 'true' value triggers the full version of this function: it draws the screen also
@@ -9714,7 +9784,7 @@ void the_loop() {
         display_mix();   // for NDI throughput of output monitors
     }
 
-    else if (mainprogram->genroom && !binsmain->floating) {
+    else if (mainprogram->genroom && !(binsmain->floating && binsmain->floatroom == 1)) {
         // Video generation room for ComfyUI integration
         if (mainprogram->fullscreen == FULLSCREEN_GENPREVIEW) {
             // the preview is shown fullscreen (drawn at the end of the frame): a click leaves it, and the room
@@ -9738,7 +9808,7 @@ void the_loop() {
         display_mix();   // for NDI throughput of output monitors
     }
 
-    else if (mainprogram->segmentationroom && !binsmain->floating) {
+    else if (mainprogram->segmentationroom && !(binsmain->floating && binsmain->floatroom == 3)) {
         // Segmentation room for SAM 3 masking
         mainsegmentationroom->handle();
         if (mainmix->adaptparam) {
@@ -10808,7 +10878,8 @@ void the_loop() {
 
     mainprogram->handle_globeffectmenu();
 
-    mainprogram->handle_layerdragmenu();
+    // (the floating window handles the menu it opened itself: the mouse position it was opened with is that window's)
+    if (!(mainprogram->layerdragmenu->state == 2 && mainprogram->layerdragmenufloat)) mainprogram->handle_layerdragmenu();
 
     mainprogram->handle_parammenu1();
 
@@ -10967,6 +11038,9 @@ void the_loop() {
             win->renderData.useWipe = false;
         }
 
+        // calibration LUT of the display this window is on
+        win->renderData.lut = mainprogram->output_lut(mainprogram->outputentries[i]->screen);
+
         // timecode latency calibration: the outputs flash instead of showing the mix
         if (GLuint caltex = timecode_calibration_tex()) {
             win->renderData.tex = caltex;
@@ -10985,15 +11059,32 @@ void the_loop() {
 
     // sync with bins window
     if (binsmain->floatingsync) {
+        // what the main thread queued so far (uniform values the floating window's thread relies on) must be executed first
+        glFlush();
+        const auto floatsync0 = std::chrono::steady_clock::now();
         {
             std::unique_lock<std::mutex> lock2(binsmain->syncmutex);
             binsmain->syncnow = true;
         }
         binsmain->sync.notify_all();
         std::unique_lock<std::mutex> lock(binsmain->syncendmutex);
-        binsmain->syncend.wait(lock, [&]{return binsmain->syncendnow;});
+        // (also ends when the thread left its loop meanwhile, e.g. right after CLOSE: nobody would signal then)
+        while (!binsmain->syncend.wait_for(lock, std::chrono::seconds(2), [&]{return binsmain->syncendnow || !binsmain->floatingsync;})) {
+            printf("[floating window] main thread still waiting for it: room %d, stage %d (1 = waiting for sync, 2 = room, 3 = queued elements, 4 = glFinish, 5 = swap)\n",
+                   binsmain->floatroom, (int)binsmain->floatstage);
+            fflush(stdout);
+        }
         binsmain->syncendnow = false;
+        {
+            std::unique_lock<std::mutex> lock3(binsmain->syncmutex);
+            if (!binsmain->floatingsync) binsmain->syncnow = false;
+        }
         lock.unlock();
+        {
+            // diagnostics for the flashing main window: a slow frame of the floating window shows up in the console
+            const int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - floatsync0).count();
+            if (ms > 30) printf("[floating window] its frame took %d ms (room %d)\n", ms, binsmain->floatroom);
+        }
 
         SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
     }
@@ -11327,8 +11418,8 @@ void the_loop() {
 
 
     if (mainprogram->fullscreen == -1 && !mainmix->retargeting) {
-        if (!binsmain->floating) {
-            // draw and handle wormgates
+        {
+            // draw and handle wormgates (not the ones to the room that is on the other display: see handle_wormgate())
             if (!mainprogram->binsroom && !mainprogram->styleroom && !mainprogram->genroom && !mainprogram->segmentationroom) {
                 mainprogram->handle_wormgate(0);
             }
@@ -11406,7 +11497,7 @@ void the_loop() {
     glEnable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
 
-    if (mainprogram->dragbinel && SDL_GetMouseFocus() != binsmain->win && mainprogram->layerdragmenu->state != 2) {
+    if (mainprogram->dragbinel && mainprogram->mouse_focus() != binsmain->win && mainprogram->layerdragmenu->state != 2) {
         // draw texture of element being dragged
         float boxwidth = 0.3f;
         float nmx = mainprogram->xscrtovtx(mainprogram->mx) + boxwidth / 2.0f;
@@ -13384,6 +13475,13 @@ int main(int argc, char* argv[]) {
     }
     mainprogram->ffgldir = mainprogram->appimagedir + "/usr/share/FFGL";
     mainprogram->isfdir = mainprogram->appimagedir + "/usr/share/ISF";
+    if (!std::filesystem::exists(mainprogram->isfdir) || !std::filesystem::is_directory(mainprogram->isfdir)) {
+        // not fatal: the native and FFGL effects still work
+        std::string isfmsg = "Can't find the ISF shader folder \"" + mainprogram->isfdir +
+                             "\".  The ISF effects and sources will not be available.";
+        printf("%s\n", isfmsg.c_str());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "EWOCvj2", isfmsg.c_str(), nullptr);
+    }
     mainprogram->compdir = mainprogram->appimagedir + "/usr/share/Compute Shaders";
     // User-writable effects dirs, searched alongside the bundled ones above (see
     // the loading loop further down) - the AppImage's own /usr/share is a
@@ -13426,6 +13524,14 @@ int main(int argc, char* argv[]) {
     // path — see Program::Program()). The ISF shaders are copied into
     // Contents/Resources/ISF at build time (see CMakeLists.txt).
     mainprogram->isfdir = mainprogram->resourcedir + "/ISF";
+    if (!std::filesystem::exists(mainprogram->isfdir) || !std::filesystem::is_directory(mainprogram->isfdir)) {
+        // not fatal: the native effects still work
+        std::string isfmsg = "Can't find the ISF shader folder \"" + mainprogram->isfdir +
+                             "\" in the app bundle.  The ISF effects and sources will not be available.  "
+                             "Please reinstall EWOCvj2.";
+        printf("%s\n", isfmsg.c_str());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "EWOCvj2", isfmsg.c_str(), nullptr);
+    }
     mainprogram->compdir = mainprogram->resourcedir + "/Compute Shaders";   // unused until the macOS port gets compute (GLES 3.0)
     // Contents/Resources is inside the (typically code-signed) app bundle, so
     // it's not somewhere a user can drop their own shaders in. Rather than
@@ -13585,6 +13691,22 @@ int main(int argc, char* argv[]) {
     mainprogram->uniformCache = new UniformCache(mainprogram->ShaderProgram);
     glUseProgram(mainprogram->ShaderProgram);
     mainprogram->set_shader_defaults();
+
+    // A copy of it for the thread of the floating window: sharing one program's uniform values between the main window's
+    // and that thread made the main window flash.  (Made here, while the shader files are found: set_shader() looks
+    // for them in the current directory.)
+    {
+        const GLuint mainprog = mainprogram->ShaderProgram;
+        UniformCache *maincache = mainprogram->uniformCache;
+        mainprogram->floatprogram = mainprogram->set_shader();
+        mainprogram->ShaderProgram = mainprogram->floatprogram;
+        mainprogram->uniformCache = new UniformCache(mainprogram->floatprogram);
+        mainprogram->set_shader_defaults();
+        mainprogram->floatcache = mainprogram->uniformCache;
+        mainprogram->ShaderProgram = mainprog;
+        mainprogram->uniformCache = maincache;
+        glUseProgram(mainprog);
+    }
 
 #ifdef USE_GLES
     mainprogram->boxShaderProgram = mainprogram->set_box_shader();
@@ -13942,6 +14064,8 @@ int main(int argc, char* argv[]) {
     // directory doesn't exist.
     mainprogram->isfloader.loadISFDirectory(mainprogram->userisfdir);
 #endif
+    // 3D LUTs for the LUT effect: scan the bundled folder and the user folder (see LUT.h), before any effect is made
+    lut::scan();
 #ifndef USE_GLES
     // Compute-shader generators (desktop GL 4.3+): bundled folder first, then the user folder on Linux.
     if (ComputeGenLoader::supported()) {
@@ -14675,6 +14799,15 @@ int main(int argc, char* argv[]) {
             mainprogram->menusseen.clear();
             mainprogram->menukey = 0;
         }
+        if (binsmain->floating && binsmain->floatset && binsmain->win) {
+            // text edits are started on the main window, but a click in the floating window gives that one the keyboard
+            // focus, and SDL only sends text input to a focused window that has it on: follow the edit state
+            const bool wanttext = mainprogram->renaming != EDIT_NONE;
+            if (wanttext != SDL_TextInputActive(binsmain->win)) {
+                if (wanttext) SDL_StartTextInput(binsmain->win);
+                else SDL_StopTextInput(binsmain->win);
+            }
+        }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             //SDL_PumpEvents();
@@ -14691,6 +14824,8 @@ int main(int argc, char* argv[]) {
                             // the mouse went into (if it's one of ours) has been processed too
                             mainprogram->pendingexittop = true;
                         }
+                        // (not when it is on another display: it overlaps nothing there, and raising it takes the focus from
+                        // this window, which a click in it gives anyway)
                         if (binsmain->floating) SDL_RaiseWindow(binsmain->win);
                     }
                     if (binsmain->floating) {
@@ -15299,6 +15434,7 @@ int main(int argc, char* argv[]) {
                     }
                     if (e.key.key == SDLK_ESCAPE) {
                         mainprogram->fullscreen = -1;
+                        mainprogram->genpreviewfloat = false;
 		                mainprogram->fullscreenlay = nullptr;
                         mainprogram->directmode = false;
                     } else if (e.key.key == SDLK_SPACE) {

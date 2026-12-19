@@ -13,6 +13,7 @@
 #endif
 
 class HdrPresent;
+namespace lut { struct Lut; }   // LUT.h
 
 class EWindow {
 	public:
@@ -21,6 +22,9 @@ class EWindow {
 		// HDR output on an SDR display: drawn into this float canvas first, then tone mapped to the window
 		GLuint sdrtex = 0, sdrfbo = 0;
 		int sdrw = 0, sdrh = 0;
+		// output calibration LUT (Program::outputluts): the picture is drawn into this canvas first, then run through the LUT
+		GLuint luttex = 0, lutfbo = 0;
+		int lutw = 0, luth = 0;
 		SDL_GLContext glc;
 		int w;
 		int h;
@@ -52,6 +56,7 @@ class EWindow {
 			int wipeDir = 0;          // Wipe direction
 			float wipeX = 0.0f;       // Wipe X position
 			float wipeY = 0.0f;       // Wipe Y position
+			const lut::Lut *lut = nullptr;   // calibration LUT of the display this window is on, or nullptr
 		} renderData;
 
 		~EWindow();

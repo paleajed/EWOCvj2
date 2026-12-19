@@ -875,6 +875,9 @@ void SegmentationRoom::handle()
         generateCheckerboard();
     }
 
+    // monitor target menu: the room on a second display
+    mainprogram->handle_roomfloat(3);
+
     // Update progress from backend.
     // Read while processing, and once more on the transition to idle so the
     // final status ("No objects detected", "Ready", etc.) is not missed.

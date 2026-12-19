@@ -186,6 +186,17 @@ deploy_additional_assets() {
         echo_warn "Compute Shaders directory not found at $SRC_DIR/Compute Shaders"
     fi
 
+    # Example 3D LUTs for the LUT effect (src/LUT/*.cube).  The app browses for LUTs in <appimage>/usr/share/LUT
+    # (lut::dir() in LUT.cpp).
+    if [ -d "$SRC_DIR/LUT" ]; then
+        echo_info "Copying LUTs..."
+        mkdir -p "$APPDIR/usr/share/LUT"
+        cp -r "$SRC_DIR/LUT"/. "$APPDIR/usr/share/LUT/"
+        echo_info "  - Deployed $(find "$APPDIR/usr/share/LUT" -name "*.cube" | wc -l) LUTs"
+    else
+        echo_warn "LUT directory not found at $SRC_DIR/LUT"
+    fi
+
     # Copy icon files for MIME types
     local icon_dir="$APPDIR/usr/share/icons/hicolor/256x256"
     mkdir -p "$icon_dir/apps"
@@ -402,6 +413,7 @@ show_summary() {
     echo_info "  ✓ Main executable: EWOCvj2"
     echo_info "  ✓ ISF shaders: $(find "$APPDIR/usr/share/ISF" -type f 2>/dev/null | wc -l) files"
     echo_info "  ✓ Compute shaders: $(find "$APPDIR/usr/share/Compute Shaders" -name "*.comp" 2>/dev/null | wc -l) files"
+    echo_info "  ✓ LUTs: $(find "$APPDIR/usr/share/LUT" -name "*.cube" 2>/dev/null | wc -l) files"
     echo_info "  ✓ Custom nodes: 2 packages (ComfyUI-SAM3, EWOCvj2-MogeMetricExport)"
     echo_info "  ✓ Workflows: Multiple backends (FLUX, Hunyuan, LTX variants)"
     echo_info "  ✓ Scripts: Python training/utility scripts"

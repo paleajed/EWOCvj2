@@ -105,6 +105,7 @@
 #include <chrono>
 #include <string>
 #include <map>
+namespace lut { struct Lut; }   // LUT.h
 #include <unordered_map>
 #include <tuple>
 #include <utility>
@@ -733,6 +734,10 @@ class Program {
 		GLuint boxShaderProgram;
 		GLuint EffectShaderPrograms[43];  // One program per effect (fxid 0-42)
 		UniformCache* uniformCache = nullptr;
+		// the floating window's own copy of the main shader program (and the cache of its uniforms): sharing one program's
+		// uniform values between the main window's and that window's thread made the main window flash
+		GLuint floatprogram = 0;
+		UniformCache* floatcache = nullptr;
 		UniformCache* boxUniformCache = nullptr;
         OptimizedRenderer *renderer = nullptr;
 		// Per-user root for everything EWOCvj2 stores besides its effects: <programData>/EWOCvj2/{ComfyUI,models,scripts,
@@ -785,6 +790,11 @@ class Program {
         std::vector<Layer*> ndiDisconnectedLayers;           // NDI layers whose source quit, replaced after frame
         SDL_Window *splashwindow = nullptr;
         SDL_Window *mainwindow = nullptr;
+        // The window the mouse is over while a floating window exists and SDL says otherwise: pressing a mouse button in
+        // a window captures the mouse for it, so during a drag from one window to the other SDL keeps reporting the first
+        // one (with coordinates outside it).  Set by the_loop() from the global mouse position.
+        SDL_Window *mousewin = nullptr;
+        SDL_Window *mouse_focus() { return mousewin ? mousewin : SDL_GetMouseFocus(); }
 		std::vector<EWindow*> mixwindows;
 		std::vector<Menu*> menulist;
 		std::vector<Menu*> actmenulist;
@@ -815,9 +825,13 @@ class Program {
         Menu *loopbackmenu = nullptr;
         Menu *mixtargetmenu = nullptr;
         Menu *bintargetmenu = nullptr;
+        bool layerdragmenufloat = false;   // the drop choice menu (LAYER / VIDEO / IMAGE) was opened by the floating window
+        bool bintargetmenufloat = false;   // the monitor menu was opened in the floating window (only that window handles it)
 		Menu *mixenginemenu = nullptr;
         Menu *livemenu = nullptr;
         Menu *auinmenu = nullptr;
+        Menu *outlutdevmenu = nullptr;      // "Set output LUT": the output devices, each with its own LUT submenu
+        std::vector<Menu*> outlutmenus;     // the LUT menus of the output devices (outlutmenu1, 2, ...)
 		Menu *wipemenu = nullptr;
 		Menu *transmenu = nullptr;      // layer transition: NONE + wipes
 		std::vector<std::string> transwipenames;                // wipe names (no submenu entries), ISF wipes last
@@ -881,6 +895,9 @@ class Program {
         bool mouse_exited_mainwindow_top();
 #define FULLSCREEN_GENPREVIEW 6     // fullscreen value: the generation room's preview (0-3 monitors, 5 a layer)
 		int fullscreen = -1;
+		// the gen room's preview fullscreen on the display the gen room floats on (instead of fullscreen = FULLSCREEN_GENPREVIEW,
+		// which is drawn on the main window): drawn by handle_binwin(), left with a click in that window or ESC
+		bool genpreviewfloat = false;
 		Layer *fullscreenlay = nullptr;
 		bool test = false;
 		float z = 0.0f;
@@ -1375,6 +1392,11 @@ class Program {
 		DIR *opendir = nullptr;
         bool submenuscreated = false;
         bool gotaudioinputs = false;
+        // Calibration LUT per output device (display name -> LUT name, see LUT.h); no entry = none.  It is applied to
+        // everything shown on that display's output windows (output_video()) and kept in the preferences, not in the project.
+        std::map<std::string, std::string> outputluts;
+        std::vector<std::string> outlutdevnames;   // display names in the output device menu
+        bool gotoutluts = false;
 		Boxx *masksback[2];
 		float frameinc = 0.0f;
 
@@ -1832,6 +1854,9 @@ class Program {
         void handle_monitormenu(int forcek = -1);	// forcek: carry out this monitor menu entry for the monitor in monitormenu->value, as if chosen (OSC)
         void make_mixtargetmenu();
         void handle_bintargetmenu();
+        std::string display_label(int index);   // the display name, with " 1", " 2", ... when several displays share it
+        const lut::Lut *output_lut(int screen);   // the calibration LUT of an output display (main thread), nullptr = none
+        void handle_roomfloat(int room = 0);   // the CHOOSE MONITOR / DOCK box of the style, gen and segment rooms; room: what floats (Bins::floatroom)
 		void handle_wipemenu();
 		void handle_transmenu();
 		void handle_laymenu1(int forceopt = -1);	// forceopt: carry out this layer menu entry (LAYMENU_OPTION) on mainmix->mouselayer, as if chosen (OSC)
@@ -1971,6 +1996,8 @@ class Program {
 #endif
         bool do_order_paths();
         void create_auinmenu();
+        void create_outlutmenu();
+        void handle_outlutmenu(int devindex, int lutindex);
 };
 
 

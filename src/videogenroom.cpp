@@ -3674,6 +3674,9 @@ void VideoGenRoom::handle() {
         return;
     }
 
+    // monitor target menu: the room on a second display
+    mainprogram->handle_roomfloat(1);
+
    // Process any pending output from ComfyUI (must be done in main thread for OpenGL)
     processPendingOutput(this);
 
@@ -4206,7 +4209,9 @@ void VideoGenRoom::handle() {
         }
         else if (this->menuoptions[k] == VGEN_FULLSCREEN) {
             // drawn by Program::handle_fullscreen(), left by clicking, doubleclicking or ESC
-            mainprogram->fullscreen = FULLSCREEN_GENPREVIEW;
+            // on the display the gen room floats on, when it does (see handle_binwin())
+            if (binsmain->floating && binsmain->floatroom == 1) mainprogram->genpreviewfloat = true;
+            else mainprogram->fullscreen = FULLSCREEN_GENPREVIEW;
         }
         else if (this->menuoptions[k] == VGEN_CLEARIMAGE) {
             switch (this->menuboxnr) {

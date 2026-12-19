@@ -787,6 +787,7 @@ struct PM {
     Boxx *segbox = nullptr, *promptbox = nullptr, *cancelbox = nullptr, *textbox = nullptr, *resolvebox = nullptr, *exposebox = nullptr, *cleanbox = nullptr;
     bool expose = false;   // the EXPOSE button is on: the beamer shows the exposure grey when it is not busy
     std::vector<int> dispidx;           // beamer option -> display index
+    std::vector<std::string> dispraw;   // beamer option -> the display's own name (without the " 1", " 2" of identical monitors)
     int lastcam2 = 0;
     int lastcam = 0, lastbeam = 0, lastknots = 0, lastcorner = 35, lastpreview = 0;
 
@@ -4642,15 +4643,17 @@ void refresh_device_lists() {
     P.beam->options.clear();
     P.beam->options.push_back("No beamer");
     P.dispidx.clear();
+    P.dispraw.clear();
     int numd = 0;
     SDL_DisplayID *ids = SDL_GetDisplays(&numd);
     if (ids) SDL_free(ids);
     int currdisp = EWOC_DisplayIDToIndex(SDL_GetDisplayForWindow(mainprogram->mainwindow));
     for (int i = 0; i < numd; i++) {
         if (i == currdisp) continue;
-        const char *nm = SDL_GetDisplayName(EWOC_DisplayIndexToID(i));
-        P.beam->options.push_back(nm ? nm : ("Display " + std::to_string(i)));
+        P.beam->options.push_back(mainprogram->display_label(i));
         P.dispidx.push_back(i);
+        const char *rawname = SDL_GetDisplayName(EWOC_DisplayIndexToID(i));
+        P.dispraw.push_back(rawname ? rawname : "");
     }
     if (P.cam->value >= (float) P.cam->options.size()) P.cam->value = 0.0f;
     if (P.beam->value >= (float) P.beam->options.size()) P.beam->value = 0.0f;
@@ -5548,6 +5551,9 @@ void projmap_ui() {
             return (i >= 1 && i < (int) p->options.size()) ? p->options[i] : std::string();
         };
         std::string camname = curname(P.cam), cam2name = curname(P.cam2), beamname = curname(P.beam);
+        // the display's own name as well: plugging in an identical second monitor renames "Foo" to "Foo 1" in the list
+        int beamsel = (int) (P.beam->value + 0.5f);
+        std::string beamraw = (beamsel >= 1 && beamsel - 1 < (int) P.dispraw.size()) ? P.dispraw[beamsel - 1] : std::string();
         refresh_device_lists();
         // (the choice stays on the same device when the lists changed order; a device that is gone leaves the choice as it is)
         auto reselect = [](Param *p, const std::string &nm, int &last) {
@@ -5559,6 +5565,13 @@ void projmap_ui() {
         reselect(P.cam, camname, P.lastcam);
         reselect(P.cam2, cam2name, P.lastcam2);
         reselect(P.beam, beamname, P.lastbeam);
+        if (!beamraw.empty() && (int) (P.beam->value + 0.5f) >= 1 && (int) (P.beam->value + 0.5f) < (int) P.beam->options.size() &&
+            P.beam->options[(int) (P.beam->value + 0.5f)] != beamname) {
+            // the name in the list changed: fall back to the display with the same own name (the first one when identical monitors)
+            for (int i = 0; i < (int) P.dispraw.size(); i++) {
+                if (P.dispraw[i] == beamraw) { P.beam->value = (float) (i + 1); P.lastbeam = i + 1; break; }
+            }
+        }
     }
     const bool showknots = (int) (P.method->value + 0.5f) == 1;   // (Knots and Corner threshold belong to the Knots curve method)
     for (int n = 0; n < 10; n++) {

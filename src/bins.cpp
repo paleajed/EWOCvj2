@@ -877,8 +877,8 @@ BinsMain::BinsMain() {
     this->floatbox->vtxcoords->w = 0.15f;
     this->floatbox->vtxcoords->h = 0.05f;
     this->floatbox->upvtxtoscr();
-    this->floatbox->tooltiptitle = "Float/dock bins screen ";
-    this->floatbox->tooltip = "Leftclick toggles between a docked bins screen (swapped with mix screen) or a floating bins screen (shown on a separate screen). ";
+    this->floatbox->tooltiptitle = "Show on / close second monitor ";
+    this->floatbox->tooltip = "Leftclick pops up a menu of monitors to show this room on (the main screen shows the mix screen meanwhile). On the second monitor, leftclick closes that screen again, leaving the main screen as it is. ";
 }
 
 void BinsMain::solve_nameclashes() {
@@ -1014,17 +1014,20 @@ void BinsMain::handle(bool draw) {
     }
     if (numd > 1) {
         draw_box(this->floatbox, -1);
-        if (this->floating) render_text("DOCK", white, this->floatbox->vtxcoords->x1 + 0.02f, this->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
+        const bool mine = this->floating && this->floatroom == 0;   // (another room may be the floating one)
+        if (mine) render_text("CLOSE", white, this->floatbox->vtxcoords->x1 + 0.02f, this->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
         else render_text("CHOOSE MONITOR", white, this->floatbox->vtxcoords->x1 + 0.02f, this->floatbox->vtxcoords->y1 + 0.01f, 0.00045f, 0.00075f);
         if (this->floatbox->in()) {
             if (mainprogram->leftmouse || mainprogram->rightmouse) {
-                if (!this->floating) {
+                if (!mine) {
+                    this->floatpending = 0;
                     std::vector<std::string> bintargets;
                     for (int i = 1; i < numd; i++) {
-                        bintargets.push_back(SDL_GetDisplayName(EWOC_DisplayIndexToID(i)));
+                        bintargets.push_back(mainprogram->display_label(i));
                     }
                     mainprogram->make_menu("bintargetmenu", mainprogram->bintargetmenu, bintargets);
                     mainprogram->bintargetmenu->state = 2;
+                    mainprogram->bintargetmenufloat = binsmain->inbin;
                     mainprogram->bintargetmenu->menux = mainprogram->mx;
                     mainprogram->bintargetmenu->menuy = mainprogram->my;
                 }
@@ -1581,7 +1584,9 @@ void BinsMain::handle(bool draw) {
 			if (this->menubinel) {
 				if (this->menubinel->name != "") full = true;
 			}
-			if (mainprogram->leftmousedown && !full && !this->inputtexes.size() && !mainprogram->intopmenu && mainprogram->renaming == EDIT_NONE && mainprogram->quitting == "") {
+			if (mainprogram->leftmousedown && !full && !this->inputtexes.size() && !mainprogram->intopmenu && mainprogram->renaming == EDIT_NONE && mainprogram->quitting == "" &&
+			    !this->floatbox->in() &&
+			    !(this->inbin && mainprogram->mouse_focus() != this->win)) {   // (nor for a click in the main window: the floating bins' frame sees it too, and a box select in progress turns every click there into a "mouse released over something else" (see the_loop()) - it stays dead) (not on the CHOOSE MONITOR / DOCK box: its click would count as the end of a box select)
 				if (!this->selboxing) {
 					this->selboxing = true;
 					this->selboxx = mainprogram->mx;
@@ -2971,7 +2976,7 @@ void BinsMain::handle(bool draw) {
 						}
 					}
 
-                    if (binel != this->currbinel && mainprogram->binsroom) {
+                    if (binel != this->currbinel && (mainprogram->binsroom || this->inbin)) {   // (inbin: the floating window shows the bins while the main window is somewhere else)
 						if (this->currbinel)
 						{
 							this->binpreview = false;
@@ -3179,6 +3184,7 @@ void BinsMain::handle(bool draw) {
 			else
         	{
         		mainprogram->layerdragmenu->state = 2;
+        		mainprogram->layerdragmenufloat = this->inbin;
         		mainprogram->layerdragmenu->menux = mainprogram->mx;
         		mainprogram->layerdragmenu->menuy = mainprogram->my;
         		this->menubinel = this->currbinel;

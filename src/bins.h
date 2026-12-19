@@ -85,7 +85,12 @@ class BinsMain {
 
         Boxx* floatbox;
         bool floating = false;
+        int floatpending = 0;       // the room whose monitor menu is open (becomes floatroom when a monitor is chosen)
+        int floatroom = 0;         // what the floating window shows: 0 = the bins, 1 = the gen room, 2 = the style room,
+                                    // 3 = the segment room (see Program::handle_roomfloat)
         bool floatingsync = false;
+        volatile int floatstage = 0;   // where the floating thread is in its frame (diagnostics for a hang: 1 = waiting for the
+                                        // main thread, 2 = running the room, 3 = drawing the queued elements, 4 = glFinish, 5 = swap)
         bool floatset = false;
         bool inbin = false;
         bool inbinwin = false;

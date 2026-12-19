@@ -154,6 +154,40 @@ On the extreme right of the bins screen, you find the wormgates to other rooms. 
 
 ### 
 
+### Second monitor
+
+With more than one display connected, the bins room, the style room, the gen room and the segment room can each be moved to a second monitor, leaving the main screen free for the mix room (or any other room).  The mix room itself always stays on the main screen.  This is handy for browsing bins or generating content on one screen while the mix stays in view on the other, for instance on a laptop with a monitor or beamer attached.
+
+**Moving a room to the second monitor**
+
+- Click the CHOOSE MONITOR box at the top of the room (top right in the bins room) and pick one of the displays in the menu that pops up.  Identical display names are told apart by a number added to their name.  The room now runs in a window of its own on that display, with the same controls it has on the main screen.
+
+- The main screen is left as it was.  Use the wormgates to take the main screen to any other room; a room that is on the second monitor can't be opened on the main screen at the same time, so its wormgate is not shown there.
+
+- Only one room at a time can be on the second monitor.  Choosing CHOOSE MONITOR in another room sends that room there instead.
+
+**The room on the second monitor**
+
+- It has its own wormgates, which work on that monitor only: from the bins room they lead to the style, gen and segment rooms, from those rooms back to the bins room.  Rooms the main screen is currently showing are left out.  Dragging content into a wormgate switches room as soon as the mouse goes into the gate, while moving towards the screen edge; coming back in through the gate doesn't switch.
+
+- The box that opened the monitor menu now says CLOSE.  Clicking it (in the room on the second monitor) closes that window; the main screen stays as it is.
+
+- Text entry, menus and dragging work like on the main screen.
+
+**Dragging between the monitors**
+
+Content can be dragged from one monitor to the other, as if it were one big screen: drag a layer from the mix room across to the bins room on the second monitor and drop it in a bin element (you get the usual choice between a layer file and a plain video or image), or drag a bin element the other way into the mix room, a shelf or a layer.  The dragged thumbnail follows the mouse over both monitors.  This works with the other rooms too, for instance dropping a bin element into the gen room's input boxes.
+
+**Good to know**
+
+- The fullscreen preview of the gen room runs on the monitor the gen room is on.
+
+- Moving a room to another monitor does not change the project; which room is where is not saved.
+
+- Each extra window is drawn in lockstep with the main window, so very heavy rooms on a slow graphics card can lower the frame rate of the mix a little.
+
+### 
+
 ### Layer elements
 
 EWOCvj 2 uses the concept of “layer files” to assemble all parameters of a certain layer you set up in the mixing part into an open- and saveable file format. So its effects plus parameters plus all masks plus  its playing state plus its loop settings and all

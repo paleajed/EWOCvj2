@@ -94,6 +94,8 @@ add_executable(EWOCvj2 WIN32 ${MACOS_BUNDLE_FLAG}
         ISFLoader.cpp
         ComputeGen.h
         ComputeGen.cpp
+        LUT.h
+        LUT.cpp
         UniformCache.cpp
         DxvUnpack.cpp
         DxvUnpack.h
@@ -456,6 +458,16 @@ if (WIN32)
         COMMENT "Deploying compute shader generators into %ProgramData%/Compute Shaders"
     )
 
+    # Example 3D LUTs for the LUT effect (src/LUT/*.cube, see LUT.h).  Like the ISF, FFGL and Compute Shaders folders they
+    # live in %ProgramData% (mainprogram->systemData + "/LUT"), where the effect's file browser opens.  Same always-run
+    # target as above; the Windows installer script (outside this repo) has to ship the same folder.
+    add_custom_target(DeployLUT ALL
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/LUT"
+            "$ENV{ProgramData}/LUT"
+        COMMENT "Deploying example LUTs into %ProgramData%/LUT"
+    )
+
     # src/custom_nodes/ is meant to be deployed into ComfyUI's own custom_nodes/ the same way
     # ComfyUI-SAM3 is (see start.cpp's runtime copy step, "custom ComfyUI nodes... bundled into
     # Contents/Resources/custom_nodes") - but that copy step reads from mainprogram->resourcedir,
@@ -507,6 +519,7 @@ if (WIN32)
             "$ENV{LOCALAPPDATA}/EWOCvj2/ComfyUI/workflows"
         COMMENT "Deploying scripts and ComfyUI workflows into %LOCALAPPDATA%/EWOCvj2"
     )
+
 endif (WIN32)
 
 if (UNIX AND NOT APPLE)
@@ -882,6 +895,9 @@ if (APPLE)
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/ISF"
             "$<TARGET_BUNDLE_CONTENT_DIR:EWOCvj2>/Resources/ISF"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/LUT"
+            "$<TARGET_BUNDLE_CONTENT_DIR:EWOCvj2>/Resources/LUT"
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/scripts"
             "$<TARGET_BUNDLE_CONTENT_DIR:EWOCvj2>/Resources/scripts"
@@ -1450,6 +1466,7 @@ if (UNIX AND NOT APPLE)
 
     install(DIRECTORY ISF DESTINATION share)
     install(DIRECTORY "Compute Shaders" DESTINATION share)
+    install(DIRECTORY "LUT" DESTINATION share)
 
     # Scripts, workflows, and custom ComfyUI nodes — start.cpp copies these from
     # resourcedir (appimagedir/usr/share/ewocvj2) to programData on every launch.

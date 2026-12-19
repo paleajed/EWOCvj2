@@ -75,6 +75,7 @@ extern "C" {
 #include "HapHdr.h"
 #include "RawStream.h"
 #include "AIStyleTransfer.h"
+#include "LUT.h"
 
 
 inline const char* av_err2str_cpp(int errnum) {
@@ -1438,6 +1439,9 @@ std::string Effect::get_namestring() {
         case 41:
             effstr = "CHROMASTRETCH";
             break;
+        case 43:
+            effstr = "LUT";
+            break;
     }
 
     if (type >= 1000 and type < 2000) {   // FFGL
@@ -1495,6 +1499,9 @@ void Mixer::copy_effects(Layer* slay, Layer* dlay, bool comp) {
 				Param* cpar = dlay->effects[m][j]->params[k];
 				lp1->parmap[par] = cpar;
 				cpar->value = par->value;
+				if (par->type == FF_TYPE_TEXT || par->type == FF_TYPE_FILE) {
+					cpar->valuestr = par->valuestr;
+				}
 				if (par->type == ISFLoader::PARAM_COLOR) {
 					memcpy(cpar->colvalue, par->colvalue, sizeof(par->colvalue));
 				}
@@ -1581,6 +1588,62 @@ ChromastretchEffect::ChromastretchEffect() {
     param->effect = this;
     param->box->tooltiptitle = "Chromastretch factor";
     param->box->tooltip = "Factor used for chromastretch - between 0.0 and 1.0 ";
+    this->params.push_back(param);
+}
+
+// LUT1 and LUT2 are option params listing the available LUTs (lut::names(), "(none)" = the identity LUT first).
+// INTENSITY1/2 are the strengths of the LUTs, CROSSFADE fades from LUT1 (0) to LUT2 (1).  Projects store the LUT by name.
+LUTEffect::LUTEffect() {
+    this->type = LUT;
+    this->numrows = 2;
+    for (int i = 0; i < 2; i++) {
+        Param *param = new Param;
+        param->name = i == 0 ? "LUT1" : "LUT2";
+        param->type = FF_TYPE_OPTION;
+        param->options = lut::names();
+        param->value = 0.0f;
+        param->deflt = 0.0f;
+        param->range[0] = 0.0f;
+        param->range[1] = (float)(param->options.size() - 1);
+        param->sliding = false;
+        param->shadervar = i == 0 ? "lutoption1" : "lutoption2";
+        param->effect = this;
+        param->box->acolor[0] = 0.5f;
+        param->box->acolor[1] = 0.5f;
+        param->box->acolor[2] = 0.5f;
+        param->box->tooltiptitle = i == 0 ? "LUT 1 " : "LUT 2 ";
+        param->box->tooltip = "Leftclick to choose a 3D LUT. (none) is the identity LUT. LUTs are the .cube files in the LUT "
+                              "folders. ";
+        this->params.push_back(param);
+    }
+    for (int i = 0; i < 2; i++) {
+        Param *param = new Param;
+        param->nextrow = (i == 0);
+        param->name = i == 0 ? "INTENSITY1" : "INTENSITY2";
+        param->value = 1.0f;
+        param->deflt = 1.0f;
+        param->range[0] = 0.0f;
+        param->range[1] = 1.0f;
+        param->sliding = true;
+        param->shadervar = i == 0 ? "lutintensity1" : "lutintensity2";
+        param->effect = this;
+        param->box->tooltiptitle = i == 0 ? "LUT 1 intensity " : "LUT 2 intensity ";
+        param->box->tooltip = i == 0 ? "Strength of LUT 1 - between 0.0 (original colors) and 1.0 (full LUT) "
+                                     : "Strength of LUT 2 - between 0.0 (original colors) and 1.0 (full LUT) ";
+        this->params.push_back(param);
+    }
+    Param *param;
+    param = new Param;
+    param->name = "CROSSFADE";
+    param->value = 0.0f;
+    param->deflt = 0.0f;
+    param->range[0] = 0.0f;
+    param->range[1] = 1.0f;
+    param->sliding = true;
+    param->shadervar = "lutcrossfade";
+    param->effect = this;
+    param->box->tooltiptitle = "LUT crossfade ";
+    param->box->tooltip = "Fades from LUT 1 (0.0) to LUT 2 (1.0). A LUT that is not set counts as the original colors. ";
     this->params.push_back(param);
 }
 
@@ -2970,7 +3033,11 @@ Effect* Layer::do_add_effect(EFFECT_TYPE type, int pos, bool comp, bool cat, int
 	float wi = (0.7f - mainprogram->numw - 0.048f - textw) / 4.0f;
 	for (int i = 0; i < effect->params.size(); i++) {
 		Param* param = effect->params[i];
-		param->box->tooltip += " - Leftdrag sets value. Doubleclicking allows numeric entry. ";
+		// only numeric params are dragged or typed into (not option, text, file or event params)
+		if (param->type != FF_TYPE_OPTION && param->type != FF_TYPE_TEXT && param->type != FF_TYPE_FILE &&
+			param->type != FF_TYPE_EVENT && param->type != ISFLoader::PARAM_EVENT && param->type != ISFLoader::PARAM_LONG) {
+			param->box->tooltip += " - Leftdrag sets value. Doubleclicking allows numeric entry. ";
+		}
 
 		if (type < 1000)
 		{
@@ -2979,6 +3046,7 @@ Effect* Layer::do_add_effect(EFFECT_TYPE type, int pos, bool comp, bool cat, int
 				wi = (0.7f - mainprogram->numw - 0.03f) / 4.0;
 			}
 			param->box->vtxcoords->w = wi;
+			if (effect->type == LUT && i < 2) param->box->vtxcoords->w = wi * 1.4f;   // LUT names need a wider box
 		}
 	}
 	/* reminder : OSC system
@@ -13232,6 +13300,7 @@ void Mixer::open_mix(const std::string path, bool alive, bool loadevents, ShelfC
             mainprogram->defer_or_run([=]() { mainmix->set_mixwipeisf(dpm, isfnr); });
         }
         if (istring == "WIPEX") {
+
             safegetline(rfile, istring);
             const float v = std::stof(istring);
             mainprogram->defer_or_run([=]() { mainmix->wipex[dpm]->value = v; });
@@ -18399,6 +18468,11 @@ Layer* Mixer::read_layers(std::istream &rfile, const std::string result, std::ve
                                 else if (par->type == FF_TYPE_TEXT || par->type == FF_TYPE_FILE) {
                                     par->valuestr = istring;
                                 }
+                                else if (eff->type == LUT && par->type == FF_TYPE_OPTION) {
+                                    // a LUT is stored by name: the list of LUTs may have changed since (not found = none)
+                                    auto lutit = std::find(par->options.begin(), par->options.end(), istring);
+                                    par->value = lutit == par->options.end() ? 0.0f : (float)(lutit - par->options.begin());
+                                }
                                 else {
                                     par->value = std::stof(istring);
                                 }
@@ -18673,6 +18747,11 @@ Layer* Mixer::read_layers(std::istream &rfile, const std::string result, std::ve
                                 }
                                 else if (par->type == FF_TYPE_TEXT || par->type == FF_TYPE_FILE) {
                                     par->valuestr = istring;
+                                }
+                                else if (eff->type == LUT && par->type == FF_TYPE_OPTION) {
+                                    // a LUT is stored by name: the list of LUTs may have changed since (not found = none)
+                                    auto lutit = std::find(par->options.begin(), par->options.end(), istring);
+                                    par->value = lutit == par->options.end() ? 0.0f : (float)(lutit - par->options.begin());
                                 }
                                 else {
                                     par->value = std::stof(istring);
@@ -19546,6 +19625,9 @@ std::vector<std::string> Mixer::write_layer(Layer* lay, std::ostream& wfile, boo
                 wfile << std::to_string(par->colvalue[2]) << "\n";
             } else if (par->type == FF_TYPE_TEXT || par->type == FF_TYPE_FILE) {
                 wfile << "VAL\n" << par->valuestr << "\n";
+            } else if (eff->type == LUT && par->type == FF_TYPE_OPTION) {
+                int lutidx = std::clamp((int)(par->value + 0.5f), 0, (int)par->options.size() - 1);
+                wfile << "VAL\n" << par->options[lutidx] << "\n";   // by name, see the loader
             } else {
                 wfile << "VAL\n" << std::to_string(par->value) << "\n";
             }
@@ -19678,6 +19760,9 @@ std::vector<std::string> Mixer::write_layer(Layer* lay, std::ostream& wfile, boo
                 wfile << std::to_string(par->colvalue[2]) << "\n";
             } else if (par->type == FF_TYPE_TEXT || par->type == FF_TYPE_FILE) {
                 wfile << "VAL\n" << par->valuestr << "\n";
+            } else if (eff->type == LUT && par->type == FF_TYPE_OPTION) {
+                int lutidx = std::clamp((int)(par->value + 0.5f), 0, (int)par->options.size() - 1);
+                wfile << "VAL\n" << par->options[lutidx] << "\n";   // by name, see the loader
             } else {
                 wfile << "VAL\n" << std::to_string(par->value) << "\n";
             }
@@ -21401,6 +21486,9 @@ Effect* new_effect(Layer *lay, EFFECT_TYPE type, int ffglnr, int isfnr, int aist
             break;
         case CHROMASTRETCH:
             return new ChromastretchEffect;
+            break;
+        case LUT:
+            return new LUTEffect;
             break;
         case AI_STYLE:
             return new AIStyleEffect;

@@ -1049,7 +1049,7 @@ void refresh_disps() {
         for (size_t i = 0; i < same.size(); i++) if (same[i]->idx == in.idx) ord = (int) i;
         Disp d;
         d.idx = in.idx;
-        d.name = in.name;
+        d.name = mainprogram->display_label(in.idx);   // shown: identical monitors get " 1", " 2", ... (the key below stays as saved)
         d.w = in.w > 0 ? in.w : 1920;
         d.h = in.h > 0 ? in.h : 1080;
         d.key = in.name + " " + std::to_string(in.w) + "x" + std::to_string(in.h) + " #" + std::to_string(ord);

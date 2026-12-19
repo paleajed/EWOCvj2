@@ -60,6 +60,8 @@ typedef enum
 	MIRROR = 39,
     BOXBLUR = 40,
     CHROMASTRETCH = 41,
+    // 42 is the "UPSCALING" menu entry (no effect class of its own)
+    LUT = 43,
 	FFGL = 1000,
 	ISF = 1000,
 	AI_STYLE = 3000,
@@ -391,6 +393,12 @@ public:
 class ChromastretchEffect : public Effect {
 public:
     ChromastretchEffect();
+};
+
+// 3D LUT colour grading (see LUT.h).  params: 0 LUT1 (option), 1 LUT2 (option), 2 INTENSITY1, 3 INTENSITY2, 4 CROSSFADE
+class LUTEffect : public Effect {
+public:
+    LUTEffect();
 };
 
 class FFGLEffect : public Effect {
