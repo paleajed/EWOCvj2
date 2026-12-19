@@ -4808,22 +4808,13 @@ void Program::handle_float_topbar() {
 #endif
 }
 
-void handle_binwin() {
-    SDL_GL_MakeCurrent(binsmain->win, binsmain->glc);
-    // The main thread waits for this window's frame every frame, so a swap that waits for the display's refresh would be
-    // added to the main loop's frame time (a 30 fps project then drops below it).
-    SDL_GL_SetSwapInterval(0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDrawBuffer_Back();
+void draw_queued_elements(std::vector<GUI_Element*> &elems, GLuint vao);   // start.cpp
 
-    binsmain->floatingsync = true;
-    while (binsmain->floating) {
-        std::unique_lock<std::mutex> lock(binsmain->syncmutex);
-        binsmain->floatstage = 1;
-        binsmain->sync.wait(lock, [&] { return binsmain->syncnow; });
-        binsmain->syncnow = false;
-        lock.unlock();
-        binsmain->floatstage = 2;
+// One frame of the floating window.  On the Mac it runs on the main thread ('inlinemode', with this window's context made
+// current for it): the main thread waits for the frame anyway, and with two threads on two contexts the graphics layer
+// there (ANGLE) mixed the state of the contexts up (the boxes of this window were drawn with the main window's uniforms and
+// textures, and the other way round).
+static void binwin_frame(bool inlinemode) {
 
         int bumx = mainprogram->mx;
         int bumy = mainprogram->my;
@@ -4862,6 +4853,33 @@ void handle_binwin() {
         // window later in the frame (a room, unlike the bins, draws most of its UI unqueued)
         const bool budirectmode = mainprogram->directmode;
         mainprogram->directmode = true;
+        // (Mac, where the frame runs on the main thread: ANGLE is slow at many small draws, so this window's boxes and text
+        // are queued into batch slots above the main window's own - which the main thread has queued some of already
+        // this frame - and drawn in a few passes below, as the main window does)
+        const bool budfloatbatching = mainprogram->floatbatching;
+        const int bucurrbatch = mainprogram->currbatch, butextcurrbatch = mainprogram->textcurrbatch;
+        const float buboxz = mainprogram->boxz;
+        const int fbslot = std::max(mainprogram->currbatch, mainprogram->textcurrbatch) + 1;
+        if (inlinemode) {
+            mainprogram->directmode = false;
+            mainprogram->floatbatching = true;
+            mainprogram->bdvptr[fbslot] = mainprogram->bdcoords[fbslot];
+            mainprogram->bdtcptr[fbslot] = mainprogram->bdtexcoords[fbslot];
+            mainprogram->bdcptr[fbslot] = mainprogram->bdcolors[fbslot];
+            mainprogram->bdtptr[fbslot] = mainprogram->bdtexes[fbslot];
+            mainprogram->bdrptr[fbslot] = mainprogram->bdround[fbslot];
+            mainprogram->bdtnptr[fbslot] = mainprogram->boxtexes[fbslot];
+            mainprogram->countingtexes[fbslot] = 0;
+            mainprogram->currbatch = fbslot;
+            mainprogram->boxz = 0.0f;
+            mainprogram->textbdvptr[fbslot] = mainprogram->textbdcoords[fbslot];
+            mainprogram->textbdtcptr[fbslot] = mainprogram->textbdtexcoords[fbslot];
+            mainprogram->textbdcptr[fbslot] = mainprogram->textbdcolors[fbslot];
+            mainprogram->textbdtptr[fbslot] = mainprogram->textbdtexes[fbslot];
+            mainprogram->textbdtnptr[fbslot] = mainprogram->textboxtexes[fbslot];
+            mainprogram->textcountingtexes[fbslot] = 0;
+            mainprogram->textcurrbatch = fbslot;
+        }
         // the boxes of this frame are made for this window's size (Boxx::upvtxtoscr()), whatever the mouse enter/leave
         // events (which toggle inbinwin, also while the windows raise each other) made of it
         const bool buinbinwin = binsmain->inbinwin;
@@ -4990,6 +5008,70 @@ void handle_binwin() {
             mainprogram->frontbatch = false;
         }
         binsmain->floatstage = 3;
+        if (inlinemode) {
+            // draw what was queued into the batch slots of this window (see above)
+            mainprogram->floatbatching = false;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDrawBuffer_Back();
+            glViewport(0, 0, binsmain->globw, binsmain->globh);
+            if (!mainprogram->floatbdvao) {
+                glGenVertexArrays(1, &mainprogram->floatbdvao);
+                glBindVertexArray(mainprogram->floatbdvao);
+                glBindBuffer(GL_ARRAY_BUFFER, mainprogram->bdvbo);
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, nullptr);
+                glBindBuffer(GL_ARRAY_BUFFER, mainprogram->bdtcbo);
+                glEnableVertexAttribArray(1);
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8, nullptr);
+                glBindBuffer(GL_ARRAY_BUFFER, mainprogram->bdrdbo);
+                glEnableVertexAttribArray(2);
+                glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 16, nullptr);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mainprogram->bdibo);
+            }
+            static int bsf[2048];
+            static bool bsf_init = false;
+            if (!bsf_init) {
+                std::iota(bsf, bsf + mainprogram->maxboxtexes, 0);
+                bsf_init = true;
+            }
+            glEnable(GL_DEPTH_TEST);
+            glClearDepth(1.0f);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glDepthFunc(GL_LESS);
+#ifdef USE_GLES
+            glUseProgram(mainprogram->boxShaderProgram);
+            glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 2);
+            glBindTexture(GL_TEXTURE_2D, mainprogram->bdcoltex);
+            glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 1);
+            glBindTexture(GL_TEXTURE_2D, mainprogram->bdtextex);
+#else
+            mainprogram->uniformCache->setSamplerArray("boxSampler", bsf, mainprogram->maxboxtexes);
+            glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 2);
+            glBindTexture(GL_TEXTURE_BUFFER, mainprogram->bdcoltex);
+            glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 1);
+            glBindTexture(GL_TEXTURE_BUFFER, mainprogram->bdtextex);
+            mainprogram->uniformCache->setBool("glbox", true);
+#endif
+            glBindVertexArray(mainprogram->floatbdvao);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mainprogram->bdibo);
+            // (blending off, as for the main window's boxes: the default area colour of a Boxx is black with alpha 0, which
+            // is meant to come out black - text_render() switches blending on itself)
+            mainprogram->renderer->render(false, fbslot);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            mainprogram->renderer->text_render(fbslot);
+#ifndef USE_GLES
+            mainprogram->uniformCache->setBool("glbox", false);
+#else
+            glUseProgram(mainprogram->floatprogram ? mainprogram->floatprogram : mainprogram->ShaderProgram);
+#endif
+            glDisable(GL_DEPTH_TEST);
+            glEnable(GL_BLEND);
+            mainprogram->uniformCache->setBool("textmode", false);
+            mainprogram->currbatch = bucurrbatch;
+            mainprogram->textcurrbatch = butextcurrbatch;
+            mainprogram->boxz = buboxz;
+            glBindVertexArray(mainprogram->binvao);
+        }
         // What the room code did meanwhile (hovering a filled bin element opens a preview layer, which renders into
         // framebuffers of its own) may have left another framebuffer, viewport or shader program bound: the queued
         // elements (the yellow grid lines, the preview) would then end up elsewhere, for the frames that it happens.
@@ -5001,7 +5083,24 @@ void handle_binwin() {
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        // draw frontbatch one by one: lines, triangles, menus, drag tex
+        if (inlinemode && mainprogram->floatbdvao) {
+            // the queued elements (lines, triangles, menus, drag tex), batched as in the main window
+            std::vector<GUI_Element*> elems;
+            elems.swap(mainprogram->binguielems);
+            const int qcurrbatch = mainprogram->currbatch, qtextcurrbatch = mainprogram->textcurrbatch;
+            const float qboxz = mainprogram->boxz;
+            const bool qfrontbatch = mainprogram->frontbatch;
+            mainprogram->floatbatching = true;
+            draw_queued_elements(elems, mainprogram->floatbdvao);
+            mainprogram->floatbatching = false;
+            mainprogram->directmode = true;
+            mainprogram->frontbatch = qfrontbatch;
+            mainprogram->currbatch = qcurrbatch;
+            mainprogram->textcurrbatch = qtextcurrbatch;
+            mainprogram->boxz = qboxz;
+            glBindVertexArray(mainprogram->binvao);
+        }
+        // otherwise one by one: lines, triangles, menus, drag tex
         for (int i = 0; i < mainprogram->binguielems.size(); i++) {
             GUI_Element *elem = mainprogram->binguielems[i];
             if (elem->type == GUI_LINE) {
@@ -5051,6 +5150,7 @@ void handle_binwin() {
             mainprogram->leftmousedown = buleftmousedown;
         }
         mainprogram->directmode = budirectmode;
+        mainprogram->floatbatching = budfloatbatching;
         binsmain->inbinwin = buinbinwin;
         //glob->w = mainprogram->globw;
         //glob->h = mainprogram->globh;
@@ -5062,17 +5162,33 @@ void handle_binwin() {
         // main thread sends next (white boxes, black screens, depending on the GPU load).  Finish it before releasing
         // the main thread (as output_video() does).
         binsmain->floatstage = 4;
+#ifdef MACOS
+        // (one thread runs both contexts here: a flush hands the work over in order, without the CPU waiting for the GPU)
+        glFlush();
+#else
         glFinish();
-
-        {
+#endif
+        if (!inlinemode) {
             std::unique_lock<std::mutex> lock(binsmain->syncendmutex);
             binsmain->syncendnow = true;
+            lock.unlock();
+            binsmain->syncend.notify_all();
         }
-        binsmain->syncend.notify_all();
 
         binsmain->floatstage = 5;
         SDL_GL_SwapWindow(binsmain->win);
-    }
+}
+
+static void binwin_setup() {
+    SDL_GL_MakeCurrent(binsmain->win, binsmain->glc);
+    // The main thread waits for this window's frame every frame, so a swap that waits for the display's refresh would be
+    // added to the main loop's frame time (a 30 fps project then drops below it).
+    SDL_GL_SetSwapInterval(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer_Back();
+}
+
+static void binwin_teardown() {
     {
         // (the main thread may be waiting for a frame that will not come any more)
         std::unique_lock<std::mutex> lock(binsmain->syncendmutex);
@@ -5083,6 +5199,41 @@ void handle_binwin() {
     SDL_HideWindow(binsmain->win);
 
     binsmain->inbinwin = false;
+}
+
+#ifdef MACOS
+void Program::start_float_inline() {
+    binwin_setup();
+    binsmain->floatingsync = true;
+    SDL_GL_MakeCurrent(this->mainwindow, glc);
+}
+
+void Program::run_float_inline() {
+    // main thread, at the point of its frame where the thread of the window would be released
+    if (binsmain->floating) {
+        SDL_GL_MakeCurrent(binsmain->win, binsmain->glc);
+        binsmain->floatstage = 2;
+        binwin_frame(true);
+    }
+    else binwin_teardown();
+    SDL_GL_MakeCurrent(this->mainwindow, glc);
+}
+#endif
+
+void handle_binwin() {
+    binwin_setup();
+
+    binsmain->floatingsync = true;
+    while (binsmain->floating) {
+        std::unique_lock<std::mutex> lock(binsmain->syncmutex);
+        binsmain->floatstage = 1;
+        binsmain->sync.wait(lock, [&] { return binsmain->syncnow; });
+        binsmain->syncnow = false;
+        lock.unlock();
+        binsmain->floatstage = 2;
+        binwin_frame(false);
+    }
+    binwin_teardown();
 }
 
 
@@ -7206,10 +7357,23 @@ void Program::open_float_window(int display) {
                 place_output_window(binsmain->win, rc1);
             }
             else {
+                // (a maximized window - and a borderless one that fills its display counts as that - ignores both calls)
+                SDL_SetWindowFullscreen(binsmain->win, false);
+                SDL_RestoreWindow(binsmain->win);
                 SDL_SetWindowPosition(binsmain->win, rc1.x, rc1.y);
                 SDL_SetWindowSize(binsmain->win, w, h);
                 SDL_ShowWindow(binsmain->win);
+#ifndef MACOS
                 SDL_SyncWindow(binsmain->win);
+#else
+                for (int tries = 0; tries < 40; tries++) {
+                    SDL_PumpEvents();
+                    SDL_Delay(5);
+                    int cx = 0, cy = 0;
+                    SDL_GetWindowPosition(binsmain->win, &cx, &cy);
+                    if (cx == rc1.x && cy == rc1.y) break;
+                }
+#endif
             }
             int wi, he;
             SDL_GetWindowSizeInPixels(binsmain->win, &wi, &he);
@@ -7218,8 +7382,12 @@ void Program::open_float_window(int display) {
         }
 
         if (!wasfloating) {
+#ifdef MACOS
+            this->start_float_inline();
+#else
             std::thread binwin(handle_binwin);
             binwin.detach();
+#endif
         }
 
         SDL_GL_MakeCurrent(mainprogram->mainwindow, glc);
@@ -7254,6 +7422,7 @@ void Program::apply_screen_layout() {
     const bool first = !this->screenprefsapplied;
     this->screenprefsapplied = true;
 
+    int floatdisplay = -1;
     if (sec < 0) {
         // one screen: the main window only
         if (binsmain->floating) {
@@ -7274,7 +7443,7 @@ void Program::apply_screen_layout() {
             this->mainscreen = 0;
             this->place_rooms(r0, r1);
         }
-        this->open_float_window(this->mainscreen == 0 ? sec : prim);
+        floatdisplay = this->mainscreen == 0 ? sec : prim;   // (opened below, once the main window has left that display)
     }
 
     // the main window to the display of its screen
@@ -7284,12 +7453,42 @@ void Program::apply_screen_layout() {
         SDL_Rect rc = {0, 0, 0, 0};
 #ifdef MACOS
         SDL_GetDisplayBounds(target, &rc);
+        // (no SDL_SyncWindow() here: when the window doesn't reach the state asked for it waits for several seconds, each
+        // time; the state is polled for a limited time instead)
+        auto waitfor = [&](auto done, int maxms) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!done() && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < maxms) {
+                SDL_PumpEvents();
+                SDL_Delay(5);
+            }
+        };
+        // First try: the window stays fullscreen and only the display of its fullscreen mode changes, which SDL moves it
+        // for.  Each SDL call that has to wait for a fullscreen change here times out after 2.5 s (no notification comes
+        // for this kind of fullscreen window), so the fewer of them the better.
+        bool movedquick = false;
+        // (the native window first: SDL then finds what it waits for already done)
+        MacWindowUtils::moveWindowToRect(this->mainwindow, rc.x, rc.y, rc.w, rc.h);
+        for (int pump = 0; pump < 20; pump++) SDL_PumpEvents();
+        if (!(SDL_GetWindowFlags(this->mainwindow) & SDL_WINDOW_FULLSCREEN) && SDL_GetDisplayForWindow(this->mainwindow) == target) {
+            movedquick = true;   // (not a fullscreen window in SDL's eyes, and where it should be now)
+        }
+        else if (SDL_GetWindowFlags(this->mainwindow) & SDL_WINDOW_FULLSCREEN) {
+            if (const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(target)) {
+                SDL_SetWindowFullscreenMode(this->mainwindow, dm);
+                waitfor([&]() { return SDL_GetDisplayForWindow(this->mainwindow) == target; }, 200);
+                movedquick = SDL_GetDisplayForWindow(this->mainwindow) == target;
+            }
+        }
+        if (!movedquick) {
         SDL_SetWindowFullscreen(this->mainwindow, false);
-        SDL_SyncWindow(this->mainwindow);
+        waitfor([&]() { return !(SDL_GetWindowFlags(this->mainwindow) & SDL_WINDOW_FULLSCREEN); }, 2500);
         SDL_SetWindowPosition(this->mainwindow, rc.x, rc.y);
         SDL_SetWindowSize(this->mainwindow, rc.w, rc.h);
+        // the display it goes fullscreen on is named by the display of its fullscreen mode (as under Wayland)
+        if (const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(target)) SDL_SetWindowFullscreenMode(this->mainwindow, dm);
         SDL_SetWindowFullscreen(this->mainwindow, true);
-        SDL_SyncWindow(this->mainwindow);
+        waitfor([&]() { return (SDL_GetWindowFlags(this->mainwindow) & SDL_WINDOW_FULLSCREEN) && SDL_GetDisplayForWindow(this->mainwindow) == target; }, 3500);
+        }
 #else
         const char *drv = SDL_GetCurrentVideoDriver();
         if (drv && strcmp(drv, "wayland") == 0) {
@@ -7308,6 +7507,14 @@ void Program::apply_screen_layout() {
             SDL_SyncWindow(this->mainwindow);
         }
 #endif
+    }
+
+    // the floating window to the display the main window is not on (after the main window moved: dropped on a display
+    // where the main window still is, it ended up behind it)
+    if (floatdisplay >= 0) {
+        this->open_float_window(floatdisplay);
+        if (binsmain->win) SDL_RaiseWindow(binsmain->win);
+        SDL_RaiseWindow(this->mainwindow);
     }
 
     // output windows on displays that are screens now
@@ -14659,7 +14866,10 @@ void Program::attach_main_hdr() {
     this->mainhdr = HdrPresent::attach(this->mainwindow, SDL_GetDisplayForWindow(this->mainwindow));
     if (!this->mainhdr) return;
     this->mainhdr->make_screen(SDL_GL_GetCurrentContext());
-    if (this->mainhdr->begin()) glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    if (this->mainhdr->begin()) {
+        const GLenum drawbuf = GL_COLOR_ATTACHMENT0;
+        glDrawBuffers(1, &drawbuf);
+    }
 }
 
 void Program::swap_main_window() {

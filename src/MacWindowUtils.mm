@@ -33,6 +33,16 @@ void raiseAboveWindow(SDL_Window* windowToRaise, SDL_Window* referenceWindow) {
     [nsWindowToRaise makeKeyAndOrderFront:nil];
 }
 
+bool moveWindowToRect(SDL_Window* window, int x, int y, int w, int h) {
+    NSWindow* nsWindow = cocoaWindow(window);
+    if (!nsWindow || [[NSScreen screens] count] == 0) return false;
+    // Cocoa's origin is the bottom left of the primary display
+    const CGFloat primaryHeight = [[NSScreen screens] objectAtIndex:0].frame.size.height;
+    const NSRect frame = NSMakeRect(x, primaryHeight - (CGFloat)(y + h), w, h);
+    [nsWindow setFrame:frame display:YES];
+    return true;
+}
+
 bool setWindowLevelNormal(SDL_Window* window) {
     NSWindow* nsWindow = cocoaWindow(window);
     if (!nsWindow) return false;
@@ -79,6 +89,31 @@ void installActivationSelfHeal(SDL_Window* window) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:reassert];
+}
+
+void claimKeyboard(SDL_Window* window) {
+    NSWindow* nsWindow = cocoaWindow(window);
+    if (!nsWindow) return;
+    if (![NSApp isActive]) [NSApp activateIgnoringOtherApps:YES];
+    if (![nsWindow isKeyWindow]) [nsWindow makeKeyAndOrderFront:nil];
+}
+
+std::string keyboardState() {
+    NSWindow* key = [NSApp keyWindow];
+    std::string state = [NSApp isActive] ? "app active" : "app NOT active";
+    if (!key) return state + ", no key window";
+    state += std::string(", key window '") + [[key title] UTF8String] + "' (" + [NSStringFromClass([key class]) UTF8String] + ")";
+    NSResponder* first = key.firstResponder;
+    if (first) state += std::string(", first responder ") + [NSStringFromClass([first class]) UTF8String];
+    return state;
+}
+
+bool hasTextEditor(SDL_Window* window) {
+    NSWindow* nsWindow = cocoaWindow(window);
+    if (!nsWindow) return false;
+    // (the class is SDL's: SDL3TranslatorResponder)
+    NSResponder* first = nsWindow.firstResponder;
+    return first && [NSStringFromClass([first class]) containsString:@"TranslatorResponder"];
 }
 
 void activateAndMakeKey(SDL_Window* window) {

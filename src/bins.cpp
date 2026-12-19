@@ -1642,7 +1642,7 @@ void BinsMain::handle(bool draw) {
     seatbox.upvtxtoscr();
 	{
 		BoxRoundness round(mainprogram->paramroundness);
-		draw_box(&seatbox, -1);
+		draw_box(white, black, &seatbox, -1);
 	}
     render_text("Seatname:", white, 0.08f, -0.95f, 0.00075f, 0.0012f);
     if (seatbox.in()) {

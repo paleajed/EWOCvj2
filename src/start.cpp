@@ -19,6 +19,7 @@
 #endif
 
 #ifdef MACOS
+#include <unordered_map>
 #include "MacWindowUtils.h"
 #include "MacMenuBar.h"
 #include "MacMenuActions.h"
@@ -2898,6 +2899,18 @@ void register_line_draw(float* linec, float x1, float y1, float x2, float y2, bo
 	else mainprogram->guielems.push_back(gelem);
 }
 
+// The vertex buffer and VAO that draw_line() / draw_triangle() / draw_triangle_row() reuse, one set per GL context: VAOs
+// are not shared between contexts, and the floating window's frame runs on the main thread (on the Mac) with a context of
+// its own, so a per-thread cache would hand one window the VAO of the other.
+struct CtxVertexCache {
+    GLuint buf = 0, vao = 0;
+    size_t capacity = 0;
+};
+static CtxVertexCache &ctx_vertex_cache(int which) {
+    static thread_local std::unordered_map<void *, CtxVertexCache> caches[3];
+    return caches[which][(void *) SDL_GL_GetCurrentContext()];
+}
+
 void draw_line(gui_line *line) {
 	mainprogram->uniformCache->setBool("linetriangle", true);
 	mainprogram->uniformCache->setFloat4v("color", line->linec);
@@ -2946,7 +2959,8 @@ void draw_line(gui_line *line) {
     // line, every frame) - under macOS's GL-over-Metal translation that's a
     // real Metal object alloc/free each time. One persistent buffer reused
     // via glBufferSubData does the same job for a fraction of the cost.
-    static thread_local GLuint fvbuf = 0, fvao = 0;   // (VAOs are not shared between GL contexts: one per thread)
+    CtxVertexCache &cvc = ctx_vertex_cache(0);
+    GLuint &fvbuf = cvc.buf, &fvao = cvc.vao;
     if (fvbuf == 0) {
         glGenBuffers(1, &fvbuf);
         glGenVertexArrays(1, &fvao);
@@ -3145,7 +3159,7 @@ void draw_box(float* linec, float* areac, float x, float y, float wi, float he, 
     // In the floating window (handle_binwin()) everything is drawn straight away, whatever a room does with directmode (the
     // gen room switches it off again after its prompt box): batched draws would be flushed onto the main window.  Only the
     // front batch is still queued there, for that window's own pass over it.
-    if (((!mainprogram->startloop || mainprogram->directmode || binsmain->inbin) && !(binsmain->inbin && mainprogram->frontbatch)) || (!mainprogram->frontbatch && 0)) {
+    if (((!mainprogram->startloop || mainprogram->directmode || (binsmain->inbin && !mainprogram->floatbatching)) && !(binsmain->inbin && mainprogram->frontbatch)) || (!mainprogram->frontbatch && 0)) {
 		if (text && !circle) {
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -3411,7 +3425,8 @@ void draw_triangle(gui_triangle *triangle) {
 
     // Same reasoning as draw_line(): reuse one persistent buffer+VAO instead
     // of gen/delete-ing a fresh Metal object pair for every triangle.
-    static thread_local GLuint fvbuf = 0, fvao = 0;   // (VAOs are not shared between GL contexts: one per thread)
+    CtxVertexCache &cvc = ctx_vertex_cache(1);
+    GLuint &fvbuf = cvc.buf, &fvao = cvc.vao;
     if (fvbuf == 0) {
         glGenBuffers(1, &fvbuf);
         glGenVertexArrays(1, &fvao);
@@ -3467,8 +3482,9 @@ void draw_triangle_row(float* areac, float x1, float ystart, float yend, float x
         }
     }
 
-    static thread_local GLuint fvbuf = 0, fvao = 0;   // (VAOs are not shared between GL contexts: one per thread)
-    static thread_local size_t fvbufCapacity = 0;
+    CtxVertexCache &cvc = ctx_vertex_cache(2);
+    GLuint &fvbuf = cvc.buf, &fvao = cvc.vao;
+    size_t &fvbufCapacity = cvc.capacity;
     if (fvbuf == 0) {
         glGenBuffers(1, &fvbuf);
         glGenVertexArrays(1, &fvao);
@@ -8016,6 +8032,177 @@ static bool g_suppressFrameDelay = false;
 static std::function<void()> aiInstallScreen;
 static bool aiInstallInProgram = false;
 
+// Draws a queue of GUI elements (lines, triangles, boxes, circles) in order, with runs of boxes and straight lines
+// drawn together in one batch pass.  For the main window's front batch and for the floating window's ('vao' = the vertex
+// array of the batch buffers in the current context).  Uses batch slots above those in use.
+void draw_queued_elements(std::vector<GUI_Element*> &frontElems, GLuint vao) {
+    static int bs[2048];
+    static bool bs_initialized = false;
+    if (!bs_initialized) {
+        std::iota(bs, bs + mainprogram->maxboxtexes, 0);
+        bs_initialized = true;
+    }
+    bool haveFrontBoxes = false;
+
+    // Start frontbatch's accumulation in batch slots the main scene's own
+    // render() call (just above) never touched this frame, instead of
+    // rewinding the write pointer back into batch 0 and reusing it. Reusing
+    // an already-filled slot relies on every read in render() staying
+    // exactly bounded to the freshly-written portion - true today, but a
+    // landmine for the next person to touch that code. A genuinely unused
+    // slot has no such dependency. Each flush below claims the next fresh
+    // slot in turn (nextFrontBatch), rather than resetting back to the same
+    // one every time - the same reasoning applies between one frontbatch
+    // run and the next as it does between the main scene and frontbatch.
+    int nextFrontBatch = std::max(mainprogram->currbatch, mainprogram->textcurrbatch) + 1;
+    int currFrontBatch = nextFrontBatch;
+
+    auto resetFrontBoxBatch = [&]() {
+        currFrontBatch = nextFrontBatch++;
+        mainprogram->bdvptr[currFrontBatch] = mainprogram->bdcoords[currFrontBatch];
+        mainprogram->bdtcptr[currFrontBatch] = mainprogram->bdtexcoords[currFrontBatch];
+        mainprogram->bdcptr[currFrontBatch] = mainprogram->bdcolors[currFrontBatch];
+        mainprogram->bdtptr[currFrontBatch] = mainprogram->bdtexes[currFrontBatch];
+        mainprogram->bdrptr[currFrontBatch] = mainprogram->bdround[currFrontBatch];
+        mainprogram->bdtnptr[currFrontBatch] = mainprogram->boxtexes[currFrontBatch];
+        mainprogram->countingtexes[currFrontBatch] = 0;
+        mainprogram->currbatch = currFrontBatch;
+        mainprogram->boxz = 0.0f;
+        mainprogram->textbdvptr[currFrontBatch] = mainprogram->textbdcoords[currFrontBatch];
+        mainprogram->textbdtcptr[currFrontBatch] = mainprogram->textbdtexcoords[currFrontBatch];
+        mainprogram->textbdcptr[currFrontBatch] = mainprogram->textbdcolors[currFrontBatch];
+        mainprogram->textbdtptr[currFrontBatch] = mainprogram->textbdtexes[currFrontBatch];
+        mainprogram->textbdtnptr[currFrontBatch] = mainprogram->textboxtexes[currFrontBatch];
+        mainprogram->textcountingtexes[currFrontBatch] = 0;
+        mainprogram->textcurrbatch = currFrontBatch;
+        haveFrontBoxes = false;
+    };
+
+    auto flushFrontBoxBatch = [&]() {
+        if (!haveFrontBoxes) return;
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mainprogram->bdibo);
+#ifdef USE_GLES
+        glUseProgram(mainprogram->boxShaderProgram);
+        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 2);
+        glBindTexture(GL_TEXTURE_2D, mainprogram->bdcoltex);
+        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 1);
+        glBindTexture(GL_TEXTURE_2D, mainprogram->bdtextex);
+#else
+        mainprogram->uniformCache->setSamplerArray("boxSampler", bs, mainprogram->maxboxtexes);
+        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 2);
+        glBindTexture(GL_TEXTURE_BUFFER, mainprogram->bdcoltex);
+        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 1);
+        glBindTexture(GL_TEXTURE_BUFFER, mainprogram->bdtextex);
+        mainprogram->uniformCache->setBool("glbox", true);
+#endif
+        // enableBlend=true: these elements used to draw via the always-blend-on
+        // direct path (translucent overlays, drag preview) - unlike the main
+        // scene's opaque GUI batch, this pass must not disable blending.
+        // startBatchIndex=currFrontBatch: only scan/draw the slot this
+        // specific run just filled, not the main scene's batches below it,
+        // nor any earlier frontbatch run's slot.
+        mainprogram->renderer->render(true, currFrontBatch);
+        mainprogram->renderer->text_render(currFrontBatch);
+#ifndef USE_GLES
+        mainprogram->uniformCache->setBool("glbox", false);
+#else
+        glUseProgram(mainprogram->ShaderProgram);
+#endif
+        glEnable(GL_BLEND);
+        mainprogram->uniformCache->setBool("textmode", false);
+        resetFrontBoxBatch();
+    };
+
+    resetFrontBoxBatch();
+    mainprogram->directmode = false;
+    // draw_box()'s queueing check is `if (circle || mainprogram->frontbatch)`
+    // - the same flag used earlier this frame to defer elements into
+    // guielems in the first place. We're now flushing that queue, not
+    // populating it, so force it off: left true here, every "batched" box
+    // draw below would just get re-queued into guielems instead of actually
+    // landing in the batch arrays - nothing would render, and growing the
+    // vector we're iterating mid-loop besides.
+    mainprogram->frontbatch = false;
+    for (int i = 0; i < frontElems.size(); i++) {
+        GUI_Element *elem = frontElems[i];
+        if (elem == nullptr) continue;
+        if (elem->type == GUI_LINE) {
+            // Every line() call site in the live (non-node-graph) UI is
+            // strictly horizontal or vertical - only the dormant node-graph
+            // editor draws diagonals. Axis-aligned ones are just thin
+            // rectangles, so batch them straight in with the boxes (no
+            // flush needed) instead of paying for a separate draw call.
+            // A genuine diagonal (if that code ever wakes up) falls back
+            // to the old immediate draw_line() path unchanged.
+            gui_line *line = elem->line;
+            float dx = line->x2 - line->x1;
+            float dy = line->y2 - line->y1;
+            const float eps = 0.00001f;
+            if (fabsf(dy) < eps || fabsf(dx) < eps) {
+                GLint vp[4];
+                glGetIntegerv(GL_VIEWPORT, vp);
+                float thickx = 4.0f / (float)vp[2];  // 2px total, NDC units
+                float thicky = 4.0f / (float)vp[3];
+                float x, y, wi, he;
+                if (fabsf(dy) < eps) {
+                    x = std::min(line->x1, line->x2);
+                    wi = std::max(fabsf(dx), thickx);
+                    y = line->y1 - thicky * 0.5f;
+                    he = thicky;
+                } else {
+                    y = std::min(line->y1, line->y2);
+                    he = std::max(fabsf(dy), thicky);
+                    x = line->x1 - thickx * 0.5f;
+                    wi = thickx;
+                }
+                haveFrontBoxes = true;
+                draw_box(nullptr, line->linec, x, y, wi, he, -1);
+            } else {
+                flushFrontBoxBatch();
+                draw_line(line);
+            }
+            delete line;
+        }
+        else if (elem->type == GUI_TRIANGLE) {
+            flushFrontBoxBatch();
+            draw_triangle(elem->triangle);
+            delete elem->triangle;
+        } else {
+            // restore the roundness this box was queued with (draw_box/draw_direct read it from mainprogram)
+            mainprogram->boxroundness = elem->box->roundness;
+            for (int rv = 0; rv < 4; rv++) mainprogram->roundnessverts[rv] = elem->box->roundverts[rv];
+            if (elem->box->circle) {
+                // not representable as a batched quad - draw immediately,
+                // but only after any boxes queued ahead of it have landed
+                flushFrontBoxBatch();
+                mainprogram->directmode = true;
+                draw_box(elem->box->linec, elem->box->areac, elem->box->x, elem->box->y, elem->box->wi,
+                         elem->box->he, 0.0f, 0.0f, 1.0f, 1.0f, elem->box->circle, elem->box->tex, glob->w, glob->h,
+                         elem->box->text, elem->box->vertical, elem->box->inverted);
+                mainprogram->directmode = false;
+            } else if (elem->box->inverted) {
+                flushFrontBoxBatch();
+                mainprogram->directmode = true;
+                draw_box(elem->box->linec, elem->box->areac, elem->box->x, elem->box->y, elem->box->wi,
+                         elem->box->he, 0.0f, 0.0f, 1.0f, 1.0f, elem->box->circle, elem->box->tex, glob->w, glob->h,
+                         elem->box->text, elem->box->vertical, elem->box->inverted);
+                mainprogram->directmode = false;
+            } else {
+                haveFrontBoxes = true;
+                draw_box(elem->box->linec, elem->box->areac, elem->box->x, elem->box->y, elem->box->wi,
+                         elem->box->he, 0.0f, 0.0f, 1.0f, 1.0f, elem->box->circle, elem->box->tex, glob->w, glob->h,
+                         elem->box->text, elem->box->vertical, elem->box->inverted);
+            }
+            mainprogram->boxroundness = 0.0f;
+            for (int rv = 0; rv < 4; rv++) mainprogram->roundnessverts[rv] = true;
+            delete elem->box;
+        }
+        delete elem;
+    }
+    flushFrontBoxBatch();
+}
+
 void the_loop() {
     // Frame start time for training mode fps cap
     auto frameStart = std::chrono::high_resolution_clock::now();
@@ -8409,7 +8596,9 @@ void the_loop() {
         if ((foc == mainprogram->mainwindow || foc == binsmain->win) && contains(foc)) target = foc;
         else if (contains(binsmain->win)) target = binsmain->win;
         else if (contains(mainprogram->mainwindow)) target = mainprogram->mainwindow;
-        if (target && target != foc && foc != nullptr) {
+        // (only for these two windows: over a dialog - preferences, quit, MIDI - that lies on top of one of them, the click
+        // is the dialog's, and taking it for the window underneath let that one's controls swallow it)
+        if (target && target != foc && (foc == mainprogram->mainwindow || foc == binsmain->win)) {
             mainprogram->mousewin = target;
             int wx, wy;
             SDL_GetWindowPosition(target, &wx, &wy);
@@ -11003,7 +11192,10 @@ void the_loop() {
     mainprogram->handle_helpmenu();
 
     // the screens or their rooms changed (menus), or the first frame: the windows follow
-    if (mainprogram->layoutdirty || !mainprogram->screenprefsapplied) mainprogram->apply_screen_layout();
+    // (not from a frame pumped during native menu tracking: the run loop is in its tracking mode then, in which the fullscreen
+    // transitions of the main window never finish, and every SDL call that waits for one times out - 2.5 s each.  The next
+    // normal frame does it.)
+    if ((mainprogram->layoutdirty && !g_suppressFrameDelay) || !mainprogram->screenprefsapplied) mainprogram->apply_screen_layout();
 
     mainprogram->handle_lpstmenu();
 
@@ -11140,7 +11332,15 @@ void the_loop() {
     }
 
     // sync with bins window
+#ifdef MACOS
+    // (its frame runs here, on the main thread: see binwin_frame() in program.cpp)
     if (binsmain->floatingsync) {
+        mainprogram->run_float_inline();
+    }
+    if (false) {
+#else
+    if (binsmain->floatingsync) {
+#endif
         // what the main thread queued so far (uniform values the floating window's thread relies on) must be executed first
         glFlush();
         const auto floatsync0 = std::chrono::steady_clock::now();
@@ -11586,88 +11786,6 @@ void the_loop() {
     // wrongly land on screen after (on top of) elements queued behind it.
     // Lines/triangles no longer alloc/free a GPU buffer+VAO per call (see
     // draw_line/draw_triangle) but are otherwise still one draw call each.
-    bool haveFrontBoxes = false;
-
-    // Start frontbatch's accumulation in batch slots the main scene's own
-    // render() call (just above) never touched this frame, instead of
-    // rewinding the write pointer back into batch 0 and reusing it. Reusing
-    // an already-filled slot relies on every read in render() staying
-    // exactly bounded to the freshly-written portion - true today, but a
-    // landmine for the next person to touch that code. A genuinely unused
-    // slot has no such dependency. Each flush below claims the next fresh
-    // slot in turn (nextFrontBatch), rather than resetting back to the same
-    // one every time - the same reasoning applies between one frontbatch
-    // run and the next as it does between the main scene and frontbatch.
-    int nextFrontBatch = mainprogram->currbatch + 1;
-    int currFrontBatch = nextFrontBatch;
-
-    auto resetFrontBoxBatch = [&]() {
-        currFrontBatch = nextFrontBatch++;
-        mainprogram->bdvptr[currFrontBatch] = mainprogram->bdcoords[currFrontBatch];
-        mainprogram->bdtcptr[currFrontBatch] = mainprogram->bdtexcoords[currFrontBatch];
-        mainprogram->bdcptr[currFrontBatch] = mainprogram->bdcolors[currFrontBatch];
-        mainprogram->bdtptr[currFrontBatch] = mainprogram->bdtexes[currFrontBatch];
-        mainprogram->bdrptr[currFrontBatch] = mainprogram->bdround[currFrontBatch];
-        mainprogram->bdtnptr[currFrontBatch] = mainprogram->boxtexes[currFrontBatch];
-        mainprogram->countingtexes[currFrontBatch] = 0;
-        mainprogram->currbatch = currFrontBatch;
-        mainprogram->boxz = 0.0f;
-        mainprogram->textbdvptr[currFrontBatch] = mainprogram->textbdcoords[currFrontBatch];
-        mainprogram->textbdtcptr[currFrontBatch] = mainprogram->textbdtexcoords[currFrontBatch];
-        mainprogram->textbdcptr[currFrontBatch] = mainprogram->textbdcolors[currFrontBatch];
-        mainprogram->textbdtptr[currFrontBatch] = mainprogram->textbdtexes[currFrontBatch];
-        mainprogram->textbdtnptr[currFrontBatch] = mainprogram->textboxtexes[currFrontBatch];
-        mainprogram->textcountingtexes[currFrontBatch] = 0;
-        mainprogram->textcurrbatch = currFrontBatch;
-        haveFrontBoxes = false;
-    };
-
-    auto flushFrontBoxBatch = [&]() {
-        if (!haveFrontBoxes) return;
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mainprogram->bdibo);
-        glBindVertexArray(mainprogram->bdvao);
-#ifdef USE_GLES
-        glUseProgram(mainprogram->boxShaderProgram);
-        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 2);
-        glBindTexture(GL_TEXTURE_2D, mainprogram->bdcoltex);
-        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 1);
-        glBindTexture(GL_TEXTURE_2D, mainprogram->bdtextex);
-#else
-        mainprogram->uniformCache->setSamplerArray("boxSampler", bs, mainprogram->maxboxtexes);
-        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 2);
-        glBindTexture(GL_TEXTURE_BUFFER, mainprogram->bdcoltex);
-        glActiveTexture(GL_TEXTURE0 + mainprogram->maxtexes - 1);
-        glBindTexture(GL_TEXTURE_BUFFER, mainprogram->bdtextex);
-        mainprogram->uniformCache->setBool("glbox", true);
-#endif
-        // enableBlend=true: these elements used to draw via the always-blend-on
-        // direct path (translucent overlays, drag preview) - unlike the main
-        // scene's opaque GUI batch, this pass must not disable blending.
-        // startBatchIndex=currFrontBatch: only scan/draw the slot this
-        // specific run just filled, not the main scene's batches below it,
-        // nor any earlier frontbatch run's slot.
-        mainprogram->renderer->render(true, currFrontBatch);
-        mainprogram->renderer->text_render(currFrontBatch);
-#ifndef USE_GLES
-        mainprogram->uniformCache->setBool("glbox", false);
-#else
-        glUseProgram(mainprogram->ShaderProgram);
-#endif
-        glEnable(GL_BLEND);
-        mainprogram->uniformCache->setBool("textmode", false);
-        resetFrontBoxBatch();
-    };
-
-    resetFrontBoxBatch();
-    mainprogram->directmode = false;
-    // draw_box()'s queueing check is `if (circle || mainprogram->frontbatch)`
-    // - the same flag used earlier this frame to defer elements into
-    // guielems in the first place. We're now flushing that queue, not
-    // populating it, so force it off: left true here, every "batched" box
-    // draw below would just get re-queued into guielems instead of actually
-    // landing in the batch arrays - nothing would render, and growing the
-    // vector we're iterating mid-loop besides.
-    mainprogram->frontbatch = false;
     // Snapshot-and-clear rather than iterating mainprogram->guielems in
     // place: this app can re-enter the_loop() (the native-menu-tracking
     // pump, and apparently some file-dialog paths too) while an outer call
@@ -11681,83 +11799,7 @@ void the_loop() {
     // this loop's copy - and the objects it owns - are never touched by it.
     std::vector<GUI_Element*> frontElems;
     frontElems.swap(mainprogram->guielems);
-    for (int i = 0; i < frontElems.size(); i++) {
-        GUI_Element *elem = frontElems[i];
-        if (elem == nullptr) continue;
-        if (elem->type == GUI_LINE) {
-            // Every line() call site in the live (non-node-graph) UI is
-            // strictly horizontal or vertical - only the dormant node-graph
-            // editor draws diagonals. Axis-aligned ones are just thin
-            // rectangles, so batch them straight in with the boxes (no
-            // flush needed) instead of paying for a separate draw call.
-            // A genuine diagonal (if that code ever wakes up) falls back
-            // to the old immediate draw_line() path unchanged.
-            gui_line *line = elem->line;
-            float dx = line->x2 - line->x1;
-            float dy = line->y2 - line->y1;
-            const float eps = 0.00001f;
-            if (fabsf(dy) < eps || fabsf(dx) < eps) {
-                GLint vp[4];
-                glGetIntegerv(GL_VIEWPORT, vp);
-                float thickx = 4.0f / (float)vp[2];  // 2px total, NDC units
-                float thicky = 4.0f / (float)vp[3];
-                float x, y, wi, he;
-                if (fabsf(dy) < eps) {
-                    x = std::min(line->x1, line->x2);
-                    wi = std::max(fabsf(dx), thickx);
-                    y = line->y1 - thicky * 0.5f;
-                    he = thicky;
-                } else {
-                    y = std::min(line->y1, line->y2);
-                    he = std::max(fabsf(dy), thicky);
-                    x = line->x1 - thickx * 0.5f;
-                    wi = thickx;
-                }
-                haveFrontBoxes = true;
-                draw_box(nullptr, line->linec, x, y, wi, he, -1);
-            } else {
-                flushFrontBoxBatch();
-                draw_line(line);
-            }
-            delete line;
-        }
-        else if (elem->type == GUI_TRIANGLE) {
-            flushFrontBoxBatch();
-            draw_triangle(elem->triangle);
-            delete elem->triangle;
-        } else {
-            // restore the roundness this box was queued with (draw_box/draw_direct read it from mainprogram)
-            mainprogram->boxroundness = elem->box->roundness;
-            for (int rv = 0; rv < 4; rv++) mainprogram->roundnessverts[rv] = elem->box->roundverts[rv];
-            if (elem->box->circle) {
-                // not representable as a batched quad - draw immediately,
-                // but only after any boxes queued ahead of it have landed
-                flushFrontBoxBatch();
-                mainprogram->directmode = true;
-                draw_box(elem->box->linec, elem->box->areac, elem->box->x, elem->box->y, elem->box->wi,
-                         elem->box->he, 0.0f, 0.0f, 1.0f, 1.0f, elem->box->circle, elem->box->tex, glob->w, glob->h,
-                         elem->box->text, elem->box->vertical, elem->box->inverted);
-                mainprogram->directmode = false;
-            } else if (elem->box->inverted) {
-                flushFrontBoxBatch();
-                mainprogram->directmode = true;
-                draw_box(elem->box->linec, elem->box->areac, elem->box->x, elem->box->y, elem->box->wi,
-                         elem->box->he, 0.0f, 0.0f, 1.0f, 1.0f, elem->box->circle, elem->box->tex, glob->w, glob->h,
-                         elem->box->text, elem->box->vertical, elem->box->inverted);
-                mainprogram->directmode = false;
-            } else {
-                haveFrontBoxes = true;
-                draw_box(elem->box->linec, elem->box->areac, elem->box->x, elem->box->y, elem->box->wi,
-                         elem->box->he, 0.0f, 0.0f, 1.0f, 1.0f, elem->box->circle, elem->box->tex, glob->w, glob->h,
-                         elem->box->text, elem->box->vertical, elem->box->inverted);
-            }
-            mainprogram->boxroundness = 0.0f;
-            for (int rv = 0; rv < 4; rv++) mainprogram->roundnessverts[rv] = true;
-            delete elem->box;
-        }
-        delete elem;
-    }
-    flushFrontBoxBatch();
+    draw_queued_elements(frontElems, mainprogram->bdvao);
 
     Layer *lay = mainmix->currlay[!mainprogram->prevmodus];
 
@@ -14852,6 +14894,35 @@ int main(int argc, char* argv[]) {
             mainprogram->menusseen.clear();
             mainprogram->menukey = 0;
         }
+#ifdef MACOS
+        {
+            // Text input follows the edit state and the keyboard focus, whatever started or stopped it.  On the Mac SDL has
+            // one text field for all windows: a stop on one window takes it away from the others, and a window that is still
+            // flagged as taking text then gets no key presses at all (not even shortcuts).  So: off on every window that
+            // shouldn't have it, and (again) on the focused one while editing, if the field isn't there.
+            SDL_Window *focus = SDL_GetKeyboardFocus();
+            {
+                // (in the log: a run that ignores the keyboard shows here who had it)
+                static std::string lastkeyboard;
+                const std::string keyboard = MacWindowUtils::keyboardState() + (focus ? ", SDL focus yes" : ", SDL focus NONE");
+                if (keyboard != lastkeyboard) {
+                    lastkeyboard = keyboard;
+                    printf("[keyboard] %s\n", keyboard.c_str());
+                    fflush(stdout);
+                }
+            }
+            const bool wanttext = mainprogram->renaming != EDIT_NONE;
+            SDL_Window *wins[] = {mainprogram->mainwindow, mainprogram->prefwindow, mainprogram->config_midipresetswindow,
+                                  mainprogram->requesterwindow, binsmain->win};
+            for (SDL_Window *win : wins) {
+                if (win && (!wanttext || win != focus) && SDL_TextInputActive(win)) SDL_StopTextInput(win);
+            }
+            if (wanttext && focus && (!SDL_TextInputActive(focus) || !MacWindowUtils::hasTextEditor(focus))) {
+                SDL_StopTextInput(focus);
+                SDL_StartTextInput(focus);
+            }
+        }
+#else
         if (binsmain->floating && binsmain->floatset && binsmain->win) {
             // text edits are started on the main window, but a click in the floating window gives that one the keyboard
             // focus, and SDL only sends text input to a focused window that has it on: follow the edit state
@@ -14861,6 +14932,7 @@ int main(int argc, char* argv[]) {
                 else SDL_StopTextInput(binsmain->win);
             }
         }
+#endif
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             //SDL_PumpEvents();
@@ -15629,6 +15701,9 @@ int main(int argc, char* argv[]) {
             }
                 //If user clicks the mouse
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+#ifdef MACOS
+                if (SDL_Window *clicked = SDL_GetWindowFromID(e.button.windowID)) MacWindowUtils::claimKeyboard(clicked);
+#endif
                 if (e.button.button == SDL_BUTTON_LEFT) {
 #ifdef MACOS
                     // Classic single-button-mouse Mac convention: Ctrl+Click

@@ -28,8 +28,10 @@
 namespace {
     // shared by all instances, see initialize()
     std::mutex sharedinitmutex;
-    std::shared_ptr<Ort::Env> sharedenv;
-    std::shared_ptr<Ort::SessionOptions> sharedoptions;
+    // (never destroyed: at exit() these would be destroyed after ONNX Runtime's own statics (its logging manager), and the
+    // destructor of the Env then threw "mutex lock failed" and aborted the program every time it quit)
+    std::shared_ptr<Ort::Env> &sharedenv = *new std::shared_ptr<Ort::Env>();
+    std::shared_ptr<Ort::SessionOptions> &sharedoptions = *new std::shared_ptr<Ort::SessionOptions>();
     bool sharedwantedgpu = false;   // what the instance that made them asked for
     bool sharedusegpu = false;      // what it ended up with (GPU provider found or not)
 }
@@ -773,7 +775,7 @@ namespace {
         int modelWidth = 0;
     };
     std::mutex stylecachemutex;
-    std::map<std::string, CachedStyleSession> stylecache;
+    std::map<std::string, CachedStyleSession> &stylecache = *new std::map<std::string, CachedStyleSession>();   // (never destroyed, see sharedenv)
     std::vector<std::string> stylecacheorder;       // oldest first
     const size_t STYLECACHE_MAX = 4;
 }

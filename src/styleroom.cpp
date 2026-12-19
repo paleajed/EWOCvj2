@@ -996,7 +996,7 @@ void StyleRoom::handle() {
     box.upvtxtoscr();
     {
         BoxRoundness round(mainprogram->paramroundness);
-        draw_box(&box, -1);
+        draw_box(white, black, &box, -1);
     }
     render_text("Style name:", white, box.vtxcoords->x1 - 0.15f, box.vtxcoords->y1 + 0.03f, 0.0009f, 0.00150f);
     if (mainprogram->renamingstyle == false) {

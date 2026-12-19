@@ -1732,6 +1732,8 @@ class Program {
 		int quit_requester();
         void show_info();
 		GLuint set_shader();
+		bool floatbatching = false;   // (Mac) the floating window's frame queues its boxes and text into batches, like the main window
+		GLuint floatbdvao = 0;        // the vertex array of the batch buffers in the floating window's context (VAOs aren't shared)
 		GLuint set_box_shader();
 		// Generalized version of set_shader() - same per-platform path resolution, #version
 		// header injection (GLES 300 es vs desktop 430 core), and compile/link logic, but takes
@@ -1895,6 +1897,10 @@ class Program {
         void set_float_room(int room);
         void place_rooms(int r0, int r1);   // the rooms of the primary and the secondary screen
         void open_float_window(int display);   // the floating window (the screen without the main window) on a display
+#ifdef MACOS
+        void start_float_inline();   // the floating window's frames run on the main thread there (see binwin_frame())
+        void run_float_inline();
+#endif
         void close_outputs_on_display(int disp);
         void set_dialog_viewport(SDL_Window *win);   // the viewport of a dialog window: all of its pixels
         void place_on_main_display(SDL_Window *win);   // a dialog window in the middle of the main window's display

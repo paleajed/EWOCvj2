@@ -1,6 +1,8 @@
 #pragma once
 #ifdef __APPLE__
 
+#include <string>
+
 struct SDL_Window;
 
 // SDL_GL_GetDrawableSize() is written for SDL's native Cocoa GL path
@@ -29,6 +31,11 @@ void raiseAboveWindow(SDL_Window* windowToRaise, SDL_Window* referenceWindow);
 // NSNormalWindowLevel) — a one-time call finding this false every frame
 // would mean something is continuously resetting it back.
 bool setWindowLevelNormal(SDL_Window* window);
+
+// Puts the window on a rectangle of the desktop at once (x, y, w, h in SDL's coordinates: points, origin at the top left of
+// the primary display).  For the main window, which is a borderless "fullscreen" window without a Space of its own: moving
+// it through SDL_SetWindowFullscreenMode() makes SDL wait for notifications that come late (2.5 s per call).
+bool moveWindowToRect(SDL_Window* window, int x, int y, int w, int h);
 
 // mainwindow occupies its own dedicated macOS Space even under
 // SDL_WINDOW_FULLSCREEN_DESKTOP (confirmed via Mission Control), and the
@@ -68,6 +75,18 @@ void installActivationSelfHeal(SDL_Window* window);
 // mainwindow to explicitly activate the app and make it key regardless of
 // how the process was launched.
 void activateAndMakeKey(SDL_Window* window);
+
+// Whether SDL's text field (a hidden view, ONE for the whole program) is in this window and has its keyboard input.
+// SDL_TextInputActive() can't tell: SDL_StopTextInput() on any window removes the field, and a window still flagged as
+// taking text then drops every key press.
+bool hasTextEditor(SDL_Window* window);
+
+// Makes the app the active one and this window the key window, if they aren't: only then does it get key presses.  Mouse
+// clicks arrive either way, so a run that started without keyboard focus looks normal but ignores the keyboard.
+void claimKeyboard(SDL_Window* window);
+
+// Who has the keyboard, in words (for the log).
+std::string keyboardState();
 
 } // namespace MacWindowUtils
 

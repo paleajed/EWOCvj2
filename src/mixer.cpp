@@ -76,6 +76,7 @@ extern "C" {
 #include "RawStream.h"
 #include "AIStyleTransfer.h"
 #include "LUT.h"
+#include "HdrPresent.h"
 
 
 inline const char* av_err2str_cpp(int errnum) {
