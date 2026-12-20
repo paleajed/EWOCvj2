@@ -1381,9 +1381,23 @@ bool RealESRGANInstaller::extractZip(const std::string& zipPath, const std::stri
     for (char& c : winZipPath) if (c == '/') c = '\\';
     for (char& c : winExtractDir) if (c == '/') c = '\\';
 
-    // Build PowerShell command
-    std::string psCommand = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -Path '" +
-                            winZipPath + "' -DestinationPath '" + winExtractDir + "' -Force\"";
+    // Build PowerShell command.  .NET's zip extraction, not Expand-Archive: that one reads [ ] in the destination
+    // as a wildcard, and the temp path holds the user name (hence also the doubled quotes).  It does not
+    // overwrite, so the folder of an earlier attempt goes first.  "Stop": every error gives a non-zero exit code.
+    std::error_code rmEc;
+    fs::remove_all(extractDir, rmEc);
+    auto psQuote = [](const std::string& s) {
+        std::string r = "'";
+        for (char c : s) {
+            r += c;
+            if (c == '\'') r += c;
+        }
+        return r + "'";
+    };
+    std::string psCommand = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+                            "[System.IO.Compression.ZipFile]::ExtractToDirectory(" + psQuote(winZipPath) + ", " +
+                            psQuote(winExtractDir) + ")\"";
 
     // hidden; command, output and exit code logged. Max 5 minutes.
     int exitCode = InstallerLog::runLogged("RealESRGANInstaller", psCommand, 300000);
@@ -1423,28 +1437,26 @@ bool RealESRGANInstaller::copyModelFiles(const std::string& extractDir,
         return false;
     }
 
-    // Find the models subdirectory in the extracted content
-    // The zip structure is: realesrgan-ncnn-vulkan-*/models/
+    // Find the folder that holds the model files, wherever it ended up in the extracted content (the release
+    // zip has them in models/ at its top level)
     std::string modelsSubdir;
-    for (const auto& entry : fs::directory_iterator(extractDir)) {
-        if (entry.is_directory()) {
-            fs::path candidateModels = entry.path() / "models";
-            if (fs::exists(candidateModels) && fs::is_directory(candidateModels)) {
-                modelsSubdir = candidateModels.string();
-                break;
-            }
+    std::string found;      // what was extracted, for the log if the models are not there
+    std::error_code itEc;
+    for (auto it = fs::recursive_directory_iterator(extractDir, itEc);
+         !itEc && it != fs::recursive_directory_iterator(); it.increment(itEc)) {
+        if (!modelFiles.empty() && it->path().filename() == modelFiles[0]) {
+            modelsSubdir = it->path().parent_path().string();
+            break;
         }
+        found += "\n  " + it->path().string();
     }
 
     if (modelsSubdir.empty()) {
-        // Try direct models folder
-        fs::path directModels = fs::path(extractDir) / "models";
-        if (fs::exists(directModels)) {
-            modelsSubdir = directModels.string();
-        } else {
-            setError("Could not find models folder in extracted zip");
-            return false;
-        }
+        InstallerLog::error("RealESRGANInstaller", "no models under " + extractDir +
+                            (itEc ? " (" + itEc.message() + ")" : "") + ", extracted content:" +
+                            (found.empty() ? " nothing" : found));
+        setError("Could not find the models in the extracted zip");
+        return false;
     }
 
     // Copy each required model file
