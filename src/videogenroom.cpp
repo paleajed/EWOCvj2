@@ -1874,35 +1874,13 @@ static bool hapContinuationPassthrough(const std::string& sourceHapPath,
 }
 
 // Helper to install ComfyUI Python requirements
-static bool installComfyUIRequirements(const std::string& comfyDir) {
+// (into the Python that ComfyUI is started with: its venv)
+static bool installComfyUIRequirements(const std::string& comfyDir, const std::string& pythonPath) {
     if (comfyUIPipInstalled) {
         return true;
     }
 
     std::cerr << "[VideoGenRoom] Installing ComfyUI Python requirements..." << std::endl;
-
-    // Get Python path from environment
-    const char* envPython = std::getenv("EWOCVJ2_PYTHON");
-    if (!envPython || envPython[0] == '\0') {
-        std::cerr << "[VideoGenRoom] Error: EWOCVJ2_PYTHON not set" << std::endl;
-        return false;
-    }
-
-    // Find pip in Scripts directory relative to Python
-    std::filesystem::path pythonPath(envPython);
-    std::filesystem::path scriptsDir = pythonPath.parent_path() / "Scripts";
-    std::filesystem::path pipPath = scriptsDir / "pip.exe";
-
-    if (!std::filesystem::exists(pipPath)) {
-        // Try pip3
-        pipPath = scriptsDir / "pip3.exe";
-    }
-
-    if (!std::filesystem::exists(pipPath)) {
-        std::cerr << "[VideoGenRoom] Warning: pip not found at " << scriptsDir.string() << std::endl;
-        std::cerr << "[VideoGenRoom] Trying python -m pip instead..." << std::endl;
-        pipPath = "";  // Will use python -m pip
-    }
 
     // Find requirements.txt in ComfyUI directory
     std::filesystem::path requirementsPath = std::filesystem::path(comfyDir) / "requirements.txt";
@@ -1915,14 +1893,8 @@ static bool installComfyUIRequirements(const std::string& comfyDir) {
     std::cerr << "[VideoGenRoom] Found requirements.txt: " << requirementsPath.string() << std::endl;
 
     // Build pip install command
-    std::string cmd;
+    std::string cmd = "\"" + pythonPath + "\" -m pip install -r \"" + requirementsPath.string() + "\"";
 #ifdef _WIN32
-    if (!pipPath.empty()) {
-        cmd = "\"" + pipPath.string() + "\" install -r \"" + requirementsPath.string() + "\"";
-    } else {
-        cmd = "\"" + std::string(envPython) + "\" -m pip install -r \"" + requirementsPath.string() + "\"";
-    }
-
     std::cerr << "[VideoGenRoom] Running: " << cmd << std::endl;
 
     // Run pip install hidden (no console window)
@@ -1937,7 +1909,6 @@ static bool installComfyUIRequirements(const std::string& comfyDir) {
         // Don't fail - requirements might already be satisfied
     }
 #else
-    cmd = "\"" + std::string(envPython) + "\" -m pip install -r \"" + requirementsPath.string() + "\"";
     std::cerr << "[VideoGenRoom] Running: " << cmd << std::endl;
     system(cmd.c_str());
 #endif
@@ -2066,9 +2037,22 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
 
     // Install Python requirements first
     updateStatus("Checking Python dependencies...");
-    installComfyUIRequirements(comfyDir.string());
+    // (not into the user's own ComfyUI: its packages are theirs to manage)
+    if (!ComfyUILocation::isExternal(comfyBase)) installComfyUIRequirements(comfyDir.string(), pythonPath);
 
     updateStatus("Launching ComfyUI server...");
+
+#if defined(_WIN32) || defined(__APPLE__)
+    // Current transformers versions fetch GPU kernels from the HuggingFace hub when a model is loaded (liger-kernels
+    // for Qwen2, as used by the prompt enhancer) and those need triton, which doesn't exist on Windows:
+    // "No module named 'triton'" at the first node.  On macOS they are CUDA kernels that can't be used anyway.
+    // The normal PyTorch code is used instead.  (Linux has triton: the kernels stay on there.)
+#ifdef _WIN32
+    _putenv_s("USE_HUB_KERNELS", "NO");
+#else
+    setenv("USE_HUB_KERNELS", "NO", 1);
+#endif
+#endif
 
     // Build command to start ComfyUI server in background
     // --lowvram: keeps models on CPU, moves to GPU only when needed (saves VRAM)

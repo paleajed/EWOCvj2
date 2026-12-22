@@ -1978,6 +1978,22 @@ void ComfyUIManager::parseErrorMessage(const nlohmann::json& msg) {
         prog.errorMessage = "Unknown error during execution";
     }
 
+    // the failing node and the Python traceback, for EWOCvj2.log: the message alone ("No module named ...")
+    // doesn't tell which package or node it came from
+    if (msg.contains("data")) {
+        const auto& data = msg["data"];
+        for (const char* key : {"node_id", "node_type", "exception_type"}) {
+            if (data.contains(key) && data[key].is_string())
+                std::cerr << "[ComfyUIManager] " << key << ": " << data[key].get<std::string>() << std::endl;
+        }
+        if (data.contains("traceback") && data["traceback"].is_array()) {
+            for (const auto& line : data["traceback"]) {
+                if (line.is_string()) std::cerr << line.get<std::string>();
+            }
+            std::cerr << std::endl;
+        }
+    }
+
     // Check for VRAM/OOM errors - these are recoverable
     bool isVRAMError = false;
     std::string errorLower = prog.errorMessage;
