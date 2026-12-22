@@ -2042,16 +2042,15 @@ bool startComfyUIServer(std::function<void(const std::string&)> statusCallback, 
 
     updateStatus("Launching ComfyUI server...");
 
-#if defined(_WIN32) || defined(__APPLE__)
     // Current transformers versions fetch GPU kernels from the HuggingFace hub when a model is loaded (liger-kernels
     // for Qwen2, as used by the prompt enhancer) and those need triton, which doesn't exist on Windows:
     // "No module named 'triton'" at the first node.  On macOS they are CUDA kernels that can't be used anyway.
-    // The normal PyTorch code is used instead.  (Linux has triton: the kernels stay on there.)
+    // The normal PyTorch code is used instead, everywhere: on Linux the kernels would work, but save only a second
+    // or so on a short enhance and need a download from the hub on the first run (offline: unknown behaviour).
 #ifdef _WIN32
     _putenv_s("USE_HUB_KERNELS", "NO");
 #else
     setenv("USE_HUB_KERNELS", "NO", 1);
-#endif
 #endif
 
     // Build command to start ComfyUI server in background
